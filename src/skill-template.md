@@ -144,7 +144,16 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
     (see "Secrets" below). Absent keys are `undefined`. Backend-only — never
     exposed to the browser.
 
-The sandbox has **no filesystem and no Node APIs** — only the `ctx` surface above.
+Server and cron modules can share code using relative JavaScript imports. Imports
+may remain within the site root, including across directories:
+
+```js
+import { formatDate } from "../shared/dates.js";
+```
+
+Bare package imports, URL imports, absolute paths, and paths outside the site are
+not available. The sandbox has **no filesystem and no Node APIs** — only imported
+site modules and the `ctx` surface above.
 
 ## Secrets — `.env`
 

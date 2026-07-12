@@ -1,4 +1,5 @@
-import { join, resolve, sep } from "node:path";
+import { readFileSync, statSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { lookup } from "node:dns/promises";
 import {
   getQuickJS,
@@ -292,6 +293,7 @@ type Entry = {
 
 type Pool = {
   mtimeMs: number; // last-seen source mtime (auto-reload detection)
+  dependencies: Map<string, number>; // imported absolute path -> last-seen mtime
   generation: number; // bumped when the source changes; older entries are stale
   idle: Entry[]; // built contexts not currently running a call
   live: number; // total non-disposed contexts (idle + checked out)
@@ -307,6 +309,17 @@ function resolveScript(site: string, relpath: string): string | null {
   const abs = resolve(siteRoot, relpath.replace(/^\/+/, ""));
   if (abs !== siteRoot && !abs.startsWith(siteRoot + sep)) return null;
   return abs;
+}
+
+function dependenciesChanged(pool: Pool): boolean {
+  for (const [path, mtimeMs] of pool.dependencies) {
+    try {
+      if (statSync(path).mtimeMs !== mtimeMs) return true;
+    } catch {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Wake one parked request to retry acquisition now that a slot may be free. */
@@ -425,6 +438,36 @@ async function loadEntry(
   context.runtime.setMemoryLimit(MEMORY_LIMIT_BYTES);
   context.runtime.setMaxStackSize(MAX_STACK_BYTES);
 
+  const dependencies = new Map<string, number>();
+  const importError = (message: string) => `singlepage:import-error:${encodeURIComponent(message)}`;
+  context.runtime.setModuleLoader(
+    (moduleName) => {
+      if (moduleName.startsWith("singlepage:import-error:")) {
+        return { error: new Error(decodeURIComponent(moduleName.slice(24))) };
+      }
+      const modulePath = resolveScript(site, moduleName);
+      if (!modulePath) throw new Error(`module path not allowed: ${moduleName}`);
+      try {
+        const source = readFileSync(modulePath, "utf8");
+        dependencies.set(modulePath, statSync(modulePath).mtimeMs);
+        return source;
+      } catch (error) {
+        return { error: new Error(`could not load module ${moduleName}: ${(error as Error).message}`) };
+      }
+    },
+    (baseModuleName, requestedName) => {
+      if (
+        isAbsolute(requestedName) ||
+        (!requestedName.startsWith("./") && !requestedName.startsWith("../"))
+      ) {
+        return importError(`only relative module imports are allowed: ${requestedName}`);
+      }
+      const modulePath = resolveScript(site, join(dirname(baseModuleName), requestedName));
+      if (!modulePath) return importError(`module path not allowed: ${requestedName}`);
+      return relative(join(SITES_DIR, site), modulePath);
+    },
+  );
+
   const hostHandles: QuickJSHandle[] = [];
   // The entry is referenced by the async __host_fetch callback (below), so build
   // it now; it's populated/returned by the end of this function.
@@ -526,20 +569,27 @@ async function loadEntry(
   // Build the ctx API, then load the user's module and pin its default export.
   // Dispose the eval result — the prelude's last expression is the assignment
   // `globalThis.__ctx = (...)`, so its value handle pins the whole ctx graph.
-  context.unwrapResult(context.evalCode(PRELUDE, "prelude.js")).dispose();
+  try {
+    context.unwrapResult(context.evalCode(PRELUDE, "prelude.js")).dispose();
 
-  const userSource = await Bun.file(abs).text();
-  const ns = context.unwrapResult(context.evalCode(userSource, relpath, { type: "module" }));
-  const handler = context.getProp(ns, "default");
-  if (context.typeof(handler) !== "function") {
+    const userSource = await Bun.file(abs).text();
+    const ns = context.unwrapResult(context.evalCode(userSource, relpath, { type: "module" }));
+    const handler = context.getProp(ns, "default");
+    if (context.typeof(handler) !== "function") {
+      handler.dispose();
+      ns.dispose();
+      throw new Error(`${relpath} must \`export default\` a function`);
+    }
+    context.setProp(context.global, "__handler", handler);
     handler.dispose();
     ns.dispose();
-    disposeEntry(entry); // nothing async in flight at load time
-    throw new Error(`${relpath} must \`export default\` a function`);
+    pool.dependencies = dependencies;
+  } catch (error) {
+    // acquireEntry owns the reserved pool slot until this function succeeds.
+    entry.counted = false;
+    disposeEntry(entry);
+    throw error;
   }
-  context.setProp(context.global, "__handler", handler);
-  handler.dispose();
-  ns.dispose();
 
   return entry;
 }
@@ -559,12 +609,13 @@ async function acquireEntry(
   const key = poolKey(site, relpath);
   let pool = pools.get(key);
   if (!pool) {
-    pool = { mtimeMs, generation: 0, idle: [], live: 0, waiters: [] };
+    pool = { mtimeMs, dependencies: new Map(), generation: 0, idle: [], live: 0, waiters: [] };
     pools.set(key, pool);
   }
   // Source changed on disk -> bump generation and drop stale idle contexts.
-  if (mtimeMs !== pool.mtimeMs) {
+  if (mtimeMs !== pool.mtimeMs || dependenciesChanged(pool)) {
     pool.mtimeMs = mtimeMs;
+    pool.dependencies.clear();
     pool.generation++;
     flushIdle(pool);
   }

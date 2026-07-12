@@ -96,6 +96,10 @@ filesystem or process. A server function default-exports a handler:
 export default (req, ctx) => ctx.json({ hello: req.query.name ?? "world" });
 ```
 
+Server and cron files can import other JavaScript modules from the same site with
+relative paths (for example, `import { format } from "../shared/format.js"`). Bare
+package, URL, absolute, and paths outside the site are not available in the sandbox.
+
 - **`req`** — `{ method, path, query, headers, body }`.
 - **`ctx`** — `{ kv, console, fetch, json, text, html, user, env }`. `ctx.fetch`
   is guarded against SSRF (loopback/private/link-local hosts blocked); `console`
@@ -280,4 +284,3 @@ shell env (hence the `source` step). Required: `SINGLEPAGE_REGISTRY_SERVER`,
 
 Created with `bun init`; see `IDEAS.md` for the roadmap and design notes.
 ```
-

@@ -24,6 +24,8 @@ test("buildSkillMd renders the bundled template with project values", () => {
   for (const section of ["public/", "server/", "cron/", "kv", "fn", "private", "readonly", "readwrite"]) {
     expect(md).toContain(section);
   }
+  expect(md).toContain('import { formatDate } from "../shared/dates.js"');
+  expect(md).toContain("Bare package imports");
 });
 
 test("buildSkillMd starts with valid frontmatter naming the skill", () => {

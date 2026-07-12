@@ -89,6 +89,68 @@ test("runs a handler and returns its value", async () => {
   if (r.ok) expect(JSON.parse((r.value as any).body).echoed).toBe(5);
 });
 
+test("loads relative modules and transitive imports within a site", async () => {
+  await Bun.write(
+    join(SITES_DIR, TEST_SITE, "shared", "format.js"),
+    `export const format = (value) => "hello " + value;`,
+  );
+  await Bun.write(
+    join(SITES_DIR, TEST_SITE, "server", "lib", "message.js"),
+    `import { format } from "../../shared/format.js";
+     export default (name) => format(name);`,
+  );
+  await Bun.write(
+    join(SITES_DIR, TEST_SITE, "server", "imported.js"),
+    `import message from "./lib/message.js";
+     export default (req, ctx) => ctx.text(message(req.query.name));`,
+  );
+
+  const r = await runModule(
+    TEST_SITE,
+    "server/imported.js",
+    { query: { name: "Ada" } },
+    { deadlineMs: 2000 },
+  );
+  expect(r.ok).toBe(true);
+  if (r.ok) expect((r.value as any).body).toBe("hello Ada");
+});
+
+test("reloads a handler when an imported module changes", async () => {
+  const dependency = join(SITES_DIR, TEST_SITE, "server", "changing-value.js");
+  await Bun.write(dependency, `export default "first";`);
+  await Bun.write(
+    join(SITES_DIR, TEST_SITE, "server", "changing.js"),
+    `import value from "./changing-value.js";
+     export default () => ({ value });`,
+  );
+
+  const first = await runModule(TEST_SITE, "server/changing.js", {}, { deadlineMs: 2000 });
+  expect(first.ok && (first.value as any).value).toBe("first");
+
+  await Bun.sleep(10);
+  await Bun.write(dependency, `export default "second";`);
+  const second = await runModule(TEST_SITE, "server/changing.js", {}, { deadlineMs: 2000 });
+  expect(second.ok && (second.value as any).value).toBe("second");
+});
+
+test("rejects imports outside the site and bare module imports", async () => {
+  await Bun.write(
+    join(SITES_DIR, TEST_SITE, "server", "outside.js"),
+    `import value from "../../../outside.js"; export default () => value;`,
+  );
+  const outside = await runModule(TEST_SITE, "server/outside.js", {}, { deadlineMs: 2000 });
+  expect(outside.ok).toBe(false);
+  if (!outside.ok) expect(outside.error).toContain("module path not allowed");
+
+  await Bun.write(
+    join(SITES_DIR, TEST_SITE, "server", "bare.js"),
+    `import value from "some-package"; export default () => value;`,
+  );
+  const bare = await runModule(TEST_SITE, "server/bare.js", {}, { deadlineMs: 2000 });
+  expect(bare.ok).toBe(false);
+  if (!bare.ok) expect(bare.error).toContain("only relative module imports are allowed");
+});
+
 test("ctx.user exposes a private per-user store, and is null without a caller", async () => {
   await Bun.write(
     join(SITES_DIR, TEST_SITE, "server", "profile.js"),
