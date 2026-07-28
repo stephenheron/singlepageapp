@@ -68,6 +68,7 @@ live-reload (CSS hot-swaps without a full reload).
 | `singlepage watch` | Initial upload, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). |
 | `singlepage rotate-key` | Issue a new deploy key for the site; the old one stops working. Also how a pre-deploy-key site gets its first key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
+| `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, and cron schedules. Local files stay; run `init` again for a fresh site. |
 
 ## Architecture
 
@@ -181,8 +182,8 @@ never are).
 
 Two secret types, strictly scoped:
 
-- **Admin token** (`SINGLEPAGE_APP_TOKEN`) — site creation (`POST /api/sites`) and
-  deploy-key rotation only. It **cannot** write files.
+- **Admin token** (`SINGLEPAGE_APP_TOKEN`) — site creation (`POST /api/sites`),
+  site deletion, and deploy-key rotation only. It **cannot** write files.
 - **Per-site deploy key** — file uploads/deletes for one site
   (`PUT/DELETE /api/sites/<name>/files`). Site A's key can't touch site B. Only
   the SHA-256 hash is stored server-side; the raw key is shown once on issue.
@@ -195,6 +196,7 @@ Two secret types, strictly scoped:
 | --- | --- | --- |
 | `POST /api/sites` | admin token | Create a site `{ name }`; returns `{ name, url, deployKey }` (key shown once). |
 | `POST /api/sites/<name>/deploy-key` | admin token | Rotate (or first-issue) the site's deploy key. |
+| `DELETE /api/sites/<name>` | admin token | Delete the site: stops cron, closes live sockets, removes all files + KV + logs. Irreversible. |
 | `PUT /api/sites/<name>/files?path=<rel>` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `singlepage.json`, or `.env`. |
 | `DELETE /api/sites/<name>/files?path=<rel>` | deploy key | Delete a file. |
 

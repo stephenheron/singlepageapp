@@ -67,6 +67,18 @@ export function ensureDb(site: string): Database {
   return db;
 }
 
+/**
+ * Close and forget a site's cached SQLite handle. Used when deleting a site so
+ * the file can be removed cleanly and a later site of the same name gets a
+ * fresh database instead of this one's connection.
+ */
+export function closeDb(site: string): void {
+  const db = dbCache.get(site);
+  if (!db) return;
+  dbCache.delete(site);
+  db.close();
+}
+
 // --- Meta (backend-only) -----------------------------------------------------
 // Unlike kv, the meta table is never reachable from the browser and never
 // broadcast. Use it for server-side secrets and state (see api.ts deploy keys).

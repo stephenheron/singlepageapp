@@ -3,10 +3,10 @@ import { readdir, rm } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { timingSafeEqual, createHash, randomBytes } from "node:crypto";
 import { SITES_DIR, json, requestOrigin } from "./config.ts";
-import { notifyReloadForPath } from "./events.ts";
-import { ensureDb, metaGet, metaSet } from "./kv.ts";
-import { invalidate } from "./sandbox.ts";
-import { rescheduleSite } from "./cron.ts";
+import { closeSiteSockets, notifyReloadForPath } from "./events.ts";
+import { closeDb, ensureDb, metaGet, metaSet } from "./kv.ts";
+import { invalidate, invalidateSite } from "./sandbox.ts";
+import { rescheduleSite, stopSite } from "./cron.ts";
 
 /**
  * Keep the running server in sync with an uploaded/deleted source file: drop any
@@ -181,6 +181,26 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
     );
   }
 
+  // Delete a site (admin only): stop its cron jobs, drop cached sandbox
+  // contexts, close its live sockets and SQLite handle, then remove the whole
+  // site directory — deployed files, KV data, and logs. Irreversible.
+  const siteMatch = url.pathname.match(/^\/api\/sites\/([^/]+)$/);
+  if (siteMatch && req.method === "DELETE") {
+    if (!authorized(req)) return json({ error: "unauthorized" }, 401);
+    const name = decodeURIComponent(siteMatch[1]!);
+    // Real sites are slugify-shaped; rejecting anything else keeps path
+    // fragments like ".." from ever reaching the rm below.
+    if (!/^[a-z0-9-]+$/.test(name)) return json({ error: "invalid site name" }, 400);
+    if (!existsSync(join(SITES_DIR, name))) return json({ error: "unknown site" }, 404);
+
+    stopSite(name);
+    invalidateSite(name);
+    closeSiteSockets(name);
+    closeDb(name);
+    await rm(join(SITES_DIR, name), { recursive: true, force: true });
+    return json({ ok: true, name, deleted: true });
+  }
+
   // Rotate a site's deploy key (admin only) -> returns the new key (shown once).
   // Also how a key is first issued for a site created before deploy keys existed.
   const keyMatch = url.pathname.match(/^\/api\/sites\/([^/]+)\/deploy-key$/);
@@ -197,6 +217,10 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
   const fileMatch = url.pathname.match(/^\/api\/sites\/([^/]+)\/files$/);
   if (fileMatch && (req.method === "PUT" || req.method === "DELETE")) {
     const name = decodeURIComponent(fileMatch[1]!);
+    // Existence check BEFORE the key check: verifyDeployKey opens the site's
+    // database, which would recreate a deleted site's directory as a side
+    // effect (e.g. a stray `watch` still retrying with the dead key).
+    if (!existsSync(join(SITES_DIR, name))) return json({ error: "unknown site" }, 404);
     if (!verifyDeployKey(name, req)) return json({ error: "unauthorized" }, 401);
 
     const relpath = url.searchParams.get("path") ?? "";

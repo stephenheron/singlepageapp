@@ -1,5 +1,5 @@
 import { test, expect, afterAll } from "bun:test";
-import { rmSync } from "node:fs";
+import { existsSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { SITES_DIR } from "./config.ts";
 import { metaGet, kvGet } from "./kv.ts";
@@ -127,6 +127,38 @@ test("a deploy key is scoped to its own site", async () => {
 
   expect((await putFile(a.name, b.deployKey)).status).toBe(401); // B's key can't touch A
   expect((await putFile(a.name, a.deployKey)).status).toBe(200);
+});
+
+test("deletion requires the admin token and removes the site for good", async () => {
+  const { name, deployKey } = await createSite("auth-delete");
+  expect((await putFile(name, deployKey)).status).toBe(200);
+
+  // No token / the site's own deploy key aren't enough — admin only.
+  expect((await call("DELETE", `/api/sites/${name}`)).status).toBe(401);
+  expect((await call("DELETE", `/api/sites/${name}`, { token: deployKey })).status).toBe(401);
+  expect(existsSync(join(SITES_DIR, name))).toBe(true);
+
+  const res = await call("DELETE", `/api/sites/${name}`, { token: ADMIN });
+  expect(res.status).toBe(200);
+  expect(((await res.json()) as { deleted: boolean }).deleted).toBe(true);
+  expect(existsSync(join(SITES_DIR, name))).toBe(false);
+
+  // Gone: a repeat delete is a 404, and the old deploy key must not
+  // resurrect the site directory as a side effect of being checked.
+  expect((await call("DELETE", `/api/sites/${name}`, { token: ADMIN })).status).toBe(404);
+  expect((await putFile(name, deployKey)).status).toBe(404);
+  expect(existsSync(join(SITES_DIR, name))).toBe(false);
+});
+
+test("deletion rejects non-slug names so path fragments never reach rm", async () => {
+  // A literal ".." segment is normalized away by URL parsing; the vector that
+  // reaches the handler is an encoded slash, which decodeURIComponent turns
+  // into "../<segment>". The slug check must stop it before the rm.
+  expect((await call("DELETE", "/api/sites/..%2fauth-delete", { token: ADMIN })).status).toBe(400);
+  expect(
+    (await call("DELETE", `/api/sites/${encodeURIComponent("Auth_Bad")}`, { token: ADMIN })).status,
+  ).toBe(400);
+  expect((await call("DELETE", "/api/sites/does-not-exist", { token: ADMIN })).status).toBe(404);
 });
 
 test("rotation issues a new key and invalidates the old one", async () => {

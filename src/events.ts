@@ -82,6 +82,14 @@ export function broadcastKv(site: string, key: string, data: unknown): void {
   }
 }
 
+/** Close every open socket for a site and drop its subscriber set (site deletion). */
+export function closeSiteSockets(site: string): void {
+  const set = siteSockets.get(site);
+  if (!set) return;
+  siteSockets.delete(site); // before closing, so close handlers see an empty set
+  for (const ws of set) ws.close(4000, "site deleted");
+}
+
 /** Map an uploaded relpath to a browser path and notify, if it's a public file. */
 export function notifyReloadForPath(site: string, relpath: string): void {
   const prefix = "public/";

@@ -31,8 +31,8 @@ async function readCronConfig(site: string): Promise<Record<string, string>> {
   }
 }
 
-/** Stop and forget every scheduled job for a site. */
-function stopSite(site: string): void {
+/** Stop and forget every scheduled job for a site (also used on site deletion). */
+export function stopSite(site: string): void {
   const jobs = jobsBySite.get(site);
   if (!jobs) return;
   for (const job of jobs) job.stop();

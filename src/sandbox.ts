@@ -407,6 +407,22 @@ export function invalidate(site: string, relpath: string): void {
 }
 
 /**
+ * Drop every cached context pool for a site (site deletion). Idle contexts are
+ * disposed now; checked-out ones are stale-generation and get disposed when
+ * their current call finishes. The pools are forgotten entirely so a later site
+ * with the same name starts from scratch.
+ */
+export function invalidateSite(site: string): void {
+  const prefix = `${site} `;
+  for (const [key, pool] of pools) {
+    if (!key.startsWith(prefix)) continue;
+    pool.generation++;
+    flushIdle(pool);
+    pools.delete(key);
+  }
+}
+
+/**
  * Test-only: snapshot a handler's context pool. `idleInflight` counts idle
  * contexts that still have in-flight refs — which must always be 0, since a
  * context with detached async work pending is not safe to reuse.

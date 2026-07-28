@@ -262,6 +262,60 @@ async function rotateKey() {
   console.log(`  Saved to ./${CREDS}. The previous key no longer works.`);
 }
 
+// --- delete -----------------------------------------------------------------
+
+async function deleteSite() {
+  const cfg = await loadConfig();
+  const creds = await loadCreds();
+  const adminToken = resolveAdminToken(creds);
+  if (!adminToken) {
+    console.error(
+      "An admin token is required to delete a site. Set SINGLEPAGE_APP_TOKEN and retry.",
+    );
+    process.exit(1);
+  }
+
+  console.log(
+    `This permanently deletes "${cfg.site}" on ${cfg.endpoint} — deployed files, KV data, logs, and cron schedules. Local files are untouched.`,
+  );
+  const answer = prompt("Type the site name to confirm:")?.trim();
+  if (answer !== cfg.site) {
+    console.error("Confirmation didn't match. Aborting.");
+    process.exit(1);
+  }
+
+  let res: Response;
+  try {
+    res = await fetch(`${cfg.endpoint}/api/sites/${encodeURIComponent(cfg.site)}`, {
+      method: "DELETE",
+      headers: bearerHeaders(adminToken),
+    });
+  } catch (err) {
+    console.error(`Could not reach ${cfg.endpoint}: ${(err as Error).message}`);
+    process.exit(1);
+  }
+
+  if (res.status === 401) {
+    console.error("Unauthorized — the admin token (SINGLEPAGE_APP_TOKEN) doesn't match the server.");
+    process.exit(1);
+  }
+  if (res.status === 404) {
+    console.error(`Site "${cfg.site}" doesn't exist on the server (already deleted?).`);
+    process.exit(1);
+  }
+  if (!res.ok) {
+    console.error(`Server error ${res.status}: ${await res.text()}`);
+    process.exit(1);
+  }
+
+  // The site's deploy key died with it; drop it locally (keep the admin token).
+  const { deployKey: _gone, ...rest } = creds;
+  await saveCreds({ ...rest, adminToken });
+
+  console.log(`\n✓ Deleted site "${cfg.site}".`);
+  console.log("  Run `singlepage init` to create a fresh site from this directory.");
+}
+
 // --- shared helpers ---------------------------------------------------------
 
 async function loadConfig(): Promise<Config> {
@@ -548,8 +602,10 @@ if (import.meta.main) {
     await rotateKey();
   } else if (cmd === "regen-docs") {
     await regenDocs();
+  } else if (cmd === "delete") {
+    await deleteSite();
   } else {
-    console.log("Usage: singlepage <init|watch|rotate-key|regen-docs>");
+    console.log("Usage: singlepage <init|watch|rotate-key|regen-docs|delete>");
     process.exit(cmd ? 1 : 0);
   }
 }
