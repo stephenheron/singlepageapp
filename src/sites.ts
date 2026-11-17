@@ -3,23 +3,48 @@ import { readdir, stat } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { SITES_DIR, BASE_DOMAIN, requestOrigin } from "./config.ts";
 import { metaGet } from "./kv.ts";
+import { siteForDomain, primaryDomain } from "./domains.ts";
 
 // Shared client script injected into every served HTML page.
 export const INJECT_PATH = "/__inject.js"; // reserved URL, served on every subdomain
 const INJECT_FILE = resolve(import.meta.dir, "client", "inject.js");
 const INJECT_TAG = `<script type="module" src="${INJECT_PATH}"></script>`;
 
-/** Extract the site name from a Host header, or null for the apex domain. */
+/**
+ * Extract the site name from a Host header: an active custom domain (see
+ * domains.ts) or a <site>.<BASE_DOMAIN> subdomain. Null for the apex domain.
+ */
 export function siteFromHost(host: string | null): string | null {
   if (!host) return null;
-  const hostname = host.split(":")[0]!.toLowerCase(); // strip port
+  const hostname = host.split(":")[0]!.toLowerCase().replace(/\.$/, ""); // strip port + FQDN dot
   if (hostname === BASE_DOMAIN) return null; // apex, no subdomain
+  const custom = siteForDomain(hostname);
+  if (custom) return custom;
   const suffix = `.${BASE_DOMAIN}`;
   if (!hostname.endsWith(suffix)) return null;
   const label = hostname.slice(0, -suffix.length);
   // only support a single subdomain label, and reject anything path-ish
   if (!label || label.includes("/") || label.includes("..")) return null;
   return label;
+}
+
+/**
+ * 301 to the site's primary custom domain when the request reached it on some
+ * other host (its subdomain, or a secondary domain such as www). Page loads only
+ * (GET/HEAD): reserved /__* routes keep answering on every host, so live
+ * sockets, fn calls, and kv writes never break mid-migration. Null = serve here.
+ */
+export function canonicalRedirect(req: Request, url: URL, site: string): Response | null {
+  if (req.method !== "GET" && req.method !== "HEAD") return null;
+  if (url.pathname.startsWith("/__")) return null;
+  const primary = primaryDomain(site);
+  if (!primary) return null;
+  const hostname = (req.headers.get("host") ?? "").split(":")[0]!.toLowerCase().replace(/\.$/, "");
+  if (hostname === primary) return null;
+  return new Response(null, {
+    status: 301,
+    headers: { location: `https://${primary}${url.pathname}${url.search}` },
+  });
 }
 
 /** True if `site` has a directory on disk under SITES_DIR. */
@@ -133,12 +158,18 @@ export async function apexResponse(req: Request): Promise<Response> {
     // sites dir missing — fall through to empty list
   }
   const sites = await Promise.all(
-    entries.map(async (name) => ({
-      name,
-      url: `${scheme}://${name}.${apexAuthority}/`,
-      title: (await siteTitle(name)) ?? name,
-      deployedAt: await siteDeployedAt(name),
-    })),
+    entries.map(async (name) => {
+      // A site with an active primary custom domain is listed under it (custom
+      // domains are always https — Caddy issues them a cert on demand).
+      const primary = primaryDomain(name);
+      return {
+        name,
+        host: primary ?? `${name}.${BASE_DOMAIN}`,
+        url: primary ? `https://${primary}/` : `${scheme}://${name}.${apexAuthority}/`,
+        title: (await siteTitle(name)) ?? name,
+        deployedAt: await siteDeployedAt(name),
+      };
+    }),
   );
 
   // Most recently deployed first; sites with no known deploy time sink to the
@@ -155,7 +186,7 @@ export async function apexResponse(req: Request): Promise<Response> {
     .map((s) => {
       const url = escapeHtml(s.url);
       const title = escapeHtml(s.title);
-      const sub = escapeHtml(`${s.name}.${BASE_DOMAIN}`);
+      const sub = escapeHtml(s.host);
       const deployed =
         s.deployedAt !== null
           ? `<span class="deployed" title="${escapeHtml(new Date(s.deployedAt).toLocaleString())}">Deployed ${escapeHtml(timeAgo(s.deployedAt))}</span>`

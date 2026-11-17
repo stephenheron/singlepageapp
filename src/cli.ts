@@ -317,6 +317,206 @@ async function deleteSite() {
   console.log("  Run `singlepage init` to create a fresh site from this directory.");
 }
 
+// --- domain -------------------------------------------------------------------
+
+type DomainRecord = {
+  domain: string;
+  status: "pending" | "active";
+  primary: boolean;
+  lastCheck: { at: number; ips: string[]; error: string | null } | null;
+};
+type DomainCheck = { ok: boolean; ips: string[]; expected: string[]; error: string | null };
+
+const DOMAIN_USAGE = `Usage:
+  singlepage domain list
+  singlepage domain add <domain> [--primary | --no-primary]
+  singlepage domain verify <domain>
+  singlepage domain primary <domain>     (or --none to clear)
+  singlepage domain remove <domain>`;
+
+const VERIFY_POLL_MS = 5000;
+const VERIFY_POLL_TRIES = 12; // ~1 minute of waiting for DNS after `add`
+
+/** Admin-authorized JSON call against this site's domains API; exits on failure. */
+async function domainsApi(
+  cfg: Config,
+  adminToken: string,
+  method: string,
+  suffix: string,
+  body?: unknown,
+): Promise<any> {
+  let res: Response;
+  try {
+    res = await fetch(`${cfg.endpoint}/api/sites/${encodeURIComponent(cfg.site)}/domains${suffix}`, {
+      method,
+      headers: {
+        ...bearerHeaders(adminToken),
+        ...(body !== undefined ? { "content-type": "application/json" } : {}),
+      },
+      body: body !== undefined ? JSON.stringify(body) : undefined,
+    });
+  } catch (err) {
+    console.error(`Could not reach ${cfg.endpoint}: ${(err as Error).message}`);
+    process.exit(1);
+  }
+  if (res.status === 401) {
+    console.error("Unauthorized — the admin token (SINGLEPAGE_APP_TOKEN) doesn't match the server.");
+    process.exit(1);
+  }
+  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  if (!res.ok) {
+    console.error(`✗ ${data.error ?? `Server error ${res.status}`}`);
+    process.exit(1);
+  }
+  return data;
+}
+
+/**
+ * The DNS record(s) to create, phrased for the user. A CNAME to the site's own
+ * <site>.<BASE_DOMAIN> host survives a server IP change, but a bare domain
+ * (example.com, example.co.uk) can't hold a CNAME, so offer A/AAAA too.
+ */
+export function dnsInstructions(
+  domain: string,
+  site: string,
+  siteUrl: string | undefined,
+  serverIps: string[],
+): string {
+  const target = siteUrl ? new URL(siteUrl).hostname : `${site}.<BASE_DOMAIN>`;
+  const v4 = serverIps.filter((ip) => !ip.includes(":"));
+  const v6 = serverIps.filter((ip) => ip.includes(":"));
+  const addr = [
+    ...(v4.length ? v4.map((ip) => `    ${domain}  A     ${ip}`) : [`    ${domain}  A     <server IP>`]),
+    ...v6.map((ip) => `    ${domain}  AAAA  ${ip}`),
+  ];
+  return [
+    `  Point ${domain} at the server with ONE of:`,
+    `    ${domain}  CNAME  ${target}     (subdomains like shop.example.com — preferred)`,
+    `  or, for a bare domain (CNAME isn't allowed there):`,
+    ...addr,
+    `  Behind Cloudflare? Set the record to "DNS only" (grey cloud), or it won't verify.`,
+  ].join("\n");
+}
+
+function describeCheck(check: DomainCheck): string {
+  if (check.ok) return `resolves to ${check.ips.join(", ")} ✓`;
+  const expected = check.expected.length ? ` (expected ${check.expected.join(", ")})` : "";
+  return `${check.error}${expected}`;
+}
+
+function printDomain(r: DomainRecord): void {
+  const flags = [r.status, ...(r.primary ? ["primary"] : [])].join(", ");
+  console.log(`  ${r.domain}  [${flags}]`);
+  if (r.status === "pending" && r.lastCheck?.error) console.log(`      last check: ${r.lastCheck.error}`);
+}
+
+async function domain(args: string[]) {
+  const [sub, target, ...rest] = args;
+  const flags = new Set(rest.filter((a) => a.startsWith("--")));
+  const cfg = await loadConfig();
+  const adminToken = resolveAdminToken(await loadCreds());
+  if (!adminToken) {
+    console.error("An admin token is required to manage domains. Set SINGLEPAGE_APP_TOKEN and retry.");
+    process.exit(1);
+  }
+  const path = (d: string) => `/${encodeURIComponent(d)}`;
+
+  if (sub === "list") {
+    const { domains } = (await domainsApi(cfg, adminToken, "GET", "")) as { domains: DomainRecord[] };
+    if (!domains.length) {
+      console.log(`No custom domains for "${cfg.site}". Add one with \`singlepage domain add <domain>\`.`);
+      return;
+    }
+    console.log(`Custom domains for "${cfg.site}":`);
+    domains.forEach(printDomain);
+    return;
+  }
+
+  const clearPrimary = sub === "primary" && target === "--none";
+  if (!target || (target.startsWith("--") && !clearPrimary)) {
+    console.error(DOMAIN_USAGE);
+    process.exit(1);
+  }
+
+  if (sub === "add") {
+    if (flags.has("--primary") && flags.has("--no-primary")) {
+      console.error("Pick one of --primary / --no-primary.");
+      process.exit(1);
+    }
+    const primary = flags.has("--primary") ? true : flags.has("--no-primary") ? false : undefined;
+    let { domain: rec, check } = (await domainsApi(cfg, adminToken, "POST", "", {
+      domain: target,
+      primary,
+    })) as { domain: DomainRecord; check: DomainCheck };
+    console.log(`✓ Attached ${rec.domain} to "${cfg.site}"${rec.primary ? " (primary)" : ""}.`);
+
+    if (rec.status !== "active") {
+      console.log(`\n${dnsInstructions(rec.domain, cfg.site, cfg.url, check.expected)}\n`);
+      console.log(`Waiting for DNS (${describeCheck(check)})...`);
+      for (let i = 0; i < VERIFY_POLL_TRIES && rec.status !== "active"; i++) {
+        await Bun.sleep(VERIFY_POLL_MS);
+        ({ domain: rec, check } = await domainsApi(cfg, adminToken, "POST", `${path(rec.domain)}/verify`));
+      }
+    }
+    if (rec.status === "active") {
+      console.log(`✓ ${rec.domain} is active — https://${rec.domain}/`);
+      console.log("  (The first visit takes a moment while the TLS certificate is issued.)");
+    } else {
+      console.log(`… Still pending: ${describeCheck(check)}`);
+      console.log(
+        "  DNS changes can take a while. The server re-checks pending domains every 10 minutes,\n" +
+          `  or run \`singlepage domain verify ${rec.domain}\` to check now.`,
+      );
+    }
+    return;
+  }
+
+  if (sub === "verify") {
+    const { domain: rec, check } = (await domainsApi(
+      cfg,
+      adminToken,
+      "POST",
+      `${path(target)}/verify`,
+    )) as { domain: DomainRecord; check: DomainCheck };
+    if (rec.status === "active") console.log(`✓ ${rec.domain} is active (${describeCheck(check)})`);
+    else {
+      console.log(`… ${rec.domain} is pending: ${describeCheck(check)}`);
+      console.log(`\n${dnsInstructions(rec.domain, cfg.site, cfg.url, check.expected)}`);
+    }
+    return;
+  }
+
+  if (sub === "primary") {
+    if (clearPrimary) {
+      const { domains } = (await domainsApi(cfg, adminToken, "GET", "")) as { domains: DomainRecord[] };
+      const current = domains.find((d) => d.primary);
+      if (!current) {
+        console.log(`"${cfg.site}" has no primary domain.`);
+        return;
+      }
+      await domainsApi(cfg, adminToken, "PATCH", path(current.domain), { primary: false });
+      console.log(`✓ Cleared primary domain (was ${current.domain}). No host redirects now.`);
+      return;
+    }
+    const { domains } = (await domainsApi(cfg, adminToken, "PATCH", path(target), {
+      primary: true,
+    })) as { domains: DomainRecord[] };
+    const rec = domains.find((d) => d.primary)!;
+    console.log(`✓ ${rec.domain} is now the primary domain for "${cfg.site}".`);
+    if (rec.status !== "active") console.log("  It takes effect (redirects) once the domain is active.");
+    return;
+  }
+
+  if (sub === "remove") {
+    await domainsApi(cfg, adminToken, "DELETE", path(target));
+    console.log(`✓ Removed ${target} from "${cfg.site}". Remember to delete its DNS record.`);
+    return;
+  }
+
+  console.error(DOMAIN_USAGE);
+  process.exit(1);
+}
+
 // --- shared helpers ---------------------------------------------------------
 
 async function loadConfig(): Promise<Config> {
@@ -727,8 +927,10 @@ if (import.meta.main) {
     await regenDocs();
   } else if (cmd === "delete") {
     await deleteSite();
+  } else if (cmd === "domain") {
+    await domain(process.argv.slice(3));
   } else {
-    console.log("Usage: singlepage <init|watch|rotate-key|regen-docs|delete>");
+    console.log("Usage: singlepage <init|watch|rotate-key|regen-docs|delete|domain>");
     process.exit(cmd ? 1 : 0);
   }
 }

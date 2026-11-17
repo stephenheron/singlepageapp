@@ -13,6 +13,7 @@ import { handleApi } from "./api.ts";
 import {
   siteFromHost,
   isKnownHost,
+  canonicalRedirect,
   apexResponse,
   INJECT_PATH,
   serveInjectScript,
@@ -21,6 +22,7 @@ import {
 import { FN_PREFIX, handleServer } from "./server.ts";
 import { resolveIdentity, handleMe } from "./identity.ts";
 import { startCron } from "./cron.ts";
+import { startDomainSweep } from "./domains.ts";
 
 /**
  * Per-client token-bucket check for the expensive/writable routes. Returns a 429
@@ -79,6 +81,10 @@ const server = Bun.serve<WsData>({
     }
 
     const { pathname } = url;
+
+    // Site has a primary custom domain and this isn't it -> send page loads there.
+    const redirect = canonicalRedirect(req, url, site);
+    if (redirect) return redirect;
 
     // Reserved route: per-site event stream (live reload + kv changes) over a
     // WebSocket. The socket's per-page subscription filter lives on ws.data.
@@ -143,6 +149,10 @@ const server = Bun.serve<WsData>({
 
 // Schedule each site's cron jobs from its singlepage.json.
 startCron();
+
+// Periodically re-check pending custom domains' DNS (activates them once they
+// point here — see domains.ts).
+startDomainSweep();
 
 console.log(`Serving sites from ${SITES_DIR}`);
 console.log(`Listening on http://${BASE_DOMAIN}:${server.port}`);

@@ -68,7 +68,12 @@ live-reload (CSS hot-swaps without a full reload).
 | `singlepage watch` | Initial upload, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). |
 | `singlepage rotate-key` | Issue a new deploy key for the site; the old one stops working. Also how a pre-deploy-key site gets its first key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
-| `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, and cron schedules. Local files stay; run `init` again for a fresh site. |
+| `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, cron schedules, and custom domains. Local files stay; run `init` again for a fresh site. |
+| `singlepage domain add <domain>` | Attach a custom domain (admin token). Prints the DNS record to create, then waits ~1 min for it to resolve here. `--primary` / `--no-primary` override the default (the first domain becomes primary). |
+| `singlepage domain list` | Show the site's custom domains with status (`pending` / `active`) and the last DNS check. |
+| `singlepage domain verify <domain>` | Re-check a pending domain's DNS now (the server also re-checks every 10 minutes). |
+| `singlepage domain primary <domain>` | Make a domain the canonical host (`--none` clears it, stopping redirects). |
+| `singlepage domain remove <domain>` | Detach a domain; it stops routing and its cert isn't renewed. |
 
 ## Architecture
 
@@ -85,6 +90,36 @@ in front of static files:
 | `/__kv`, `/__kv/<key>` | Per-site key/value store (see below). |
 | `/__events` | WebSocket: live reload + KV change stream. |
 | `/__inject.js` | Shared client, auto-injected into every served HTML page. |
+
+### Custom domains
+
+A site can also be served on real domains (`shop.example.com`, `example.com`)
+alongside its subdomain. Implemented in `domains.ts`; managed with
+`singlepage domain …` (admin token — attaching a domain gets a TLS cert issued
+for it, so it's an operator decision, not a deploy-key one).
+
+- **DNS-only activation.** A newly attached domain is `pending`. The server
+  resolves it (A + AAAA, following CNAMEs) and flips it to `active` once **every**
+  address is one of this server's IPs — a stray record at another host would make
+  Let's Encrypt validation fail. Checked on `add`, on `verify`, and by a
+  background sweep every 10 minutes. An active domain is never demoted by a
+  later failed check (a DNS blip shouldn't take a site down); remove it instead.
+- **Server IPs** come from resolving `BASE_DOMAIN` (it must point here anyway),
+  or from `SINGLEPAGE_PUBLIC_IPS` when set.
+- **TLS needs no Caddy changes.** Only active domains route and pass
+  `/internal/allow_domain`, so Caddy's on-demand `ask` gate issues a cert on the
+  first HTTPS visit and never attempts ACME for a domain that isn't pointed here.
+- **Primary domain.** The first domain added becomes the site's primary
+  (canonical) host. Once active, page loads (`GET`/`HEAD`) on any other host —
+  the subdomain, a `www` alias — 301 to it, so visitors get one URL and one
+  `sp_uid` identity. Reserved `/__*` routes answer on every host, so live
+  sockets, fn calls, and KV writes keep working mid-migration.
+- **DNS records:** a subdomain should `CNAME` to `<site>.<BASE_DOMAIN>` (survives a
+  server IP change); a bare domain can't hold a CNAME, so it needs `A`/`AAAA`
+  records at the server IP. Cloudflare-proxied ("orange cloud") records resolve
+  to Cloudflare, not here, and won't verify — use "DNS only".
+- **Storage:** each site's domains live in its backend-only meta table (never in
+  the synced `singlepage.json`), indexed in memory for routing.
 
 ### Server functions & cron (sandbox)
 
@@ -260,7 +295,12 @@ Two secret types, strictly scoped:
 | --- | --- | --- |
 | `POST /api/sites` | admin token | Create a site `{ name }`; returns `{ name, url, deployKey }` (key shown once). |
 | `POST /api/sites/<name>/deploy-key` | admin token | Rotate (or first-issue) the site's deploy key. |
-| `DELETE /api/sites/<name>` | admin token | Delete the site: stops cron, closes live sockets, removes all files + KV + logs. Irreversible. |
+| `DELETE /api/sites/<name>` | admin token | Delete the site: stops cron, closes live sockets, releases its custom domains, removes all files + KV + logs. Irreversible. |
+| `GET /api/sites/<name>/domains` | admin token | List the site's custom domains. |
+| `POST /api/sites/<name>/domains` | admin token | Attach `{ domain, primary? }` and check its DNS once; returns `{ domain, check }`. 409 if another site has it. |
+| `POST /api/sites/<name>/domains/<domain>/verify` | admin token | Re-check DNS; activates the domain when it points here. |
+| `PATCH /api/sites/<name>/domains/<domain>` | admin token | `{ primary: true }` makes it the canonical host; `{ primary: false }` on the primary clears it. |
+| `DELETE /api/sites/<name>/domains/<domain>` | admin token | Detach the domain. |
 | `PUT /api/sites/<name>/files?path=<rel>` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `singlepage.json`, or `.env`. |
 | `DELETE /api/sites/<name>/files?path=<rel>` | deploy key | Delete a file. |
 
@@ -275,6 +315,7 @@ guarded against traversal.
 | `SINGLEPAGE_DEPLOY_KEY` | — | Fallback deploy key for the CLI (the credentials file wins). |
 | `PORT` | `3000` | Listen port. |
 | `BASE_DOMAIN` | `localhost` | Apex domain; sites are `<site>.<BASE_DOMAIN>`. |
+| `SINGLEPAGE_PUBLIC_IPS` | resolved from `BASE_DOMAIN` | Comma-separated public IPs custom domains must resolve to before activating. |
 
 All of the following are **optional** — sensible defaults ship in the code, and
 these only need setting to tune the shared-host limits.
@@ -345,6 +386,13 @@ shell env (hence the `source` step). Required: `SINGLEPAGE_REGISTRY_SERVER`,
 `KAMAL_REGISTRY_USERNAME`/`PASSWORD`, `SINGLEPAGE_APP_TOKEN`. Optional:
 `SINGLEPAGE_SERVER_USER` (default `root`), `SINGLEPAGE_SERVER_ARCH` (default
 `amd64`). See `.kamal/secrets.sample` for the annotated list.
+
+DNS: point both `BASE_DOMAIN` and the wildcard `*.BASE_DOMAIN` at the server
+(`A`, plus `AAAA` if it has IPv6). The wildcard is what lets new sites work with
+no per-site DNS; the apex record is also how the server learns its own IPs for
+custom-domain activation (unless `SINGLEPAGE_PUBLIC_IPS` is set). Keep them
+unproxied ("DNS only") if you use Cloudflare. Caddy changes (`config/Caddyfile`)
+ship with `kamal accessory reboot caddy`, not `kamal deploy`.
 
 ---
 

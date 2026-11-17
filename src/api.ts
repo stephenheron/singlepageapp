@@ -7,6 +7,16 @@ import { closeSiteSockets, notifyReloadForPath } from "./events.ts";
 import { closeDb, ensureDb, metaGet, metaSet } from "./kv.ts";
 import { invalidate, invalidateSite } from "./sandbox.ts";
 import { rescheduleSite, stopSite } from "./cron.ts";
+import {
+  DomainError,
+  addDomain,
+  forgetSite,
+  listDomains,
+  normalizeDomain,
+  removeDomain,
+  setPrimary,
+  verifyDomain,
+} from "./domains.ts";
 
 /**
  * Keep the running server in sync with an uploaded/deleted source file: drop any
@@ -145,6 +155,89 @@ function resolveSiteFile(name: string, relpath: string): string | null {
 }
 
 /**
+ * Custom-domain management for one site (admin token):
+ *
+ *   GET    /api/sites/<name>/domains                  -> { domains }
+ *   POST   /api/sites/<name>/domains { domain, primary? }
+ *                                                     -> 201 { domain, check }  (checks DNS once)
+ *   POST   /api/sites/<name>/domains/<domain>/verify  -> { domain, check }       (re-check DNS)
+ *   PATCH  /api/sites/<name>/domains/<domain> { primary: boolean }
+ *                                                     -> { domains }
+ *   DELETE /api/sites/<name>/domains/<domain>         -> { ok, deleted }
+ */
+async function handleDomains(req: Request, m: RegExpMatchArray): Promise<Response> {
+  if (!authorized(req)) return json({ error: "unauthorized" }, 401);
+  const name = decodeURIComponent(m[1]!);
+  if (!/^[a-z0-9-]+$/.test(name)) return json({ error: "invalid site name" }, 400);
+  if (!existsSync(join(SITES_DIR, name))) return json({ error: "unknown site" }, 404);
+
+  let domain: string | null = null;
+  if (m[2]) {
+    const norm = normalizeDomain(decodeURIComponent(m[2]));
+    if ("error" in norm) return json({ error: norm.error }, 400);
+    domain = norm.domain;
+  }
+  const verify = Boolean(m[3]);
+
+  try {
+    // Collection: list + add.
+    if (domain === null) {
+      if (verify) return json({ error: "not found" }, 404);
+      if (req.method === "GET") return json({ domains: listDomains(name) });
+      if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
+
+      let body: { domain?: unknown; primary?: unknown };
+      try {
+        body = (await req.json()) as typeof body;
+      } catch {
+        return json({ error: "invalid JSON body" }, 400);
+      }
+      const norm = normalizeDomain(body?.domain);
+      if ("error" in norm) return json({ error: norm.error }, 400);
+      const primary = typeof body.primary === "boolean" ? body.primary : undefined;
+      addDomain(name, norm.domain, primary);
+      // Try activating straight away: if DNS was set up first, it's live now.
+      const result = await verifyDomain(name, norm.domain);
+      return json({ domain: result.record, check: result.check }, 201);
+    }
+
+    // One domain: verify / set primary / remove.
+    if (verify) {
+      if (req.method !== "POST") return json({ error: "method not allowed" }, 405);
+      const result = await verifyDomain(name, domain);
+      return json({ domain: result.record, check: result.check });
+    }
+    if (req.method === "PATCH") {
+      let body: { primary?: unknown };
+      try {
+        body = (await req.json()) as typeof body;
+      } catch {
+        return json({ error: "invalid JSON body" }, 400);
+      }
+      if (typeof body?.primary !== "boolean") {
+        return json({ error: "'primary' (boolean) is required" }, 400);
+      }
+      const current = listDomains(name).find((r) => r.domain === domain);
+      if (!current) return json({ error: `${domain} is not attached to this site` }, 404);
+      // primary:false only clears it if this domain holds it; otherwise a no-op.
+      const target = body.primary ? domain : current.primary ? null : undefined;
+      const domains = target === undefined ? listDomains(name) : setPrimary(name, target);
+      return json({ domains });
+    }
+    if (req.method === "DELETE") {
+      if (!removeDomain(name, domain)) {
+        return json({ error: `${domain} is not attached to this site` }, 404);
+      }
+      return json({ ok: true, domain, deleted: true });
+    }
+    return json({ error: "method not allowed" }, 405);
+  } catch (err) {
+    if (err instanceof DomainError) return json({ error: err.message }, err.status);
+    throw err;
+  }
+}
+
+/**
  * Management API (host-agnostic; mounted under /api/).
  *
  * Auth model: site creation and deploy-key rotation require the admin token
@@ -196,10 +289,16 @@ export async function handleApi(req: Request, url: URL): Promise<Response> {
     stopSite(name);
     invalidateSite(name);
     closeSiteSockets(name);
+    forgetSite(name); // its custom domains stop routing (and stop passing the TLS gate)
     closeDb(name);
     await rm(join(SITES_DIR, name), { recursive: true, force: true });
     return json({ ok: true, name, deleted: true });
   }
+
+  // Custom domains (admin only — attaching a domain leads to a TLS cert being
+  // issued for it, so it's an operator decision, not a deploy-key one).
+  const domainsMatch = url.pathname.match(/^\/api\/sites\/([^/]+)\/domains(?:\/([^/]+))?(\/verify)?$/);
+  if (domainsMatch) return handleDomains(req, domainsMatch);
 
   // Rotate a site's deploy key (admin only) -> returns the new key (shown once).
   // Also how a key is first issued for a site created before deploy keys existed.
