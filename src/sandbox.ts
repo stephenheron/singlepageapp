@@ -1,4 +1,5 @@
 import { readFileSync, statSync } from "node:fs";
+import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { lookup } from "node:dns/promises";
 import {
@@ -35,6 +36,9 @@ const MEMORY_LIMIT_BYTES = 64 * 1024 * 1024; // 64 MB heap per context
 const MAX_STACK_BYTES = 1024 * 1024; // 1 MB stack
 const FETCH_TIMEOUT_MS = 55_000; // per outbound request (must fit within a run's deadline)
 const FETCH_MAX_BODY_BYTES = 5 * 1024 * 1024; // cap response size
+// Async work that resumes after a call has returned (an un-awaited fetch, a
+// timer) may run this long past the call's deadline before it's interrupted.
+const LATE_JOB_GRACE_MS = 1_000;
 
 // --- One-time WASM module init ----------------------------------------------
 
@@ -104,20 +108,40 @@ export async function blockedHostReason(
   return null;
 }
 
+// Test-only: hosts (host:port) the SSRF guard lets through, so tests can fetch
+// from a local server. Empty in production.
+const testFetchHosts = new Set<string>();
+export function __allowFetchHostsForTests(hosts: string[]): void {
+  testFetchHosts.clear();
+  for (const h of hosts) testFetchHosts.add(h);
+}
+
+type FetchRequest = {
+  url: string;
+  method?: string;
+  headers?: [string, string][];
+  body?: string;
+  bodyB64?: string;
+  redirect?: "follow" | "manual" | "error";
+};
+
 /**
- * Host-side fetch, JSON-in / JSON-out, with protocol + SSRF + size guards.
- * Redirects are followed MANUALLY (`redirect: "manual"`) so every hop's
- * destination is re-validated — a single `redirect: "follow"` would let a public
- * URL bounce to a private/metadata address unchecked.
+ * Host side of the VM's `fetch` (sandbox-runtime/fetch.js), JSON-in / JSON-out, with
+ * protocol + SSRF + size guards. Redirects are followed MANUALLY so every hop's
+ * destination is re-validated — `redirect: "follow"` on the real fetch would let
+ * a public URL bounce to a private/metadata address unchecked. The response
+ * body comes back as text when it's valid UTF-8, otherwise as base64.
  */
 async function hostFetch(argsJson: string): Promise<string> {
   const fail = (error: string) => JSON.stringify({ error });
   try {
-    const { url, init } = JSON.parse(argsJson) as { url: string; init: any };
-    let currentUrl = url;
-    let method: string | undefined = init?.method;
-    let body: unknown = init?.body;
-    const headers = init?.headers;
+    const req = JSON.parse(argsJson) as FetchRequest;
+    let currentUrl = req.url;
+    let method = req.method ?? "GET";
+    let body: string | Uint8Array | undefined =
+      req.bodyB64 !== undefined ? Buffer.from(req.bodyB64, "base64") : req.body;
+    const headers = new Headers(req.headers ?? []);
+    const redirectMode = req.redirect ?? "follow";
 
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), FETCH_TIMEOUT_MS);
@@ -130,46 +154,65 @@ async function hostFetch(argsJson: string): Promise<string> {
           return fail(`invalid url: ${currentUrl}`);
         }
         if (u.protocol !== "http:" && u.protocol !== "https:") return fail("protocol not allowed");
-        const reason = await blockedHostReason(u.hostname);
-        if (reason) return fail(reason);
+        if (!testFetchHosts.has(u.host)) {
+          const reason = await blockedHostReason(u.hostname);
+          if (reason) return fail(`${reason} (${u.hostname})`);
+        }
 
-        const res = await fetch(u, {
-          method,
-          headers,
-          body: body as any,
-          redirect: "manual",
-          signal: ctrl.signal,
-        });
+        const res = await fetch(u, { method, headers, body, redirect: "manual", signal: ctrl.signal });
 
         // Follow redirects ourselves, re-validating each destination.
-        if (res.status >= 300 && res.status < 400 && res.headers.has("location")) {
+        const isRedirect = res.status >= 300 && res.status < 400 && res.headers.has("location");
+        if (isRedirect && redirectMode === "error") return fail("redirect not allowed (redirect: \"error\")");
+        if (isRedirect && redirectMode === "follow") {
           if (hop >= MAX_REDIRECTS) return fail("too many redirects");
-          let next: URL;
           try {
-            next = new URL(res.headers.get("location")!, u); // resolve relative
+            currentUrl = new URL(res.headers.get("location")!, u).href; // resolve relative
           } catch {
             return fail("invalid redirect location");
           }
-          currentUrl = next.href;
           // 307/308 preserve method + body; 301/302/303 drop to GET with no body
           // so a sensitive request body is never replayed to a redirect target.
           if (res.status !== 307 && res.status !== 308) {
             method = "GET";
             body = undefined;
+            headers.delete("content-type");
+            headers.delete("content-length");
           }
           continue;
         }
 
-        const buf = await res.arrayBuffer();
+        const declared = Number(res.headers.get("content-length"));
+        if (Number.isFinite(declared) && declared > FETCH_MAX_BODY_BYTES) return fail("response too large");
+        const buf = new Uint8Array(await res.arrayBuffer());
         if (buf.byteLength > FETCH_MAX_BODY_BYTES) return fail("response too large");
-        const outHeaders: Record<string, string> = {};
-        res.headers.forEach((v, k) => (outHeaders[k] = v));
-        return JSON.stringify({
-          status: res.status,
-          ok: res.ok,
-          headers: outHeaders,
-          body: new TextDecoder().decode(buf),
+
+        // fetch already decoded the body, so the encoding/length headers no
+        // longer describe it.
+        // set-cookie can't be comma-joined, so it's sent as one entry per cookie.
+        const outHeaders: [string, string][] = [];
+        res.headers.forEach((v, k) => {
+          if (k !== "content-encoding" && k !== "content-length" && k !== "set-cookie") outHeaders.push([k, v]);
         });
+        for (const c of res.headers.getSetCookie()) outHeaders.push(["set-cookie", c]);
+
+        const out: Record<string, unknown> = {
+          status: res.status,
+          statusText: res.statusText,
+          url: u.href,
+          redirected: hop > 0,
+          headers: outHeaders,
+        };
+        const nullBody = res.status === 204 || res.status === 205 || res.status === 304 || method === "HEAD";
+        if (nullBody) out.body = null;
+        else {
+          try {
+            out.body = new TextDecoder("utf-8", { fatal: true }).decode(buf);
+          } catch {
+            out.bodyB64 = Buffer.from(buf).toString("base64");
+          }
+        }
+        return JSON.stringify(out);
       }
     } finally {
       clearTimeout(timer);
@@ -179,10 +222,45 @@ async function hostFetch(argsJson: string): Promise<string> {
   }
 }
 
+// --- Host-backed web APIs (sync) -----------------------------------------------
+// The VM-side halves live in sandbox-runtime/host-bridges.js.
+
+/** digest / HMAC for the VM's crypto.subtle. */
+function hostCrypto(argsJson: string): string {
+  try {
+    const req = JSON.parse(argsJson) as { op: "digest" | "hmac"; hash: string; dataB64: string; keyB64?: string };
+    if (!["sha1", "sha256", "sha384", "sha512"].includes(req.hash)) return JSON.stringify({ error: `unsupported hash ${req.hash}` });
+    const data = Buffer.from(req.dataB64, "base64");
+    const out =
+      req.op === "digest"
+        ? createHash(req.hash).update(data).digest()
+        : createHmac(req.hash, Buffer.from(req.keyB64 ?? "", "base64")).update(data).digest();
+    return JSON.stringify({ b64: out.toString("base64") });
+  } catch (e) {
+    return JSON.stringify({ error: (e as Error).message });
+  }
+}
+
+// The web-platform runtime (sandbox-runtime/: npm polyfills + host bridges),
+// bundled once at startup and evaluated into every context before the prelude.
+async function buildRuntime(): Promise<string> {
+  const result = await Bun.build({
+    entrypoints: [join(import.meta.dir, "sandbox-runtime", "index.js")],
+    target: "browser",
+    format: "iife",
+    define: { "process.env.NODE_ENV": '"production"' },
+  });
+  if (!result.success || !result.outputs[0]) {
+    throw new AggregateError(result.logs, "the sandbox runtime failed to build");
+  }
+  return result.outputs[0].text();
+}
+const RUNTIME = await buildRuntime();
+
 // --- VM prelude --------------------------------------------------------------
-// Plain JS evaluated inside the VM. Builds the friendly `globalThis.__ctx` API
-// on top of the raw __host_* functions the host installs on the global object.
-// __host_fetch returns a promise the host settles, so `fetch` simply awaits it.
+// Plain JS evaluated inside the VM after the sandbox runtime. Builds the friendly
+// `globalThis.__ctx` API on top of the raw __host_* functions the host installs
+// on the global object.
 
 const PRELUDE = `
 globalThis.__ctx = (() => {
@@ -208,18 +286,8 @@ globalThis.__ctx = (() => {
     remove(key) { __host_kv_remove(String(key)); },
     keys() { return JSON.parse(__host_kv_keys()); },
   };
-  async function fetch(url, init) {
-    const res = JSON.parse(await __host_fetch(JSON.stringify({ url: String(url), init: init || null })));
-    if (res.error) throw new Error("fetch failed: " + res.error);
-    return {
-      status: res.status,
-      ok: res.ok,
-      headers: res.headers,
-      text: async () => res.body,
-      json: async () => JSON.parse(res.body),
-    };
-  }
-  globalThis.fetch = fetch;
+  // fetch is the standard one from sandbox-runtime/fetch.js (SSRF-guarded on the host).
+  const fetch = globalThis.fetch;
   const resp = (ct) => (body, init) => ({
     status: (init && init.status) || 200,
     headers: Object.assign({ "content-type": ct }, (init && init.headers) || {}),
@@ -264,7 +332,12 @@ const DRIVER = `(async () => {
   const input = JSON.parse(globalThis.__input);
   globalThis.__ctx.user = globalThis.__user ? globalThis.__makeUser(globalThis.__user) : null;
   globalThis.__ctx.env = Object.freeze(JSON.parse(globalThis.__env));
-  const out = await globalThis.__handler(input, globalThis.__ctx);
+  let out = await globalThis.__handler(input, globalThis.__ctx);
+  if (out instanceof Response) {
+    const headers = {};
+    out.headers.forEach((v, k) => { headers[k] = v; });
+    out = { status: out.status, headers, body: await out.text() };
+  }
   return JSON.stringify(out === undefined ? null : out);
 })()`;
 
@@ -289,6 +362,9 @@ type Entry = {
   counted: boolean; // currently counts against the pool's live cap
   refs: number; // active run + in-flight fetches keeping this context alive
   retired: boolean; // no longer reusable; dispose once `refs` hits 0
+  running: boolean; // a runModule call is executing on this context right now
+  runDeadline: number; // the current/last call's deadline; caps timers and late jobs
+  sleeps: Map<number, (outcome: "fired" | "cancelled") => void>; // pending timers
 };
 
 type Pool = {
@@ -497,6 +573,9 @@ async function loadEntry(
     counted: true,
     refs: 0,
     retired: false,
+    running: false,
+    runDeadline: Date.now(),
+    sleeps: new Map(),
   };
   const install = (name: string, handle: QuickJSHandle) => {
     context.setProp(context.global, name, handle);
@@ -524,7 +603,19 @@ async function loadEntry(
             const h = context.newString(out);
             deferred.resolve(h);
             h.dispose();
-            context.runtime.executePendingJobs(); // resume the awaiting VM code
+            // Resume the awaiting VM code. This can run after the call itself has
+            // returned (detached work, timers), when runModule's interrupt handler
+            // is gone — so bound it by the call's deadline here too, and retire a
+            // context that had to be interrupted.
+            const limit = entry.running ? entry.runDeadline : entry.runDeadline + LATE_JOB_GRACE_MS;
+            context.runtime.setInterruptHandler(shouldInterruptAfterDeadline(limit));
+            const jobs = context.runtime.executePendingJobs();
+            if (jobs.error) {
+              const msg = String(context.dump(jobs.error)?.message ?? context.dump(jobs.error));
+              jobs.error.dispose();
+              if (/interrupt/i.test(msg)) entry.retired = true;
+            }
+            if (!entry.running) context.runtime.removeInterruptHandler(); // a live call keeps its own
           }
           entry.refs--;
           settleEntry(entry); // last ref out -> reuse if healthy, else dispose
@@ -582,10 +673,52 @@ async function loadEntry(
   // Async fetch via the deferred-promise model: return a promise the host settles.
   installAsync("__host_fetch", hostFetch);
 
+  // Host halves of the runtime's bridges (sandbox-runtime/host-bridges.js).
+  install(
+    "__host_crypto",
+    context.newFunction("__host_crypto", (argsH) => context.newString(hostCrypto(context.getString(argsH)))),
+  );
+  install(
+    "__host_random",
+    context.newFunction("__host_random", (nH) => {
+      const n = Math.min(65536, Math.max(0, Math.floor(context.getNumber(nH))));
+      return context.newString(randomBytes(n).toString("base64"));
+    }),
+  );
+  install("__host_uuid", context.newFunction("__host_uuid", () => context.newString(randomUUID())));
+
+  // Timers: each sleep is capped at the current call's deadline and reports
+  // "cancelled" when cut short, so a forgotten setInterval can't hold a pooled
+  // context forever. Every pending sleep holds a ref (via installAsync).
+  installAsync(
+    "__host_sleep",
+    (argsJson) =>
+      new Promise<string>((resolveSleep) => {
+        const { id, ms } = JSON.parse(argsJson) as { id: number; ms: number };
+        const untilDeadline = Math.max(0, entry.runDeadline - Date.now());
+        const wait = Math.min(Math.max(0, ms), untilDeadline);
+        const settle = (outcome: "fired" | "cancelled") => {
+          if (!entry.sleeps.delete(id)) return; // already settled
+          clearTimeout(timer);
+          resolveSleep(outcome);
+        };
+        const timer = setTimeout(() => settle(ms <= untilDeadline ? "fired" : "cancelled"), wait);
+        entry.sleeps.set(id, settle);
+      }),
+  );
+  install(
+    "__host_clear_sleep",
+    context.newFunction("__host_clear_sleep", (idH) => {
+      entry.sleeps.get(context.getNumber(idH))?.("cancelled");
+      return context.undefined;
+    }),
+  );
+
   // Build the ctx API, then load the user's module and pin its default export.
   // Dispose the eval result — the prelude's last expression is the assignment
   // `globalThis.__ctx = (...)`, so its value handle pins the whole ctx graph.
   try {
+    context.unwrapResult(context.evalCode(RUNTIME, "sandbox-runtime.js")).dispose();
     context.unwrapResult(context.evalCode(PRELUDE, "prelude.js")).dispose();
 
     const userSource = await Bun.file(abs).text();
@@ -699,6 +832,8 @@ export async function runModule(
   const { context } = entry;
   entry.refs++; // keep this checked-out context alive for the duration of the run
   const deadline = Date.now() + opts.deadlineMs;
+  entry.runDeadline = deadline;
+  entry.running = true;
   let timedOut = false; // a timed-out/interrupted context is discarded, not reused
   try {
     context.runtime.setInterruptHandler(shouldInterruptAfterDeadline(deadline));
@@ -756,6 +891,7 @@ export async function runModule(
     if (r.timeout) timedOut = true;
     return r;
   } finally {
+    entry.running = false;
     if (context.alive) context.runtime.removeInterruptHandler();
     entry.refs--; // drop the run ref
     releaseEntry(entry, timedOut); // reuse if healthy, else discard

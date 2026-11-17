@@ -25,7 +25,10 @@ test("buildSkillMd renders the bundled template with project values", () => {
     expect(md).toContain(section);
   }
   expect(md).toContain('import { formatDate } from "../shared/dates.js"');
-  expect(md).toContain("Bare package imports");
+  // npm packages arrive via CLI bundling; the guide must say so and name the limits.
+  expect(md).toContain("**bundles** each `server/` and `cron/` file");
+  expect(md).toContain('import { z } from "zod"');
+  expect(md).toContain("**Not available:** the filesystem");
 });
 
 test("buildSkillMd starts with valid frontmatter naming the skill", () => {

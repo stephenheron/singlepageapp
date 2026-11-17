@@ -131,8 +131,10 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
     `set(key, value, { class })`.
   - `ctx.json(data, init?)`, `ctx.text(body, init?)`, `ctx.html(body, init?)` —
     response helpers.
-  - `ctx.fetch(url, init?)` — outbound HTTP. Loopback/private/link-local hosts are
-    blocked (SSRF guard); public hosts only.
+  - `ctx.fetch(url, init?)` — outbound HTTP; the same standard `fetch` as the
+    global (returns a `Response`: `res.ok`, `res.headers.get(...)`, `res.json()`,
+    `res.arrayBuffer()`, …). Loopback/private/link-local hosts are blocked (SSRF
+    guard); public hosts only; responses are capped at 5 MB.
   - `ctx.user` — the calling visitor (see "Per-user data" above), or `null` when
     there's no caller (cron). `ctx.user.id` is the verified id; `ctx.user.kv` is
     that visitor's private store (`get/set/remove/keys`), the server-side twin of
@@ -144,16 +146,31 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
     (see "Secrets" below). Absent keys are `undefined`. Backend-only — never
     exposed to the browser.
 
-Server and cron modules can share code using relative JavaScript imports. Imports
-may remain within the site root, including across directories:
+`singlepage watch` **bundles** each `server/` and `cron/` file before uploading
+it, so server code can use npm packages, shared code from anywhere in the
+project, and TypeScript:
 
-```js
-import { formatDate } from "../shared/dates.js";
+```ts
+// server/signup.ts
+import { z } from "zod";                        // from the project's node_modules
+import { formatDate } from "../shared/dates.js"; // shared code; .js finds dates.ts too
 ```
 
-Bare package imports, URL imports, absolute paths, and paths outside the site are
-not available. The sandbox has **no filesystem and no Node APIs** — only imported
-site modules and the `ctx` surface above.
+Install packages in the project as usual (`bun add zod`). Pick packages that
+work in a browser or edge runtime: the code runs in a sandbox, not Node. A
+handler may return a `Response` as well as `ctx.json(...)`.
+
+What's available: standard `fetch`/`Request`/`Response`/`Headers`, `URL`,
+`URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
+`crypto.randomUUID`/`getRandomValues`/`subtle` (digest + HMAC only),
+`setTimeout`/`setInterval`, `AbortController`, `structuredClone`, `Buffer`, and
+`node:crypto` hashes/HMAC/random. **Not available:** the filesystem (`fs`),
+processes, raw sockets (`net`/`http`), `Bun.*`, streams (`Response.body` is
+null), `Blob`/`File`, and ciphers/key pairs. Importing `fs`, `child_process`,
+`http` and the like fails the build with a reason — store data with `ctx.kv`,
+call out with `fetch`. If a build fails, `watch` prints the error and the last
+working version stays live. Timers stop at the call's deadline (60 s for
+requests, 30 s for cron).
 
 ## Secrets — `.env`
 

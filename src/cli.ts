@@ -3,6 +3,7 @@ import { basename, join } from "node:path";
 import { mkdir, stat } from "node:fs/promises";
 import { watch as fsWatch } from "node:fs";
 import skillBody from "./skill-template.md" with { type: "text" };
+import { CODE_DIRS, bundleEntry, bundledPath, isCodeEntry } from "./bundle.ts";
 
 const CONFIG = "singlepage.json";
 const SCAFFOLD_DIRS = ["public", "server", "cron"];
@@ -405,23 +406,24 @@ async function envSyncBlocked(relpath: string): Promise<boolean> {
   return true;
 }
 
-async function uploadPath(cfg: Config, relpath: string): Promise<boolean> {
+/** Upload `relpath` — the local file, or `body` when given (a bundle). `label` is what's logged. */
+async function uploadPath(cfg: Config, relpath: string, body?: string, label = relpath): Promise<boolean> {
   // Skip (but treat as reconciled) an unsafe .env so we don't retry-spam.
-  if (await envSyncBlocked(relpath)) return true;
+  if (body === undefined && (await envSyncBlocked(relpath))) return true;
   try {
     const res = await fetch(fileUrl(cfg, relpath), {
       method: "PUT",
       headers: authHeaders(),
-      body: Bun.file(relpath),
+      body: body ?? Bun.file(relpath),
     });
     if (!res.ok) {
-      console.error(`  ✗ upload ${relpath} → ${res.status}`);
+      console.error(`  ✗ upload ${label} → ${res.status}`);
       return false;
     }
-    console.log(`  ↑ ${relpath}`);
+    console.log(`  ↑ ${label}`);
     return true;
   } catch (err) {
-    console.error(`  ✗ upload ${relpath} → ${(err as Error).message}`);
+    console.error(`  ✗ upload ${label} → ${(err as Error).message}`);
     return false;
   }
 }
@@ -445,8 +447,10 @@ async function deletePath(cfg: Config, relpath: string): Promise<boolean> {
 }
 
 /**
- * Snapshot of every synced file -> a cheap change signature (mtime:size).
- * Used both as the initial upload set and as the baseline for reconcile diffs.
+ * Snapshot of every byte-for-byte synced file -> a cheap change signature
+ * (mtime:size). Used both as the initial upload set and as the baseline for
+ * reconcile diffs. server/ and cron/ source files are left out: they're bundled
+ * and uploaded by the code sync below.
  */
 async function snapshotFiles(): Promise<Map<string, string>> {
   const map = new Map<string, string>();
@@ -461,11 +465,127 @@ async function snapshotFiles(): Promise<Map<string, string>> {
   for (const dir of SYNC_DIRS) {
     const glob = new Bun.Glob("**/*");
     for await (const rel of glob.scan({ cwd: dir, onlyFiles: true })) {
-      await add(`${dir}/${rel}`);
+      const path = `${dir}/${rel}`;
+      if (!isCodeEntry(path)) await add(path);
     }
   }
   for (const f of EXTRA_FILES) await add(f);
   return map;
+}
+
+// --- code sync (bundled server/ and cron/) -----------------------------------
+
+type Sem = <T>(fn: () => Promise<T>) => Promise<T>;
+
+/**
+ * Keeps the server's server/ and cron/ code in step with the project: each
+ * entry file is bundled (npm packages, shared code and TypeScript included;
+ * see bundle.ts) and the bundle is uploaded at the entry's path with a .js
+ * extension. An entry is rebuilt only when one of the files it was built from
+ * changes, so edits to shared/ or node_modules are picked up too, and only
+ * re-uploaded when the bundle's bytes change. A failed build is reported and
+ * the last good bundle stays live.
+ */
+function makeCodeSync(cfg: Config, sem: Sem) {
+  const uploaded = new Map<string, string>(); // uploaded path -> bundle hash on the server
+  const built = new Map<string, { out: string; hash: string; inputs: Map<string, number> }>();
+  const reported = new Map<string, string>(); // entry -> last error shown (no repeats)
+
+  const report = (rel: string, error: string) => {
+    if (reported.get(rel) === error) return;
+    reported.set(rel, error);
+    console.error(`  ✗ build ${rel} — keeping the last good version on the server:\n${error.replace(/^/gm, "      ")}`);
+  };
+
+  async function entries(): Promise<string[]> {
+    const out: string[] = [];
+    for (const dir of CODE_DIRS) {
+      try {
+        for await (const rel of new Bun.Glob("**/*").scan({ cwd: dir, onlyFiles: true })) {
+          if (isCodeEntry(`${dir}/${rel}`)) out.push(`${dir}/${rel}`);
+        }
+      } catch {
+        // dir doesn't exist (yet)
+      }
+    }
+    return out.sort();
+  }
+
+  async function inputsChanged(inputs: Map<string, number>): Promise<boolean> {
+    for (const [path, mtime] of inputs) {
+      try {
+        if ((await stat(path)).mtimeMs !== mtime) return true;
+      } catch {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  async function syncEntry(rel: string, out: string): Promise<void> {
+    const prev = built.get(rel);
+    if (prev && uploaded.get(out) === prev.hash && !(await inputsChanged(prev.inputs))) return;
+
+    const res = await bundleEntry(rel);
+    if (!res.ok) {
+      built.delete(rel); // retried every pass until it builds
+      return report(rel, res.error);
+    }
+    if (reported.delete(rel)) console.log(`  ✓ build ${rel} fixed`);
+    const inputs = new Map<string, number>();
+    for (const path of res.inputs) {
+      try {
+        inputs.set(path, (await stat(path)).mtimeMs);
+      } catch {
+        // generated/virtual input — nothing to watch
+      }
+    }
+    const hash = Bun.hash(res.code).toString(16);
+    built.set(rel, { out, hash, inputs });
+    if (uploaded.get(out) === hash) return;
+    if (await sem(() => uploadPath(cfg, out, res.code, out === rel ? `${out} (bundled)` : `${out} (bundled from ${rel})`))) {
+      uploaded.set(out, hash);
+    }
+  }
+
+  async function pass(): Promise<void> {
+    const byOut = new Map<string, string[]>();
+    for (const rel of await entries()) {
+      const out = bundledPath(rel);
+      byOut.set(out, [...(byOut.get(out) ?? []), rel]);
+    }
+    await Promise.all(
+      [...byOut].map(([out, sources]) =>
+        sources.length > 1
+          ? report(out, `${sources.join(" and ")} would both upload as ${out}; rename one`)
+          : syncEntry(sources[0]!, out),
+      ),
+    );
+    // Entries deleted locally: remove their bundles from the server.
+    for (const out of [...uploaded.keys()]) {
+      if (byOut.has(out)) continue;
+      if (await sem(() => deletePath(cfg, out))) uploaded.delete(out);
+    }
+    for (const rel of [...built.keys()]) if (!byOut.has(bundledPath(rel))) built.delete(rel);
+  }
+
+  // Passes never overlap; a request during a pass schedules one more after it.
+  let running: Promise<void> | null = null;
+  let again = false;
+  return function sync(): Promise<void> {
+    if (running) {
+      again = true;
+      return running;
+    }
+    running = (async () => {
+      do {
+        again = false;
+        await pass();
+      } while (again);
+      running = null;
+    })();
+    return running;
+  };
 }
 
 // --- watch ------------------------------------------------------------------
@@ -488,6 +608,8 @@ async function watch() {
   const files = [...snapshot.keys()];
   console.log(`Uploading ${files.length} file(s) to ${cfg.endpoint} (site "${cfg.site}")...`);
   await Promise.all(files.map((rel) => sem(() => uploadPath(cfg, rel))));
+  const syncCode = makeCodeSync(cfg, sem);
+  await syncCode();
 
   // 2) Per-path worker — serializes transfers for a single path so overlapping
   //    edits never produce out-of-order PUTs; each pass re-derives the action
@@ -533,6 +655,7 @@ async function watch() {
   //    pump anything that differs. This catches what fs.watch misses on macOS
   //    (files in newly-created subdirectories, coalesced burst events).
   async function reconcile() {
+    void syncCode(); // rebuilds only entries whose inputs changed
     const cur = await snapshotFiles();
     for (const [rel, sig] of cur) {
       if (snapshot.get(rel) !== sig) {

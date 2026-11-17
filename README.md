@@ -65,7 +65,7 @@ live-reload (CSS hot-swaps without a full reload).
 | Command | What it does |
 | --- | --- |
 | `singlepage init` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). |
-| `singlepage watch` | Initial upload, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). |
+| `singlepage watch` | Initial upload, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). |
 | `singlepage rotate-key` | Issue a new deploy key for the site; the old one stops working. Also how a pre-deploy-key site gets its first key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
 | `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, and cron schedules. Local files stay; run `init` again for a fresh site. |
@@ -97,14 +97,78 @@ filesystem or process. A server function default-exports a handler:
 export default (req, ctx) => ctx.json({ hello: req.query.name ?? "world" });
 ```
 
-Server and cron files can import other JavaScript modules from the same site with
-relative paths (for example, `import { format } from "../shared/format.js"`). Bare
-package, URL, absolute, and paths outside the site are not available in the sandbox.
+#### npm packages, shared code and TypeScript (CLI bundling)
+
+`singlepage watch` bundles every `server/` and `cron/` entry file (`.js`, `.mjs`,
+`.ts`, `.tsx`, …) with `Bun.build` before uploading it (`bundle.ts`). The bundle
+is a single self-contained ES module uploaded at the entry's path with a `.js`
+extension (`server/hello.ts` → `server/hello.js`), so on the server nothing
+changes: the sandbox's module loader just never has an import to follow. That
+means server code can:
+
+- `import { z } from "zod"` — packages come from the project's own
+  `node_modules` (`bun add` / `npm install` as usual), resolved with browser
+  conditions so packages pick their portable builds;
+- import shared code from anywhere in the project (`../shared/format.ts`);
+- be written in TypeScript.
+
+Pure-JS Node built-ins Bun can polyfill (`buffer`, `path`, `events`, `util`,
+`url`, …) work, and the global `Buffer` is provided when the code uses it.
+`node:crypto` is replaced with a small host-backed shim (`bundle-shims.ts`):
+`createHash`, `createHmac`, `randomBytes`, `randomUUID`, `randomInt`,
+`timingSafeEqual`; ciphers, key pairs, `pbkdf2`/`scrypt` throw. Site code that
+imports the filesystem, processes or sockets (`fs`, `child_process`, `net`,
+`http`, `bun:*`, …) fails the build with a reason. A failed build is reported in
+the `watch` output and the last good bundle stays live. An entry is rebuilt only
+when one of the files it was built from changes, and re-uploaded only when the
+bundle's bytes change.
+
+Uploading unbundled files through the API still works: the sandbox follows
+relative imports that stay inside the site, and rejects bare, URL, absolute and
+outside-the-site imports.
+
+#### Web APIs in the sandbox
+
+QuickJS is a bare engine, so `src/sandbox-runtime/` adds the web APIs packages
+expect. It's bundled once at server startup and evaluated into every context.
+The APIs come from existing polyfills: core-js (`URL`, `URLSearchParams`,
+`DOMException`), whatwg-fetch (`Headers`/`Request`/`Response`, with small
+patches for a runtime without `Blob`), text-encoding-utf-8, event-target-shim,
+abortcontroller-polyfill, @ungap/structured-clone and base-64. The only
+hand-written parts are what has to cross into the host — timers, secure
+randomness, hashing and `fetch` (`host-bridges.js`, `fetch.js`) — plus a
+minimal string-only `FormData`, since the available polyfills need `Blob`.
+Hashing is host-backed because pure-JS hashing in QuickJS is ~250× slower than
+native (SHA-256 of 1 MB: ~500 ms vs 2 ms; PBKDF2 at 100k iterations: ~10 s).
+The runtime is ~250 KB, so a fresh context costs ~11 ms; warm calls reuse
+pooled contexts.
+
+Available:
+
+- `fetch`, `Request`, `Response`, `Headers` — standard shapes: `res.headers.get()`,
+  `res.json()` / `text()` / `arrayBuffer()` / `bytes()`, `clone()`, binary
+  request and response bodies, `redirect: "follow" | "manual" | "error"`,
+  `getSetCookie()`, abort via `signal`. `ctx.fetch` is the same function.
+- `URL`, `URLSearchParams`.
+- `TextEncoder`, `TextDecoder` (UTF-8, streaming), `atob`, `btoa`.
+- `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle` (`digest`;
+  HMAC `importKey`/`sign`/`verify`).
+- `setTimeout`/`setInterval` and their `clear*`, `queueMicrotask`,
+  `AbortController`/`AbortSignal` (incl. `timeout()` and `any()`),
+  `EventTarget`, `Event`, `DOMException`, `structuredClone`, `performance.now`,
+  `FormData` (string fields only).
+
+Not provided: streams (`Response.body` is `null`), `Blob`/`File`, `FormData` as a
+request body, and the rest of `crypto.subtle`; these throw a clear error. Timers
+are capped at the call's deadline: a `setInterval` left running is stopped then,
+so a pooled context doesn't stay busy.
 
 - **`req`** — `{ method, path, query, headers, body }`.
 - **`ctx`** — `{ kv, console, fetch, json, text, html, user, env }`. `ctx.fetch`
-  is guarded against SSRF (loopback/private/link-local hosts blocked); `console`
-  output is captured as logs. `ctx.env` exposes the site's secrets (below).
+  (the same function as the global `fetch`) is guarded against SSRF
+  (loopback/private/link-local hosts blocked, every redirect re-checked, 5 MB
+  response cap); `console` output is captured as logs. `ctx.env` exposes the
+  site's secrets (below). A handler may also return a `Response`.
 
 Cron jobs are `cron/<name>.js`, scheduled from the `cron` map in
 `singlepage.json` (`{ "<name>": "<cron expression>" }`) and run with the same
