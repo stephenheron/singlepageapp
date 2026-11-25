@@ -1,0 +1,48 @@
+[package]
+name = "rolldown-bundler-spike"
+version = "0.0.0"
+edition = "2024"
+publish = false
+build = "build.rs"
+
+# Standalone: deliberately not part of the repo's root workspace.
+[workspace]
+
+[lib]
+path = "src/lib.rs"
+
+[[bin]]
+name = "spbundle"
+path = "src/main.rs"
+
+# Every rolldown crate is pinned exactly: the 1.x crates publish breaking
+# changes in minor releases (see FINDINGS.md), and they must all agree.
+[dependencies]
+rolldown = "=1.3.2"
+rolldown_plugin = "=1.3.2"
+rolldown_common = "=1.3.2"
+rolldown_error = "=1.3.2"
+arcstr = "1"
+anyhow = "1"
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+# build.rs pre-bundles the Node polyfills (polyfills/node_modules) with the
+# same bundler, so the binary embeds them and needs no node_modules at runtime.
+[build-dependencies]
+rolldown = "=1.3.2"
+rolldown_plugin = "=1.3.2"
+rolldown_common = "=1.3.2"
+rolldown_error = "=1.3.2"
+arcstr = "1"
+anyhow = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+
+[profile.release]
+strip = true
+lto = "thin"
+
+# Same settings as the normal build so cargo can share the rolldown artifacts
+# between build.rs and the binary instead of compiling them twice.
+[profile.release.build-override]
+opt-level = 3
