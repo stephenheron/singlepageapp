@@ -54,11 +54,31 @@ Status: in progress on the `rust-rewrite` branch. Scope is the server first; the
 ## Layout
 
 ```
-Cargo.toml            # workspace
+Cargo.toml            # server workspace: crates/server + crates/sandbox
 crates/server/        # the host (binary: singlepage-server)
+crates/sandbox/       # QuickJS sandbox (rquickjs), used by the server
+cli/Cargo.toml        # separate CLI workspace (own Cargo.lock and target/)
+cli/singlepage/       # the CLI (package singlepage-cli, binary: singlepage)
+cli/bundler/          # Rolldown bundler for the CLI (singlepage-bundler)
 conformance/          # black-box HTTP suite (bun test), runs against either server
 src/                  # the Bun server + CLI, deleted at the end (CLI moves or stays)
 ```
+
+The CLI is its own Cargo workspace because Rolldown enables `serde_json`'s
+`arbitrary_precision` feature, and Cargo unifies features across everything
+built in one invocation: in a shared workspace, `cargo build --workspace`
+would compile the server with it and change its JSON number handling. A
+`build_guard` unit test in `crates/server` (and `crates/sandbox`) fails if
+that ever happens. Commands, from the repo root:
+
+```sh
+cargo test --workspace                                  # server + sandbox
+cargo build --release -p singlepage-server              # target/release/singlepage-server
+cargo build --release --manifest-path cli/Cargo.toml    # cli/target/release/singlepage
+cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the server binary above
+```
+
+`bun run build:cli:rust` and `bun run test:cli:rust` wrap the last two.
 
 ## Phases
 
@@ -89,9 +109,14 @@ src/                  # the Bun server + CLI, deleted at the end (CLI moves or s
 8. **Cutover.** `Dockerfile.rust` (needs no Bun or npm; point Kamal's
    `builder.dockerfile` at it); run against a copy of the production volume;
    deploy. Rollback is redeploying the Bun image (data format unchanged).
-9. **CLI.** Port to Rust (`crates/cli`) with the Rolldown bundler from the
-   spike; gate Rolldown upgrades on the spike's corpus comparison.
+9. **CLI.** Port to Rust (`cli/singlepage`, its own workspace) with the
+   Rolldown bundler from the spike (`cli/bundler`); gate Rolldown upgrades
+   on the spike's corpus comparison.
 10. **Cleanup.** Delete the TypeScript server; update README and agent template.
+    Superseded by `docs/rust-cleanup.md` (planned, deferred): since production
+    has a single disposable site, the parity constraints in "Must stay
+    byte-compatible" no longer bind, and that plan makes the port idiomatic
+    before cutover.
 
 ## Test-support env vars (both servers)
 
