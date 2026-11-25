@@ -1,0 +1,9 @@
+{
+  "exit": 1,
+  "stdout": "",
+  "stderr": "No deploy key found. Run `singlepage init` (new site) or `singlepage rotate-key` (existing site) to issue one.\n",
+  "files": {
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ws\"}"
+  },
+  "requests": []
+}

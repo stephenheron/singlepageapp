@@ -1,0 +1,74 @@
+{
+  "exit": 0,
+  "stdoutLines": [
+    "",
+    "",
+    "",
+    "  ↑ public/index.html",
+    "  ↑ server/data.json",
+    "  ↑ server/hello.js (bundled)",
+    "  ↑ server/types.d.ts",
+    "  ↑ singlepage.json",
+    "Stopping watch.",
+    "Uploading 6 file(s) to http://127.0.0.1:PORT (site \"ws\")...",
+    "Watching public/, server/, cron/ and singlepage.json, .env — Ctrl-C to stop."
+  ],
+  "stderrLines": [
+    "",
+    "      SINGLEPAGE_DEPLOY_KEY",
+    "    Move SINGLEPAGE_* out of .env (use ./.singlepage.credentials.json or your shell env); keep only site secrets in .env.",
+    "  ✗ refusing to sync .env — it defines operator vars that would leak to the site:",
+    "  ✗ upload public/sub dir/a b.css → 413"
+  ],
+  "files": {
+    ".env": "API_KEY=1\nexport SINGLEPAGE_DEPLOY_KEY=dotenv-key\n",
+    ".singlepage.credentials.json": "{\"deployKey\":\"file-key\"}",
+    "cron/.gitkeep": "",
+    "public/.hidden": "secret",
+    "public/.well-known/x.txt": "x",
+    "public/index.html": "<h1>hi</h1>\n",
+    "public/sub dir/a b.css": "body{}",
+    "server/data.json": "{\"a\":1}",
+    "server/hello.js": "export default (req, ctx) => ctx.json({ hello: 1 });\n",
+    "server/types.d.ts": "declare const x: number;\n",
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ws\",\"cron\":{}}"
+  },
+  "requests": [
+    {
+      "method": "PUT",
+      "path": "/api/sites/ws/files?path=public%2Findex.html",
+      "authorization": "Bearer file-key",
+      "body": "<h1>hi</h1>\n"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/sites/ws/files?path=public%2Fsub%20dir%2Fa%20b.css",
+      "authorization": "Bearer file-key",
+      "body": "body{}"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/sites/ws/files?path=server%2Fdata.json",
+      "authorization": "Bearer file-key",
+      "body": "{\"a\":1}"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/sites/ws/files?path=server%2Fhello.js",
+      "authorization": "Bearer file-key",
+      "body": "// Bundled by singlepage from server/hello.js"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/sites/ws/files?path=server%2Ftypes.d.ts",
+      "authorization": "Bearer file-key",
+      "body": "declare const x: number;\n"
+    },
+    {
+      "method": "PUT",
+      "path": "/api/sites/ws/files?path=singlepage.json",
+      "authorization": "Bearer file-key",
+      "body": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ws\",\"cron\":{}}"
+    }
+  ]
+}

@@ -1,0 +1,19 @@
+{
+  "exit": 0,
+  "stdout": "\n✓ Rotated deploy key for \"my site\".\n  Saved to ./.singlepage.credentials.json. The previous key no longer works.\n",
+  "stderr": "",
+  "files": {
+    ".gitignore": ".singlepage.credentials.json\n",
+    ".singlepage.credentials.json": "{\n  \"deployKey\": \"new-key\",\n  \"nested\": {\n    \"b\": 1,\n    \"a\": [\n      1.5,\n      2e+21,\n      \"\\u0001\"\n    ]\n  },\n  \"adminToken\": \"env-admin\"\n}\n",
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT//\",\"site\":\"my site\"}"
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/api/sites/my%20site/deploy-key",
+      "authorization": "Bearer env-admin",
+      "contentType": null,
+      "body": ""
+    }
+  ]
+}

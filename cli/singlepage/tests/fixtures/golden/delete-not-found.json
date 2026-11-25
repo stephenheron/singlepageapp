@@ -1,0 +1,18 @@
+{
+  "exit": 1,
+  "stdout": "This permanently deletes \"gsite\" on http://127.0.0.1:PORT — deployed files, KV data, logs, and cron schedules. Local files are untouched.\nType the site name to confirm: ",
+  "stderr": "Site \"gsite\" doesn't exist on the server (already deleted?).\n",
+  "files": {
+    ".singlepage.credentials.json": "{\"adminToken\":\"a\",\"deployKey\":\"k\"}",
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"gsite\"}"
+  },
+  "requests": [
+    {
+      "method": "DELETE",
+      "path": "/api/sites/gsite",
+      "authorization": "Bearer a",
+      "contentType": null,
+      "body": ""
+    }
+  ]
+}

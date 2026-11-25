@@ -1,0 +1,9 @@
+{
+  "exit": 1,
+  "stdout": "",
+  "stderr": "Pick one of --primary / --no-primary.\n",
+  "files": {
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\"}"
+  },
+  "requests": []
+}

@@ -1,0 +1,462 @@
+//! Sync-engine tests with a fake uploader and a fake bundler.
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime};
+
+use super::*;
+
+#[derive(Default)]
+struct Log {
+    out: Mutex<Vec<String>>,
+    err: Mutex<Vec<String>>,
+}
+
+#[derive(Clone, Default)]
+struct Cap(Arc<Log>);
+
+impl Console for Cap {
+    fn out(&self, t: &str) {
+        lock(&self.0.out).push(t.to_string());
+    }
+    fn err(&self, t: &str) {
+        lock(&self.0.err).push(t.to_string());
+    }
+}
+
+impl Cap {
+    fn take(&self) -> (Vec<String>, Vec<String>) {
+        let mut o = std::mem::take(&mut *lock(&self.0.out));
+        let mut e = std::mem::take(&mut *lock(&self.0.err));
+        o.sort();
+        e.sort();
+        (o, e)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+enum Call {
+    Put(String, String),
+    Delete(String),
+}
+
+#[derive(Clone, Default)]
+struct FakeUp {
+    calls: Arc<Mutex<Vec<Call>>>,
+    /// Paths whose next request fails (once each).
+    fail_once: Arc<Mutex<HashSet<String>>>,
+    in_flight: Arc<AtomicUsize>,
+    max_in_flight: Arc<AtomicUsize>,
+}
+
+impl FakeUp {
+    fn take(&self) -> Vec<Call> {
+        let mut c = std::mem::take(&mut *lock(&self.calls));
+        c.sort_by_key(|c| format!("{c:?}"));
+        c
+    }
+    async fn record(&self, call: Call, rel: &str) -> Result<(), String> {
+        let n = self.in_flight.fetch_add(1, Ordering::SeqCst) + 1;
+        self.max_in_flight.fetch_max(n, Ordering::SeqCst);
+        tokio::task::yield_now().await;
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        self.in_flight.fetch_sub(1, Ordering::SeqCst);
+        if lock(&self.fail_once).remove(rel) {
+            return Err("500".into());
+        }
+        lock(&self.calls).push(call);
+        Ok(())
+    }
+}
+
+impl Uploader for FakeUp {
+    async fn put(&self, rel: &str, body: Vec<u8>) -> Result<(), String> {
+        let body = String::from_utf8_lossy(&body).into_owned();
+        self.record(Call::Put(rel.into(), body), rel).await
+    }
+    async fn delete(&self, rel: &str) -> Result<(), String> {
+        self.record(Call::Delete(rel.into()), rel).await
+    }
+}
+
+/// Bundles `entry` as its own text plus the text of every `import <path>`
+/// line (project-relative); `ERROR` anywhere fails the build.
+#[derive(Clone, Default)]
+struct FakeBundler {
+    builds: Arc<Mutex<Vec<String>>>,
+}
+
+impl FakeBundler {
+    fn take(&self) -> Vec<String> {
+        let mut b = std::mem::take(&mut *lock(&self.builds));
+        b.sort();
+        b
+    }
+}
+
+impl Bundler for FakeBundler {
+    fn bundle(&self, rel: &str, project: &Path) -> Result<Built, String> {
+        lock(&self.builds).push(rel.to_string());
+        let src = std::fs::read_to_string(project.join(rel)).map_err(|e| e.to_string())?;
+        let mut code = format!("// {rel}\n");
+        let mut inputs = vec![project.join(rel)];
+        for line in src.lines() {
+            if let Some(dep) = line.strip_prefix("import ") {
+                let text = std::fs::read_to_string(project.join(dep)).map_err(|e| e.to_string())?;
+                code.push_str(&text);
+                inputs.push(PathBuf::from(dep)); // relative: the engine resolves it
+            } else {
+                code.push_str(line);
+            }
+        }
+        if code.contains("ERROR") {
+            return Err(format!("{rel}:1:1: bad thing\nsecond line"));
+        }
+        Ok(Built { code, inputs })
+    }
+}
+
+struct T {
+    dir: tempfile::TempDir,
+    up: FakeUp,
+    bundler: FakeBundler,
+    con: Cap,
+    engine: Arc<Engine<FakeUp, FakeBundler, Cap>>,
+}
+
+impl T {
+    fn new() -> T {
+        let dir = tempfile::tempdir().expect("tempdir");
+        for d in SYNC_DIRS {
+            std::fs::create_dir_all(dir.path().join(d)).expect("mkdir");
+        }
+        let (up, bundler, con) = (FakeUp::default(), FakeBundler::default(), Cap::default());
+        let engine = Engine::new(
+            dir.path().to_path_buf(),
+            up.clone(),
+            bundler.clone(),
+            con.clone(),
+        );
+        T {
+            dir,
+            up,
+            bundler,
+            con,
+            engine,
+        }
+    }
+
+    fn write(&self, rel: &str, text: &str) {
+        let p = self.dir.path().join(rel);
+        std::fs::create_dir_all(p.parent().expect("parent")).expect("mkdir");
+        let old = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
+        std::fs::write(&p, text).expect("write");
+        // Make sure the mtime moves even on coarse-grained file systems.
+        if let Some(old) = old {
+            let f = std::fs::File::options().write(true).open(&p).expect("open");
+            f.set_modified(old + Duration::from_secs(1))
+                .expect("set mtime");
+        }
+    }
+
+    fn touch(&self, rel: &str) {
+        let f = std::fs::File::options()
+            .write(true)
+            .open(self.dir.path().join(rel))
+            .expect("open");
+        f.set_modified(SystemTime::now() + Duration::from_secs(5))
+            .expect("set mtime");
+    }
+
+    fn rm(&self, rel: &str) {
+        std::fs::remove_file(self.dir.path().join(rel)).expect("rm");
+    }
+
+    async fn initial(&self) -> Vec<String> {
+        let files = self.engine.start().expect("scan");
+        self.engine.upload_all(files.clone()).await;
+        self.engine.sync_code().await;
+        files
+    }
+
+    async fn reconcile(&self) {
+        self.engine.reconcile().expect("scan");
+        // The code pass is spawned; make sure it has started before waiting.
+        tokio::task::yield_now().await;
+        self.engine.sync_code().await;
+        self.engine.settled().await;
+    }
+}
+
+fn put(rel: &str, body: &str) -> Call {
+    Call::Put(rel.into(), body.into())
+}
+
+#[tokio::test]
+async fn initial_sync_set_follows_bun_glob_rules() {
+    let t = T::new();
+    t.write("public/index.html", "hi");
+    t.write("public/sub/a.css", "a");
+    t.write("public/.hidden", "no");
+    t.write("public/.well-known/x.txt", "no");
+    t.write("public/node_modules/pkg/i.js", "yes");
+    t.write("server/data.json", "{}");
+    t.write("server/types.d.ts", "declare const x: 1;");
+    t.write("server/hello.ts", "export default 1");
+    t.write("cron/job.js", "export default 2");
+    t.write("singlepage.json", "{}");
+    t.write("other/ignored.txt", "no");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(
+        t.dir.path().join("public/index.html"),
+        t.dir.path().join("public/link.html"),
+    )
+    .expect("symlink");
+
+    let files = t.initial().await;
+    assert_eq!(
+        files,
+        [
+            "public/index.html",
+            "public/node_modules/pkg/i.js",
+            "public/sub/a.css",
+            "server/data.json",
+            "server/types.d.ts",
+            "singlepage.json",
+        ]
+    );
+    let calls = t.up.take();
+    assert!(calls.contains(&put("public/index.html", "hi")));
+    assert!(calls.contains(&put(
+        "server/hello.js",
+        "// server/hello.ts\nexport default 1"
+    )));
+    assert!(calls.contains(&put("cron/job.js", "// cron/job.js\nexport default 2")));
+    assert_eq!(calls.len(), 8);
+    let (out, err) = t.con.take();
+    assert!(err.is_empty(), "{err:?}");
+    assert!(out.contains(&"  ↑ server/hello.js (bundled from server/hello.ts)".to_string()));
+    assert!(out.contains(&"  ↑ cron/job.js (bundled)".to_string()));
+    assert!(out.contains(&"  ↑ public/index.html".to_string()));
+}
+
+#[tokio::test]
+async fn missing_sync_dir_is_a_scan_error() {
+    let t = T::new();
+    std::fs::remove_dir(t.dir.path().join("cron")).expect("rmdir");
+    let e = t.engine.start().expect_err("cron is missing");
+    assert_eq!(
+        e.to_string(),
+        "ENOENT: no such file or directory, open 'cron'"
+    );
+}
+
+#[tokio::test]
+async fn changes_new_files_and_deletes_are_propagated() {
+    let t = T::new();
+    t.write("public/a.txt", "1");
+    t.write("public/b.txt", "1");
+    t.initial().await;
+    t.up.take();
+    t.con.take();
+
+    // Nothing changed: nothing sent.
+    t.reconcile().await;
+    assert_eq!(t.up.take(), []);
+
+    t.write("public/a.txt", "2");
+    t.write("public/new/dir/c.txt", "3");
+    t.rm("public/b.txt");
+    t.reconcile().await;
+    assert_eq!(
+        t.up.take(),
+        [
+            Call::Delete("public/b.txt".into()),
+            put("public/a.txt", "2"),
+            put("public/new/dir/c.txt", "3"),
+        ]
+    );
+    let (out, _) = t.con.take();
+    assert_eq!(
+        out,
+        [
+            "  ↑ public/a.txt",
+            "  ↑ public/new/dir/c.txt",
+            "  ✗ public/b.txt (deleted)"
+        ]
+    );
+    t.reconcile().await;
+    assert_eq!(t.up.take(), []);
+}
+
+#[tokio::test]
+async fn failed_transfers_are_retried_on_the_next_reconcile() {
+    let t = T::new();
+    t.initial().await;
+    t.write("public/a.txt", "1");
+    lock(&t.up.fail_once).insert("public/a.txt".into());
+    t.reconcile().await;
+    assert_eq!(t.up.take(), []);
+    let (_, err) = t.con.take();
+    assert_eq!(err, ["  ✗ upload public/a.txt → 500"]);
+    t.reconcile().await;
+    assert_eq!(t.up.take(), [put("public/a.txt", "1")]);
+}
+
+#[tokio::test]
+async fn uploads_are_bounded_by_the_concurrency_limit() {
+    let t = T::new();
+    for i in 0..40 {
+        t.write(&format!("public/f{i}.txt"), "x");
+    }
+    t.initial().await;
+    assert_eq!(t.up.take().len(), 40);
+    let max = t.up.max_in_flight.load(Ordering::SeqCst);
+    assert!(max <= MAX_CONCURRENT && max > 1, "max in flight {max}");
+}
+
+#[tokio::test]
+async fn env_guard_refuses_operator_vars_without_retrying() {
+    let t = T::new();
+    t.write(
+        ".env",
+        "OK=1\nexport SINGLEPAGE_APP_TOKEN=x\n SINGLEPAGE_DEPLOY_KEY = y\n#SINGLEPAGE_C=1\n",
+    );
+    t.initial().await;
+    assert_eq!(t.up.take(), []);
+    let (_, err) = t.con.take();
+    assert_eq!(
+        err,
+        [
+            "  ✗ refusing to sync .env — it defines operator vars that would leak to the site:\n      SINGLEPAGE_APP_TOKEN\n      SINGLEPAGE_DEPLOY_KEY\n    Move SINGLEPAGE_* out of .env (use ./.singlepage.credentials.json or your shell env); keep only site secrets in .env."
+        ]
+    );
+    // Skipped counts as reconciled: no repeat on the next pass.
+    t.reconcile().await;
+    assert_eq!(t.con.take(), (vec![], vec![]));
+    // Once clean, it syncs.
+    t.write(".env", "OK=1\n");
+    t.reconcile().await;
+    assert_eq!(t.up.take(), [put(".env", "OK=1\n")]);
+}
+
+#[test]
+fn env_operator_var_detection() {
+    assert_eq!(
+        env_operator_vars(
+            "A=1\nSINGLEPAGE_X=1\nexport\tSINGLEPAGE_Y =2\r\nexportSINGLEPAGE_Z=3\nSINGLEPAGE_=4\nSINGLEPAGE_W\nXSINGLEPAGE_V=1"
+        ),
+        ["SINGLEPAGE_X", "SINGLEPAGE_Y", "SINGLEPAGE_"]
+    );
+}
+
+#[tokio::test]
+async fn code_is_rebuilt_only_when_an_input_changes() {
+    let t = T::new();
+    t.write("shared/util.ts", "util-v1;");
+    t.write("server/a.ts", "import shared/util.ts\nA;");
+    t.write("server/b.ts", "B;");
+    t.initial().await;
+    assert_eq!(t.bundler.take(), ["server/a.ts", "server/b.ts"]);
+    t.up.take();
+
+    // No change: no rebuild, no upload.
+    t.reconcile().await;
+    assert_eq!(t.bundler.take(), Vec::<String>::new());
+    assert_eq!(t.up.take(), []);
+
+    // A shared input changes: only its dependent rebuilds and re-uploads.
+    t.write("shared/util.ts", "util-v2;");
+    t.reconcile().await;
+    assert_eq!(t.bundler.take(), ["server/a.ts"]);
+    assert_eq!(
+        t.up.take(),
+        [put("server/a.js", "// server/a.ts\nutil-v2;A;")]
+    );
+
+    // Touched but byte-identical bundle: rebuilt, not re-uploaded.
+    t.touch("server/b.ts");
+    t.reconcile().await;
+    assert_eq!(t.bundler.take(), ["server/b.ts"]);
+    assert_eq!(t.up.take(), []);
+}
+
+#[tokio::test]
+async fn failed_build_keeps_the_last_good_bundle() {
+    let t = T::new();
+    t.write("server/a.ts", "good;");
+    t.initial().await;
+    t.up.take();
+    t.con.take();
+
+    t.write("server/a.ts", "ERROR;");
+    t.reconcile().await;
+    t.reconcile().await; // retried every pass, reported once
+    assert_eq!(t.up.take(), []);
+    let (out, err) = t.con.take();
+    assert!(out.is_empty());
+    assert_eq!(
+        err,
+        [
+            "  ✗ build server/a.ts — keeping the last good version on the server:\n      server/a.ts:1:1: bad thing\n      second line"
+        ]
+    );
+    assert!(t.bundler.take().len() >= 2);
+
+    t.write("server/a.ts", "fixed;");
+    t.reconcile().await;
+    assert_eq!(t.up.take(), [put("server/a.js", "// server/a.ts\nfixed;")]);
+    let (out, _) = t.con.take();
+    assert_eq!(
+        out,
+        [
+            "  ↑ server/a.js (bundled from server/a.ts)",
+            "  ✓ build server/a.ts fixed"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn deleted_entry_removes_its_bundle() {
+    let t = T::new();
+    t.write("server/a.ts", "A;");
+    t.write("cron/b.js", "B;");
+    t.initial().await;
+    t.up.take();
+    t.rm("server/a.ts");
+    t.reconcile().await;
+    assert_eq!(t.up.take(), [Call::Delete("server/a.js".into())]);
+    t.reconcile().await;
+    assert_eq!(t.up.take(), []);
+}
+
+#[tokio::test]
+async fn colliding_entries_are_reported() {
+    let t = T::new();
+    t.write("server/a.ts", "A;");
+    t.write("server/a.js", "B;");
+    t.initial().await;
+    assert_eq!(t.up.take(), []);
+    let (_, err) = t.con.take();
+    assert_eq!(
+        err,
+        [
+            "  ✗ build server/a.js — keeping the last good version on the server:\n      server/a.js and server/a.ts would both upload as server/a.js; rename one"
+        ]
+    );
+}
+
+#[tokio::test]
+async fn directory_events_and_rapid_rewrites_settle_on_the_latest_content() {
+    let t = T::new();
+    t.initial().await;
+    for i in 0..5 {
+        t.write("public/x.txt", &format!("v{i}"));
+        t.engine.reconcile().expect("scan");
+    }
+    t.engine.settled().await;
+    t.reconcile().await;
+    let calls = t.up.take();
+    assert_eq!(calls.last(), Some(&put("public/x.txt", "v4")));
+}

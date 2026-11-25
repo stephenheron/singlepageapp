@@ -1,0 +1,9 @@
+{
+  "exit": 1,
+  "stdout": "",
+  "stderr": "An admin token is required to create a site. Set SINGLEPAGE_APP_TOKEN (e.g. in a .env file) and retry.\n",
+  "files": {
+    ".env": "SINGLEPAGE_APP_TOKEN=from-file\n"
+  },
+  "requests": []
+}

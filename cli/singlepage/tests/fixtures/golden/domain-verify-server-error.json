@@ -1,0 +1,17 @@
+{
+  "exit": 1,
+  "stdout": "",
+  "stderr": "✗ Server error 502\n",
+  "files": {
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\"}"
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/api/sites/ds/domains/x.example.com/verify",
+      "authorization": "Bearer admin-tok",
+      "contentType": null,
+      "body": ""
+    }
+  ]
+}

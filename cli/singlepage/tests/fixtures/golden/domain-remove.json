@@ -1,0 +1,17 @@
+{
+  "exit": 0,
+  "stdout": "✓ Removed Shop.Example.com/x? from \"ds\". Remember to delete its DNS record.\n",
+  "stderr": "",
+  "files": {
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\"}"
+  },
+  "requests": [
+    {
+      "method": "DELETE",
+      "path": "/api/sites/ds/domains/Shop.Example.com%2Fx%3F",
+      "authorization": "Bearer admin-tok",
+      "contentType": null,
+      "body": ""
+    }
+  ]
+}

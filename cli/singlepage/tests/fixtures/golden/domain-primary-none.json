@@ -1,0 +1,24 @@
+{
+  "exit": 0,
+  "stdout": "✓ Cleared primary domain (was shop.example.com). No host redirects now.\n",
+  "stderr": "",
+  "files": {
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\"}"
+  },
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/api/sites/ds/domains",
+      "authorization": "Bearer admin-tok",
+      "contentType": null,
+      "body": ""
+    },
+    {
+      "method": "PATCH",
+      "path": "/api/sites/ds/domains/shop.example.com",
+      "authorization": "Bearer admin-tok",
+      "contentType": "application/json",
+      "body": "{\"primary\":false}"
+    }
+  ]
+}

@@ -1,0 +1,17 @@
+{
+  "exit": 0,
+  "stdout": "✓ example.org is now the primary domain for \"ds\".\n  It takes effect (redirects) once the domain is active.\n",
+  "stderr": "",
+  "files": {
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\"}"
+  },
+  "requests": [
+    {
+      "method": "PATCH",
+      "path": "/api/sites/ds/domains/example.org",
+      "authorization": "Bearer admin-tok",
+      "contentType": "application/json",
+      "body": "{\"primary\":true}"
+    }
+  ]
+}

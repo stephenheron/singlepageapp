@@ -1,0 +1,10 @@
+{
+  "exit": 1,
+  "stdout": "This permanently deletes \"gsite\" on http://127.0.0.1:PORT — deployed files, KV data, logs, and cron schedules. Local files are untouched.\nType the site name to confirm: ",
+  "stderr": "Confirmation didn't match. Aborting.\n",
+  "files": {
+    ".singlepage.credentials.json": "{\"adminToken\":\"a\",\"deployKey\":\"k\"}",
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"gsite\"}"
+  },
+  "requests": []
+}

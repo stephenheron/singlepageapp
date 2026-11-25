@@ -1,0 +1,17 @@
+{
+  "exit": 0,
+  "stdout": "Custom domains for \"ds\":\n  shop.example.com  [active, primary]\n  example.org  [pending]\n      last check: no A/AAAA records for example.org\n  new.example.org  [pending]\n",
+  "stderr": "",
+  "files": {
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\"}"
+  },
+  "requests": [
+    {
+      "method": "GET",
+      "path": "/api/sites/ds/domains",
+      "authorization": "Bearer admin-tok",
+      "contentType": null,
+      "body": ""
+    }
+  ]
+}

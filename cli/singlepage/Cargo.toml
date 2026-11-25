@@ -1,0 +1,42 @@
+[package]
+name = "singlepage-cli"
+version = "0.1.0"
+description = "The `singlepage` CLI (Rust port of src/cli.ts)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "singlepage_cli"
+path = "src/lib.rs"
+
+[[bin]]
+name = "singlepage"
+path = "src/main.rs"
+
+[dependencies]
+# Bundles server/ and cron/ entries (Rolldown).
+singlepage-bundler = { path = "../bundler" }
+# Management API client. Same version and feature set as the sandbox crate so
+# nothing new is unified into it (in particular NOT `system-proxy`, which the
+# sandbox must not get); env proxies are configured explicitly in http.rs.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+# Reads/writes the JSON files through an order-preserving JS-style value (js.rs);
+# serde_json does the parsing. float_roundtrip as in the server crate.
+serde = "1.0.229"
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+# The site URL's hostname for the DNS instructions (WHATWG parser, like `new URL`).
+url = "2.5.9"
+# `watch`: FSEvents on macOS, inotify on Linux. 8.x: 9.x needs Rust 1.91.
+notify = "8.2.2"
+
+[dev-dependencies]
+tempfile = "3.27.0"
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"

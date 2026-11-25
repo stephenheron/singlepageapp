@@ -1,0 +1,17 @@
+{
+  "exit": 0,
+  "stdout": "✓ Attached shop.example.com to \"ds\" (primary).\n✓ shop.example.com is active — https://shop.example.com/\n  (The first visit takes a moment while the TLS certificate is issued.)\n",
+  "stderr": "",
+  "files": {
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\",\"url\":\"http://ds.example.net/\"}"
+  },
+  "requests": [
+    {
+      "method": "POST",
+      "path": "/api/sites/ds/domains",
+      "authorization": "Bearer admin-tok",
+      "contentType": "application/json",
+      "body": "{\"domain\":\"shop.example.com\",\"primary\":true}"
+    }
+  ]
+}

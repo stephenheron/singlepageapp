@@ -1,0 +1,11 @@
+{
+  "exit": 1,
+  "stdout": "",
+  "stderr": "ENOENT: no such file or directory, open 'public'",
+  "files": {
+    "cron/.keep": "",
+    "server/.keep": "",
+    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ws\"}"
+  },
+  "requests": []
+}
