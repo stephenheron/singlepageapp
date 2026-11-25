@@ -1,0 +1,8 @@
+# Build context for Dockerfile.rust (BuildKit reads <Dockerfile>.dockerignore):
+# only what the Rust build copies.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+!src/client/inject.js
+crates/*/target
