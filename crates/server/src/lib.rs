@@ -118,3 +118,27 @@ pub async fn serve(
     cron_state.cron().shutdown();
     res
 }
+
+#[cfg(test)]
+mod build_guard {
+    /// The server's JSON handling (number conversion in `js`, `functions`,
+    /// `events`) assumes serde_json WITHOUT `arbitrary_precision`. Cargo
+    /// unifies features across a build, so a crate that enables it (Rolldown
+    /// does) built in the same invocation silently changes the server. That is
+    /// why the CLI is a separate workspace (root `Cargo.toml`). With the feature
+    /// on, a parsed `1e2` keeps its source text; without it, it becomes the
+    /// f64 100 and re-serialises as `100.0`.
+    #[test]
+    fn serde_json_is_built_without_arbitrary_precision() {
+        let v: serde_json::Value = serde_json::from_str("1e2").expect("valid JSON");
+        assert_eq!(
+            v.to_string(),
+            "100.0",
+            "serde_json was compiled with `arbitrary_precision`, which changes the server's \
+             number handling. Something in this build enables it (Rolldown does): build the \
+             server from the root workspace only (`cargo build -p singlepage-server`) and keep \
+             Rolldown-dependent crates in the cli/ workspace. `cargo tree -e features -i serde_json` \
+             shows who enables it."
+        );
+    }
+}

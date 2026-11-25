@@ -82,3 +82,27 @@ impl RunResult {
         matches!(self, RunResult::Timeout(_))
     }
 }
+
+#[cfg(test)]
+mod build_guard {
+    /// The host bridges stringify non-string JSON numbers (`crypto.rs`'s
+    /// `js_string`, a non-string fetch `url`) through serde_json, so the text
+    /// they produce depends on serde_json's `arbitrary_precision` feature (on,
+    /// a parsed `1e2` keeps its source text; off, it re-serialises as
+    /// `100.0`). The server builds this crate without it. Rolldown enables it,
+    /// which is why the CLI is a separate workspace (root `Cargo.toml`); the
+    /// bundler there uses this crate only as a dev-dependency.
+    #[test]
+    fn serde_json_is_built_without_arbitrary_precision() {
+        let v: serde_json::Value = serde_json::from_str("1e2").expect("valid JSON");
+        assert_eq!(
+            v.to_string(),
+            "100.0",
+            "serde_json was compiled with `arbitrary_precision`, which changes how the \
+             sandbox's host bridges render numbers. Something in this build enables it \
+             (Rolldown does): build from the root workspace only and keep Rolldown-dependent \
+             crates in the cli/ workspace. `cargo tree -e features -i serde_json` shows who \
+             enables it."
+        );
+    }
+}
