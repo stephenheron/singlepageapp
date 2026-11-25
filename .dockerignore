@@ -5,6 +5,8 @@
 .cursor
 node_modules
 sites
+# the Rust CLI workspace (not part of the server image)
+cli
 singlepage
 out
 dist

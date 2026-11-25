@@ -50,3 +50,6 @@ report.[0-9]_.[0-9]_.[0-9]_.[0-9]_.json
 
 # rust build output
 /target
+
+# the CLI workspace's build output (cli/Cargo.toml)
+/cli/target

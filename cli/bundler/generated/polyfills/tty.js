@@ -1,0 +1,1 @@
+exports.isatty=function(){return!1};function e(){throw Error(`tty.ReadStream is not implemented`)}exports.ReadStream=e;function t(){throw Error(`tty.WriteStream is not implemented`)}exports.WriteStream=t;

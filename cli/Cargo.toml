@@ -1,0 +1,17 @@
+# The `singlepage` CLI and its Rolldown bundler, in their own workspace (own
+# Cargo.lock, own target/). Rolldown enables serde_json's `arbitrary_precision`,
+# and Cargo unifies features within a workspace build, so these crates must not
+# share one with the server: see the root Cargo.toml.
+[workspace]
+resolver = "3"
+members = ["singlepage", "bundler"]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.88" # let-chains
+license = "UNLICENSED"
+publish = false
+
+[profile.release]
+lto = "thin"
+codegen-units = 1

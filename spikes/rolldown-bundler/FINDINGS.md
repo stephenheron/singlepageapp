@@ -27,6 +27,14 @@ and embedded in the binary.
   This removes Bun from the server build but not npm: `npm ci` is still needed
   at build time for core-js and the polyfill packages.
 
+> **Correction (after productionising, see `cli/bundler`):** the jwt fixture
+> does not work under either bundler. Both bundles fail in the sandbox with
+> `invalid 'instanceof' right operand`, because jsonwebtoken checks
+> `key instanceof crypto.KeyObject` and the `node:crypto` shim in
+> `src/bundle-shims.ts` has no `KeyObject`. The "same" in the table below is two
+> identical failures: parity between the bundlers holds, but jsonwebtoken is not
+> usable in server code today. The other ten fixtures run correctly.
+
 ## Measurements
 
 | Fixture | Bun KB | Rolldown KB | Bun ms (warm, in-process) | Rolldown ms (in-process; wall incl. spawn) | Sandbox result |

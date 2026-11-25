@@ -1,5 +1,12 @@
 [workspace]
 resolver = "3"
+# The CLI and its Rolldown bundler are a separate workspace (cli/Cargo.toml),
+# not members here. Cargo unifies dependency features across everything built
+# in one invocation, and Rolldown turns on serde_json's `arbitrary_precision`,
+# which changes how the server's serde_json::Value handles numbers. Keeping
+# them out of this workspace means the server's dependency graph can never
+# see Rolldown. crates/server and crates/sandbox each have a unit test
+# (`build_guard`) that fails if serde_json is ever built with that feature.
 members = ["crates/server", "crates/sandbox"]
 
 [workspace.package]
