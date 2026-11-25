@@ -56,6 +56,53 @@ SQLite (`kv.ts`) for durable job state; needs a concurrency cap that respects th
 global sandbox budget (see abuse-limits #1, rate limiting). Pairs naturally with the AI primitive
 (offload slow generations) and any future email helper (magic links, notifications).
 
+### SQL access (`ctx.sql`) and splitting the per-site database
+
+Today each site has one SQLite file, `sites/<site>/data/db.sqlite` (`kv.ts`),
+holding three tables: `kv`, `logs` and `meta` (deploy key hash, custom domains,
+deploy timestamps, KV quota counters). Site code only reaches it through
+`ctx.kv`; there is no relational store.
+
+Leaning toward: give server/cron code raw SQL (`ctx.sql`) over its **own** file,
+and split the current file by owner at the same time:
+
+| File | Contents | Who can touch it |
+| --- | --- | --- |
+| `site.sqlite` | `meta` + `logs` | Platform only |
+| `kv.sqlite` | `kv` + its quota counters | Site code, only via `ctx.kv` / `/__kv` |
+| `app.sqlite` | Whatever tables the site creates | Site code, raw SQL via `ctx.sql` |
+
+Why site SQL must not reach the existing tables: writing `meta` could replace
+the deploy key hash, attach domains without the admin token, or reset quota
+counters; raw writes to `kv` would skip the quota, the 256 KB value cap, the
+visibility classes and the change broadcast; `logs` could be rewritten.
+
+`ctx.sql` rules: backend only (no browser route), `ATTACH` and extension loading
+blocked, a file-size cap (`max_page_count`), and a per-query time limit tied to
+the call deadline. No live browser subscriptions on SQL tables at first; KV
+stays the realtime store.
+
+Things to get right:
+
+- **Quota counters move with KV.** `kv_bytes` / `kv_rows` are updated in the same
+  transaction as the KV write (`kvSet`), so they belong in a small table inside
+  `kv.sqlite`, not in `meta`.
+- **Don't reuse the name `db.sqlite` for the user database.** Every existing
+  site's `db.sqlite` holds its deploy key hash; a skipped or half-finished
+  migration, or a restored backup, would hand it to site code. Use `app.sqlite`,
+  or stamp user files with `application_id` and refuse any file without it.
+- **Migrate eagerly at startup.** `domains.ts` skips sites whose database file is
+  missing when it builds the routing index, so a lazy migration would drop
+  custom domains. Per site: checkpoint the WAL, rename `db.sqlite` →
+  `site.sqlite`, copy `kv` rows + counters into a new `kv.sqlite`, drop `kv`
+  from `site.sqlite`.
+- Site deletion must close all three handles.
+
+The change is small in code: every caller goes through the helpers in `kv.ts`,
+and only `domains.ts` and three test files name the file. It also helps the
+preview-slots plan (`docs/preview-slots.md`): `preview reset --from-live` can
+copy `kv.sqlite` alone, leaving the deploy key hash and domains behind.
+
 <!--
 Recently shipped:
 - Per-client rate limiting: an in-process token bucket (`ratelimit.ts`, limits in
