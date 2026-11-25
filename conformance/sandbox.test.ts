@@ -1,0 +1,614 @@
+// Web APIs inside the sandbox, the SSRF-guarded fetch, and the raw __host_*
+// functions deployed bundles call directly. Ported from src/sandbox-runtime.test.ts
+// and src/sandbox.test.ts, run through /__fn against a real server.
+//
+// fetch reaches a local target server through SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS.
+import { test, expect, beforeAll, afterAll, describe } from "bun:test";
+import { createHash, createHmac } from "node:crypto";
+import { startServer, NETWORK, perTarget, type TestServer, type CreatedSite } from "./harness.ts";
+
+const FIVE_MB = 5 * 1024 * 1024;
+
+let target: ReturnType<typeof Bun.serve>;
+let origin: string;
+let srv: TestServer;
+let s: CreatedSite;
+
+beforeAll(async () => {
+  target = Bun.serve({
+    port: 0,
+    hostname: "127.0.0.1",
+    async fetch(req) {
+      const url = new URL(req.url);
+      switch (url.pathname) {
+        case "/json":
+          return Response.json({ hello: "world" }, { headers: { "x-test": "yes" } });
+        case "/echo": {
+          const body = new Uint8Array(await req.arrayBuffer());
+          return new Response(body, {
+            headers: {
+              "x-method": req.method,
+              "x-content-type": req.headers.get("content-type") ?? "",
+              "x-custom": req.headers.get("x-custom") ?? "",
+              "x-body-length": String(body.length),
+            },
+          });
+        }
+        case "/binary":
+          return new Response(new Uint8Array([0, 255, 128, 7]));
+        case "/redirect":
+          return new Response(null, { status: 302, headers: { location: "/json" } });
+        case "/redirect-307":
+          return new Response(null, { status: 307, headers: { location: "/echo" } });
+        case "/redirect-303":
+          return new Response(null, { status: 303, headers: { location: "/echo" } });
+        case "/redirect-abs":
+          return new Response(null, { status: 301, headers: { location: `${url.origin}/json` } });
+        case "/redirect-metadata":
+          return new Response(null, { status: 302, headers: { location: "http://169.254.169.254/latest/meta-data/" } });
+        case "/redirect-loop":
+          return new Response(null, { status: 302, headers: { location: `/redirect-loop?n=${Number(url.searchParams.get("n") ?? 0) + 1}` } });
+        case "/redirect-chain": {
+          const n = Number(url.searchParams.get("n") ?? 0);
+          if (n >= 5) return new Response("end of chain");
+          return new Response(null, { status: 302, headers: { location: `/redirect-chain?n=${n + 1}` } });
+        }
+        case "/cookies": {
+          const h = new Headers();
+          h.append("set-cookie", "a=1; Path=/");
+          h.append("set-cookie", "b=2; Path=/");
+          return new Response("ok", { headers: h });
+        }
+        case "/slow":
+          await Bun.sleep(2_000);
+          return new Response("late");
+        case "/gzip":
+          return new Response(Bun.gzipSync(new TextEncoder().encode("squashed")), {
+            headers: { "content-encoding": "gzip" },
+          });
+        case "/status":
+          return new Response(url.searchParams.get("body"), { status: Number(url.searchParams.get("code")) });
+        case "/exact-5mb":
+          return new Response(new Uint8Array(FIVE_MB).fill(97));
+        case "/over-5mb":
+          return new Response(new Uint8Array(FIVE_MB + 1).fill(97));
+        case "/over-5mb-chunked":
+          return new Response(
+            new ReadableStream({
+              start(c) {
+                for (let i = 0; i < 6; i++) c.enqueue(new Uint8Array(1024 * 1024).fill(98));
+                c.close();
+              },
+            }),
+          );
+      }
+      return new Response("nope", { status: 404 });
+    },
+  });
+  origin = `http://127.0.0.1:${target.port}`;
+  srv = await startServer({ env: { SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS: `127.0.0.1:${target.port}` } });
+  s = await srv.createSite("sandbox");
+});
+afterAll(async () => {
+  await srv?.stop();
+  target?.stop(true);
+});
+
+let n = 0;
+/** Run `body` (the inside of an async handler returning a JSON-able value) through /__fn. */
+async function run(body: string): Promise<any> {
+  const name = `t${n++}`;
+  await srv.upload(s.name, s.deployKey, `server/${name}.js`, `export default async (req, ctx) => { const origin = ${JSON.stringify(origin)}; ${body} };`);
+  const r = await srv.fn(s.name, `/${name}`);
+  const text = await r.text();
+  if (r.status !== 200) throw new Error(`handler failed (${r.status}): ${text}`);
+  return JSON.parse(text);
+}
+
+describe("web APIs", () => {
+  test("URL and URLSearchParams", async () => {
+    const v = await run(`
+      const u = new URL("/a/b?x=1&y=two words#frag", "https://user:pw@example.com:8080");
+      u.searchParams.append("z", "3&4");
+      const p = new URLSearchParams({ q: "a+b c", e: "" });
+      p.sort();
+      const rel = new URL("../c", "https://h.test/a/b/");
+      let invalid = null;
+      try { new URL("not a url"); } catch (e) { invalid = e.constructor.name; }
+      u.hostname = "other.test";
+      return {
+        href: u.href, origin: u.origin, host: u.host, pathname: u.pathname, hash: u.hash,
+        y: u.searchParams.get("y"), params: p.toString(), rel: rel.href, invalid,
+        canParse: [URL.canParse("https://x.y"), URL.canParse("nope")],
+        entries: [...new URLSearchParams("a=1&a=2&b=%20")],
+        json: JSON.stringify({ u: new URL("https://x.test/p") }),
+      };`);
+    const expectedHref = (() => {
+      const u = new URL("/a/b?x=1&y=two words#frag", "https://user:pw@example.com:8080");
+      u.searchParams.append("z", "3&4");
+      u.hostname = "other.test";
+      return u.href;
+    })();
+    expect(v).toEqual({
+      href: expectedHref,
+      origin: "https://other.test:8080",
+      host: "other.test:8080",
+      pathname: "/a/b",
+      hash: "#frag",
+      y: "two words",
+      params: "e=&q=a%2Bb+c",
+      rel: "https://h.test/a/c",
+      invalid: "TypeError",
+      canParse: [true, false],
+      entries: [["a", "1"], ["a", "2"], ["b", " "]],
+      json: '{"u":"https://x.test/p"}',
+    });
+  });
+
+  test("TextEncoder / TextDecoder / atob / btoa", async () => {
+    const v = await run(`
+      const s = "héllo 👋 世界";
+      const bytes = new TextEncoder().encode(s);
+      const d = new TextDecoder();
+      let streamed = "";
+      for (let i = 0; i < bytes.length; i++) streamed += d.decode(bytes.subarray(i, i + 1), { stream: true });
+      streamed += d.decode();
+      let fatal = null;
+      try { new TextDecoder("utf-8", { fatal: true }).decode(new Uint8Array([0xff])); } catch (e) { fatal = e.constructor.name; }
+      return {
+        len: bytes.length, round: new TextDecoder().decode(bytes), streamed,
+        lossy: new TextDecoder().decode(new Uint8Array([0x61, 0xff, 0x62])), fatal,
+        b64: btoa("hi!\\u00ff"), back: atob("aGkh/w=="),
+      };`);
+    expect(v).toEqual({
+      len: Buffer.byteLength("héllo 👋 世界"),
+      round: "héllo 👋 世界",
+      streamed: "héllo 👋 世界",
+      lossy: "a�b",
+      fatal: "TypeError",
+      b64: Buffer.from("hi!ÿ", "latin1").toString("base64"),
+      back: "hi!ÿ",
+    });
+  });
+
+  test("crypto: randomness, digest and HMAC", async () => {
+    const v = await run(`
+      const hex = (buf) => [...new Uint8Array(buf)].map((b) => b.toString(16).padStart(2, "0")).join("");
+      const enc = new TextEncoder();
+      const key = await crypto.subtle.importKey("raw", enc.encode("secret"), { name: "HMAC", hash: "SHA-256" }, false, ["sign", "verify"]);
+      const sig = await crypto.subtle.sign("HMAC", key, enc.encode("message"));
+      const rnd = crypto.getRandomValues(new Uint8Array(32));
+      let unsupported = null;
+      try { await crypto.subtle.generateKey({ name: "AES-GCM", length: 256 }, true, ["encrypt"]); } catch (e) { unsupported = e.name; }
+      let tooBig = null;
+      try { crypto.getRandomValues(new Uint8Array(65537)); } catch (e) { tooBig = e.name; }
+      return {
+        uuid: /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(crypto.randomUUID()),
+        rndLen: rnd.length, rndVaries: rnd.some((b) => b !== 0),
+        sha1: hex(await crypto.subtle.digest("SHA-1", enc.encode("abc"))),
+        sha256: hex(await crypto.subtle.digest("SHA-256", enc.encode("abc"))),
+        sha384: hex(await crypto.subtle.digest({ name: "SHA-384" }, enc.encode("abc"))),
+        sha512: hex(await crypto.subtle.digest("sha-512", enc.encode("abc"))),
+        hmac: hex(sig),
+        verifies: await crypto.subtle.verify("HMAC", key, sig, enc.encode("message")),
+        rejects: await crypto.subtle.verify("HMAC", key, sig, enc.encode("tampered")),
+        unsupported, tooBig,
+      };`);
+    const h = (alg: string) => createHash(alg).update("abc").digest("hex");
+    expect(v).toEqual({
+      uuid: true,
+      rndLen: 32,
+      rndVaries: true,
+      sha1: h("sha1"),
+      sha256: h("sha256"),
+      sha384: h("sha384"),
+      sha512: h("sha512"),
+      hmac: createHmac("sha256", "secret").update("message").digest("hex"),
+      verifies: true,
+      rejects: false,
+      unsupported: "NotSupportedError",
+      tooBig: "QuotaExceededError",
+    });
+  });
+
+  test("structuredClone, queueMicrotask, performance, AbortController", async () => {
+    const v = await run(`
+      const a = { d: new Date(0), m: new Map([[1, { x: 1 }]]), s: new Set([1]), u: new Uint8Array([1, 2]) };
+      a.self = a;
+      const c = structuredClone(a);
+      let order = [];
+      queueMicrotask(() => order.push("micro"));
+      order.push("sync");
+      await Promise.resolve();
+      const ctrl = new AbortController();
+      let heard = null;
+      ctrl.signal.addEventListener("abort", () => { heard = ctrl.signal.reason.name; });
+      ctrl.abort();
+      return {
+        cloned: c !== a && c.self === c && c.d.getTime() === 0 && c.m.get(1).x === 1 && c.m.get(1) !== a.m.get(1) && c.s.has(1) && c.u[1] === 2,
+        order, perf: typeof performance.now(), heard, aborted: ctrl.signal.aborted,
+        signalStatics: [typeof AbortSignal.timeout, typeof AbortSignal.any, typeof AbortSignal.abort],
+        any: (() => { const c = new AbortController(); const s = AbortSignal.any([new AbortController().signal, c.signal]); c.abort("why"); return [s.aborted, s.reason]; })(),
+        globals: ["EventTarget", "Event", "DOMException", "FormData", "Headers", "Request", "Response", "fetch", "setInterval", "clearInterval", "self", "global", "process"].map((g) => typeof globalThis[g]),
+        nodeEnv: process.env.NODE_ENV === undefined, versions: process.versions.node === undefined,
+      };`);
+    expect(v).toEqual({
+      cloned: true,
+      order: ["sync", "micro"],
+      perf: "number",
+      heard: "AbortError",
+      aborted: true,
+      // AbortSignal.abort() (the static) is not provided.
+      signalStatics: ["function", "function", "undefined"],
+      any: [true, "why"],
+      globals: ["function", "function", "function", "function", "function", "function", "function", "function", "function", "function", "object", "object", "object"],
+      nodeEnv: true,
+      versions: true,
+    });
+  });
+
+  test("timers fire in order; clearTimeout cancels", async () => {
+    const v = await run(`
+      const seen = [];
+      await new Promise((resolve) => {
+        setTimeout(() => seen.push("b"), 30);
+        setTimeout(() => seen.push("a"), 10);
+        const t = setTimeout(() => seen.push("never"), 20);
+        clearTimeout(t);
+        let ticks = 0;
+        const i = setInterval(() => { if (++ticks === 3) { clearInterval(i); seen.push("interval x3"); } }, 5);
+        setTimeout(resolve, 60);
+      });
+      return seen;`);
+    expect(v).toEqual(["a", "interval x3", "b"]);
+  });
+
+  test("a handler that leaves a setInterval running still returns", async () => {
+    const v = await run(`setInterval(() => {}, 10); return "started";`);
+    expect(v).toBe("started");
+  });
+
+  test("an error thrown in a timer callback is logged, not fatal", async () => {
+    const ws = await srv.events(s.name);
+    const v = await run(`await new Promise((r) => { setTimeout(() => { throw new Error("in timer"); }, 1); setTimeout(r, 20); }); return "survived";`);
+    expect(v).toBe("survived");
+    const f = await ws.next((x) => x.type === "log");
+    expect(f.data.level).toBe("error");
+    expect(f.data.message).toStartWith("Uncaught error in timer: ");
+    expect(f.data.message).toContain("in timer");
+    ws.close();
+  });
+
+  test("FormData exists but isn't a supported fetch body", async () => {
+    const v = await run(`
+      const f = new FormData();
+      f.append("a", "1"); f.append("a", "2"); f.set("b", "x");
+      let err = null;
+      try { await fetch(origin + "/echo", { method: "POST", body: f }); } catch (e) { err = e.message; }
+      return { all: f.getAll("a"), b: f.get("b"), isFd: f instanceof FormData, err };`);
+    expect(v.all).toEqual(["1", "2"]);
+    expect(v.b).toBe("x");
+    expect(v.isFd).toBe(true);
+    expect(v.err).toContain("FormData bodies aren't supported");
+  });
+
+  test("Blob and streams aren't provided", async () => {
+    const v = await run(`
+      const r = new Response("x");
+      let blob = null;
+      try { await r.blob(); } catch (e) { blob = e.constructor.name + ": " + e.message; }
+      return { streamBody: r.body, Blob: typeof Blob, ReadableStream: typeof ReadableStream, blob };`);
+    expect(v).toEqual({
+      streamBody: null,
+      Blob: "undefined",
+      ReadableStream: "undefined",
+      blob: "TypeError: Blob isn't supported in server code; use arrayBuffer() or text()",
+    });
+  });
+});
+
+describe("__host_* functions (called directly by deployed bundles)", () => {
+  test("__host_crypto digest and hmac: JSON in, JSON out", async () => {
+    const v = await run(`
+      return {
+        digest: __host_crypto(JSON.stringify({ op: "digest", hash: "sha256", dataB64: btoa("abc") })),
+        hmac: __host_crypto(JSON.stringify({ op: "hmac", hash: "sha512", keyB64: btoa("k"), dataB64: btoa("msg") })),
+        sha1: __host_crypto(JSON.stringify({ op: "digest", hash: "sha1", dataB64: "" })),
+        badHash: __host_crypto(JSON.stringify({ op: "digest", hash: "md5", dataB64: "" })),
+        badJson: JSON.parse(__host_crypto("{nope")),
+        type: typeof __host_crypto,
+      };`);
+    expect(v.digest).toBe(JSON.stringify({ b64: createHash("sha256").update("abc").digest("base64") }));
+    expect(v.hmac).toBe(JSON.stringify({ b64: createHmac("sha512", "k").update("msg").digest("base64") }));
+    expect(v.sha1).toBe(JSON.stringify({ b64: createHash("sha1").update("").digest("base64") }));
+    expect(v.badHash).toBe('{"error":"unsupported hash md5"}');
+    expect(typeof v.badJson.error).toBe("string"); // message text is engine-specific
+    expect(v.type).toBe("function");
+  });
+
+  test("__host_random(n) returns n random bytes as base64, clamped to [0, 65536]", async () => {
+    const v = await run(`
+      const len = (b64) => atob(b64).length;
+      return {
+        sixteen: len(__host_random(16)), zero: __host_random(0), neg: __host_random(-5),
+        frac: len(__host_random(3.9)), huge: len(__host_random(1e9)),
+        differs: __host_random(32) !== __host_random(32), type: typeof __host_random(1),
+      };`);
+    expect(v).toEqual({ sixteen: 16, zero: "", neg: "", frac: 3, huge: 65536, differs: true, type: "string" });
+  });
+
+  test("__host_uuid returns a v4 UUID", async () => {
+    const v = await run(`return __host_uuid();`);
+    expect(v).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+
+  test("the full host function surface is present", async () => {
+    const v = await run(`
+      return Object.getOwnPropertyNames(globalThis).filter((k) => k.startsWith("__host_")).sort();`);
+    expect(v).toEqual([
+      "__host_clear_sleep",
+      "__host_crypto",
+      "__host_fetch",
+      "__host_kv_get",
+      "__host_kv_keys",
+      "__host_kv_remove",
+      "__host_kv_set",
+      "__host_kv_set_class",
+      "__host_log",
+      "__host_random",
+      "__host_sleep",
+      "__host_uuid",
+    ]);
+  });
+
+  test("__host_fetch: JSON request in, JSON response out", async () => {
+    const v = await run(`
+      const out = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/json" })));
+      const bin = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/binary" })));
+      const blocked = JSON.parse(await __host_fetch(JSON.stringify({ url: "http://10.0.0.1/" })));
+      const posted = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/echo", method: "POST", bodyB64: btoa("\\u0000\\u00ff"), headers: [["x-custom", "c"]] })));
+      return { out, bin, blocked, posted };`);
+    expect(Object.keys(v.out)).toEqual(["status", "statusText", "url", "redirected", "headers", "body"]);
+    expect(v.out.status).toBe(200);
+    expect(v.out.statusText).toBe("OK");
+    expect(v.out.url).toBe(`${origin}/json`);
+    expect(v.out.redirected).toBe(false);
+    expect(v.out.body).toBe('{"hello":"world"}');
+    expect(v.out.headers).toContainEqual(["x-test", "yes"]);
+    expect(v.out.headers).toContainEqual(["content-type", "application/json;charset=utf-8"]);
+    expect(v.out.headers.some(([k]: [string]) => k === "content-length")).toBe(false);
+    expect(v.bin.body).toBeUndefined();
+    expect(v.bin.bodyB64).toBe(Buffer.from([0, 255, 128, 7]).toString("base64"));
+    expect(v.blocked).toEqual({ error: "host not allowed (10.0.0.1)" });
+    expect(v.posted.headers).toContainEqual(["x-custom", "c"]);
+    expect(v.posted.bodyB64).toBe(Buffer.from([0, 255]).toString("base64"));
+  });
+});
+
+describe("fetch", () => {
+  test("standard Response with headers, json and text", async () => {
+    const v = await run(`
+      const res = await fetch(origin + "/json");
+      const clone = res.clone();
+      return {
+        ok: res.ok, status: res.status, statusText: res.statusText, type: res.headers.get("content-type"), x: res.headers.get("X-Test"),
+        json: await res.json(), text: await clone.text(), used: res.bodyUsed, url: res.url, redirected: res.redirected,
+        isResponse: res instanceof Response, isHeaders: res.headers instanceof Headers,
+      };`);
+    expect(v).toEqual({
+      ok: true,
+      status: 200,
+      statusText: "OK",
+      type: "application/json;charset=utf-8",
+      x: "yes",
+      json: { hello: "world" },
+      text: '{"hello":"world"}',
+      used: true,
+      url: `${origin}/json`,
+      redirected: false,
+      isResponse: true,
+      isHeaders: true,
+    });
+  });
+
+  test("request bodies (string, URLSearchParams, bytes) and Headers objects", async () => {
+    const v = await run(`
+      const post = async (body, headers) => {
+        const r = await fetch(new Request(origin + "/echo", { method: "post", body, headers }));
+        return { m: r.headers.get("x-method"), ct: r.headers.get("x-content-type"), c: r.headers.get("x-custom"), bytes: [...new Uint8Array(await r.arrayBuffer())] };
+      };
+      return {
+        str: await post("hi", new Headers({ "X-Custom": "1" })),
+        form: await post(new URLSearchParams({ a: "b c" })),
+        bin: await post(new Uint8Array([0, 200, 255])),
+      };`);
+    expect(v).toEqual({
+      str: { m: "POST", ct: "text/plain;charset=UTF-8", c: "1", bytes: [104, 105] },
+      form: { m: "POST", ct: "application/x-www-form-urlencoded;charset=UTF-8", c: "", bytes: [...Buffer.from("a=b+c")] },
+      bin: { m: "POST", ct: "", c: "", bytes: [0, 200, 255] },
+    });
+  });
+
+  test("binary and compressed responses", async () => {
+    const v = await run(`
+      const bin = await fetch(origin + "/binary");
+      const gz = await fetch(origin + "/gzip");
+      const bytes = await (await fetch(origin + "/binary")).bytes();
+      return { bytes: [...new Uint8Array(await bin.arrayBuffer())], viaBytes: [...bytes], gz: await gz.text(), enc: gz.headers.get("content-encoding") };`);
+    expect(v).toEqual({ bytes: [0, 255, 128, 7], viaBytes: [0, 255, 128, 7], gz: "squashed", enc: null });
+  });
+
+  test("redirect modes", async () => {
+    const v = await run(`
+      const followed = await fetch(origin + "/redirect");
+      const abs = await fetch(origin + "/redirect-abs");
+      const manual = await fetch(origin + "/redirect", { redirect: "manual" });
+      let error = null;
+      try { await fetch(origin + "/redirect", { redirect: "error" }); } catch (e) { error = e.constructor.name + ": " + e.message; }
+      return {
+        followed: [followed.status, followed.redirected, followed.url, await followed.text()],
+        abs: [abs.status, abs.redirected],
+        manual: [manual.status, manual.headers.get("location"), manual.redirected, manual.ok],
+        error,
+      };`);
+    expect(v.followed).toEqual([200, true, `${origin}/json`, '{"hello":"world"}']);
+    expect(v.abs).toEqual([200, true]);
+    expect(v.manual).toEqual([302, "/json", false, false]);
+    expect(v.error).toBe('TypeError: fetch failed: redirect not allowed (redirect: "error")');
+  });
+
+  test("307 keeps method and body; 303 switches to GET without a body", async () => {
+    const v = await run(`
+      const a = await fetch(origin + "/redirect-307", { method: "POST", body: "payload", headers: { "content-type": "text/x" } });
+      const b = await fetch(origin + "/redirect-303", { method: "POST", body: "payload", headers: { "content-type": "text/x" } });
+      const pick = async (r) => [r.headers.get("x-method"), r.headers.get("x-content-type"), await r.text()];
+      return { a: await pick(a), b: await pick(b) };`);
+    expect(v.a).toEqual(["POST", "text/x", "payload"]);
+    expect(v.b).toEqual(["GET", "", ""]);
+  });
+
+  test("redirect limits: 5 hops are followed, a 6th fails", async () => {
+    const v = await run(`
+      const ok = await fetch(origin + "/redirect-chain");
+      let loop = null;
+      try { await fetch(origin + "/redirect-loop"); } catch (e) { loop = e.message; }
+      return { ok: [ok.status, await ok.text()], loop };`);
+    expect(v.ok).toEqual([200, "end of chain"]);
+    expect(v.loop).toBe("fetch failed: too many redirects");
+  });
+
+  test("every redirect hop is re-checked against the SSRF guard", async () => {
+    const v = await run(`
+      try { await fetch(origin + "/redirect-metadata"); return "followed"; } catch (e) { return e.message; }`);
+    expect(v).toBe("fetch failed: host not allowed (169.254.169.254)");
+  });
+
+  test("set-cookie headers stay separate", async () => {
+    const v = await run(`
+      const r = await fetch(origin + "/cookies");
+      return { list: r.headers.getSetCookie(), joined: r.headers.get("set-cookie") };`);
+    expect(v.list).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+    expect(v.joined).toBe("a=1; Path=/, b=2; Path=/");
+  });
+
+  test("non-2xx statuses, empty bodies and HEAD", async () => {
+    const v = await run(`
+      const nf = await fetch(origin + "/status?code=404&body=missing");
+      const err = await fetch(origin + "/status?code=503&body=down");
+      const none = await fetch(origin + "/status?code=204");
+      const head = await fetch(origin + "/json", { method: "HEAD" });
+      return {
+        nf: [nf.status, nf.ok, await nf.text()], err: [err.status, err.statusText, await err.text()],
+        none: [none.status, await none.text()], head: [head.status, await head.text(), head.headers.get("content-type")],
+      };`);
+    expect(v).toEqual({
+      nf: [404, false, "missing"],
+      err: [503, "Service Unavailable", "down"],
+      none: [204, ""],
+      head: [200, "", "application/json;charset=utf-8"],
+    });
+  });
+
+  test("the 5 MB response cap", async () => {
+    // text(), not arrayBuffer(): converting a multi-MB string body to bytes runs
+    // the pure-JS TextEncoder and takes longer than the 60 s deadline.
+    // QUIRK: (performance) e.g. `await (await fetch(big)).arrayBuffer()` on 5 MB of text.
+    const v = await run(`
+      const tryIt = async (p) => { try { return (await (await fetch(origin + p)).text()).length; } catch (e) { return e.message; } };
+      return [await tryIt("/exact-5mb"), await tryIt("/over-5mb"), await tryIt("/over-5mb-chunked")];`);
+    expect(v).toEqual([FIVE_MB, "fetch failed: response too large", "fetch failed: response too large"]);
+  });
+
+  test("AbortSignal.timeout and AbortController abort a slow request", async () => {
+    const v = await run(`
+      const out = [];
+      try { await fetch(origin + "/slow", { signal: AbortSignal.timeout(50) }); out.push("finished"); } catch (e) { out.push(e.name); }
+      const c = new AbortController();
+      const p = fetch(origin + "/slow", { signal: c.signal });
+      c.abort();
+      try { await p; out.push("finished"); } catch (e) { out.push(e.name); }
+      const pre = new AbortController(); pre.abort();
+      try { await fetch(origin + "/json", { signal: pre.signal }); out.push("finished"); } catch (e) { out.push(e.name); }
+      return out;`);
+    expect(v).toEqual(["TimeoutError", "AbortError", "AbortError"]);
+  });
+
+  test("the SSRF guard blocks loopback, private, link-local and metadata hosts", async () => {
+    const hosts = [
+      ["http://127.0.0.1:9/", "127.0.0.1"], // loopback on a port that isn't allow-listed
+      ["http://127.0.0.1/", "127.0.0.1"],
+      ["http://localhost/", "localhost"],
+      ["http://app.localhost/", "app.localhost"],
+      ["http://127.5.5.5/", "127.5.5.5"],
+      ["http://0.0.0.0/", "0.0.0.0"],
+      ["http://10.0.0.1/", "10.0.0.1"],
+      ["http://192.168.1.1/", "192.168.1.1"],
+      ["http://172.16.0.1/", "172.16.0.1"],
+      ["http://172.31.255.255/", "172.31.255.255"],
+      ["http://169.254.169.254/latest/meta-data/", "169.254.169.254"],
+      ["http://[::1]/", "[::1]"],
+      ["http://[fe80::1]/", "[fe80::1]"],
+      ["http://[fd00::1]/", "[fd00::1]"],
+      ["http://0x7f000001/", "127.0.0.1"], // URL parsing canonicalises the encoding
+      ["http://2130706433/", "127.0.0.1"],
+    ];
+    const v = await run(`
+      const out = [];
+      for (const u of ${JSON.stringify(hosts.map(([u]) => u))}) {
+        try { await fetch(u); out.push("allowed"); } catch (e) { out.push(e.message); }
+      }
+      return out;`);
+    expect(v).toEqual(hosts.map(([, h]) => `fetch failed: host not allowed (${h})`));
+  });
+
+  test("IPv4-mapped IPv6 loopback is blocked (on Bun only because it fails to resolve)", async () => {
+    // QUIRK on Bun: URL parsing turns [::ffff:127.0.0.1] into [::ffff:7f00:1], which
+    // the literal check (dotted form only) misses; the DNS lookup of the bracketed
+    // literal then fails. Still blocked, by accident. Rust checks the mapped
+    // IPv4 address itself (deliberate fix).
+    const v = await run(`try { await fetch("http://[::ffff:127.0.0.1]/"); return "allowed"; } catch (e) { return e.message; }`);
+    expect(v).toBe(
+      perTarget({ bun: "fetch failed: host did not resolve ([::ffff:7f00:1])", rust: "fetch failed: host not allowed ([::ffff:7f00:1])" }),
+    );
+  });
+
+  // Needs real DNS: a public name with a loopback A record (DNS rebinding).
+  test.skipIf(!NETWORK)("a public name resolving to a blocked address is rejected [CONFORMANCE_NETWORK]", async () => {
+    const v = await run(`
+      const out = [];
+      for (const u of ["http://127.0.0.1.nip.io/", "http://10.0.0.1.nip.io/", "http://does-not-exist.invalid/"]) {
+        try { await fetch(u); out.push("allowed"); } catch (e) { out.push(e.message); }
+      }
+      return out;`);
+    expect(v).toEqual([
+      "fetch failed: host resolves to a blocked address (127.0.0.1.nip.io)",
+      "fetch failed: host resolves to a blocked address (10.0.0.1.nip.io)",
+      "fetch failed: host did not resolve (does-not-exist.invalid)",
+    ]);
+  });
+
+  // Needs real DNS for the names that aren't blocked outright.
+  test.skipIf(!NETWORK)("hostnames merely starting with fc/fd: Bun blocks them, Rust resolves them [CONFORMANCE_NETWORK]", async () => {
+    // QUIRK(BUG) on Bun: the IPv6 unique-local check (fc00::/7) is a string prefix
+    // test, so it also matches names like fdexample.invalid. Rust only blocks addresses.
+    const v = await run(`try { await fetch("http://fdexample.invalid/"); return "allowed"; } catch (e) { return e.message; }`);
+    expect(v).toBe(
+      perTarget({ bun: "fetch failed: host not allowed (fdexample.invalid)", rust: "fetch failed: host did not resolve (fdexample.invalid)" }),
+    );
+  });
+
+  test("non-http(s) protocols are rejected", async () => {
+    const v = await run(`
+      const out = [];
+      for (const u of ["file:///etc/passwd", "ftp://example.com/", "data:text/plain,hi", "ws://example.com/"]) {
+        try { await fetch(u); out.push("allowed"); } catch (e) { out.push(e.message); }
+      }
+      return out;`);
+    expect(v).toEqual(Array(4).fill("fetch failed: protocol not allowed"));
+  });
+
+  test("an invalid URL fails before reaching the host", async () => {
+    const v = await run(`try { await fetch("not a url"); return "ok"; } catch (e) { return e.constructor.name; }`);
+    expect(v).toBe("TypeError");
+  });
+});

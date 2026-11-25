@@ -109,8 +109,15 @@ export async function blockedHostReason(
 }
 
 // Test-only: hosts (host:port) the SSRF guard lets through, so tests can fetch
-// from a local server. Empty in production.
-const testFetchHosts = new Set<string>();
+// from a local server. Empty in production. Seeded from
+// SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS (comma-separated host:port) so the black-box
+// conformance suite can reach a local test server; never set it in production.
+const testFetchHosts = new Set<string>(
+  (process.env.SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS ?? "")
+    .split(",")
+    .map((s) => s.trim())
+    .filter(Boolean),
+);
 export function __allowFetchHostsForTests(hosts: string[]): void {
   testFetchHosts.clear();
   for (const h of hosts) testFetchHosts.add(h);

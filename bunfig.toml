@@ -1,0 +1,4 @@
+[test]
+# Plain `bun test` runs only the unit tests under src/. The black-box
+# conformance suite is run explicitly: `bun run test:conformance`.
+root = "src"

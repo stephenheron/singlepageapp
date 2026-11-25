@@ -11,7 +11,11 @@ import { resolve } from "node:path";
 
 export const PORT = Number(process.env.PORT ?? 3000);
 export const BASE_DOMAIN = process.env.BASE_DOMAIN ?? "localhost";
-export const SITES_DIR = resolve(import.meta.dir, "..", "sites");
+// SINGLEPAGE_SITES_DIR overrides the sites directory (the conformance suite
+// points each server instance at a fresh temp dir). Default unchanged.
+export const SITES_DIR = process.env.SINGLEPAGE_SITES_DIR
+  ? resolve(process.env.SINGLEPAGE_SITES_DIR)
+  : resolve(import.meta.dir, "..", "sites");
 
 // Body-size limits. The global cap is a host-memory backstop applied to every
 // request by Bun.serve; it must clear the largest legitimate deploy asset

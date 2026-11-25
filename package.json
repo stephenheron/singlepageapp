@@ -9,7 +9,9 @@
   "scripts": {
     "start": "bun src/index.ts",
     "dev": "bun --watch src/index.ts",
-    "build:cli": "bun build ./src/cli.ts --compile --outfile singlepage"
+    "build:cli": "bun build ./src/cli.ts --compile --outfile singlepage",
+    "test:conformance": "bun test ./conformance --timeout 30000",
+    "test:conformance:rust": "cargo build --release -p singlepage-server && CONFORMANCE_TARGET=rust bun test ./conformance --timeout 30000"
   },
   "devDependencies": {
     "@types/bun": "latest"
