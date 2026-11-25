@@ -1,0 +1,38 @@
+[package]
+name = "singlepage-sandbox"
+version = "0.1.0"
+description = "QuickJS sandbox for single-page server functions and cron jobs (Rust port of src/sandbox.ts)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+# Native QuickJS (quickjs-ng). Only `loader` (module resolver/loader hooks); no
+# `parallel`: every runtime lives and dies on one worker thread.
+rquickjs = { version = "0.14.0", default-features = false, features = ["std", "loader"] }
+# Host fetch. No system-proxy (a proxy would bypass the SSRF pinning); rustls via
+# the platform verifier; the same content-codings Bun's fetch decodes.
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "zstd"] }
+tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net"] }
+# For the raw HTTP reason phrase (statusText) reqwest stores in response extensions.
+hyper = { version = "1.13.0", default-features = false }
+url = "2.5.9"
+serde = { version = "1.0.229", features = ["derive"] }
+serde_json = "1.0.154"
+base64 = "0.23.1"
+sha1 = "0.11.0"
+sha2 = "0.11.2"
+hmac = "0.13.0"
+getrandom = "0.4.3"
+uuid = { version = "1.29.3", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"

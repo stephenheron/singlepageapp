@@ -1,0 +1,618 @@
+//! The sandbox-level scenarios of conformance/fn.test.ts and
+//! conformance/limits.test.ts: return values (as the JSON the server turns into
+//! a response), errors and their messages, ctx, console logging, module
+//! imports, reloads, concurrency, memory/stack limits and the per-handler cap.
+//! HTTP-only details (status mapping, headers, the body cap) are the server's.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use std::time::{Duration, Instant};
+
+use common::*;
+use serde_json::{Value, json};
+use singlepage_sandbox::{LogLine, RunOptions, RunResult};
+
+fn err(msg: &str) -> RunResult {
+    RunResult::Error(msg.to_owned())
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn return_shapes_are_the_json_of_the_value() {
+    let env = Env::new();
+    let files: &[(&str, &str, Value)] = &[
+        (
+            "json",
+            "export default (req, ctx) => ctx.json({ a: 1 });",
+            json!({ "status": 200, "headers": { "content-type": "application/json" }, "body": "{\"a\":1}" }),
+        ),
+        (
+            "json-ct",
+            r#"export default (req, ctx) => ctx.json({ ok: 1 }, { status: 418, headers: { "Content-Type": "application/vnd.x+json" } });"#,
+            json!({ "status": 418, "headers": { "content-type": "application/json", "Content-Type": "application/vnd.x+json" }, "body": "{\"ok\":1}" }),
+        ),
+        (
+            "text",
+            r#"export default (req, ctx) => ctx.text("hi");"#,
+            json!({ "status": 200, "headers": { "content-type": "text/plain; charset=utf-8" }, "body": "hi" }),
+        ),
+        (
+            "text-obj",
+            r#"export default (req, ctx) => ctx.text({ not: "a string" });"#,
+            json!({ "status": 200, "headers": { "content-type": "text/plain; charset=utf-8" }, "body": "{\"not\":\"a string\"}" }),
+        ),
+        (
+            "html",
+            r#"export default (req, ctx) => ctx.html("<p>x</p>", { status: 202 });"#,
+            json!({ "status": 202, "headers": { "content-type": "text/html; charset=utf-8" }, "body": "<p>x</p>" }),
+        ),
+        (
+            "object",
+            r#"export default () => ({ a: [1, "two"] });"#,
+            json!({ "a": [1, "two"] }),
+        ),
+        ("string", r#"export default () => "hello";"#, json!("hello")),
+        ("number", "export default () => 42;", json!(42)),
+        ("bool", "export default () => false;", json!(false)),
+        ("nul", "export default () => null;", Value::Null),
+        ("undef", "export default () => undefined;", Value::Null),
+        (
+            "async",
+            "export default async () => { await new Promise((r) => setTimeout(r, 5)); return { late: true }; };",
+            json!({ "late": true }),
+        ),
+        (
+            "descriptor-undef",
+            "export default () => ({ status: 202, body: undefined });",
+            json!({ "status": 202 }),
+        ),
+        (
+            "response-bytes",
+            "export default () => new Response(new Uint8Array([104, 105]));",
+            json!({ "status": 200, "headers": {}, "body": "hi" }),
+        ),
+        (
+            "response-cookies",
+            r#"export default () => { const h = new Headers(); h.append("set-cookie", "a=1"); h.append("set-cookie", "b=2"); return new Response("c", { headers: h }); };"#,
+            json!({ "status": 200, "headers": { "content-type": "text/plain;charset=UTF-8", "set-cookie": "a=1, b=2" }, "body": "c" }),
+        ),
+        (
+            "response-empty",
+            "export default () => new Response(null, { status: 204 });",
+            json!({ "status": 204, "headers": {}, "body": "" }),
+        ),
+        (
+            "status-999",
+            r#"export default () => ({ status: 999, body: "x" });"#,
+            json!({ "status": 999, "body": "x" }),
+        ),
+    ];
+    for (name, src, want) in files {
+        env.write(&format!("server/ret/{name}.js"), src);
+        assert_eq!(
+            &env.ok(&format!("server/ret/{name}.js"), json!({})).await,
+            want,
+            "{name}"
+        );
+    }
+    // Raw text: key order follows the handler's object (header emission order).
+    env.write("server/ret/order.js", r#"export default () => ({ status: 203, headers: { "x-b": "2", "cache-control": "max-age=60" }, body: "raw" });"#);
+    assert_eq!(
+        env.run("server/ret/order.js", json!({}), 2000).await,
+        RunResult::Ok(
+            r#"{"status":203,"headers":{"x-b":"2","cache-control":"max-age=60"},"body":"raw"}"#
+                .into()
+        )
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn thrown_errors_report_their_message() {
+    let env = Env::new();
+    let cases = [
+        (
+            "throw",
+            r#"export default () => { throw new Error("boom"); };"#,
+            "boom",
+        ),
+        (
+            "throw-type",
+            r#"export default () => { throw new TypeError("bad type"); };"#,
+            "bad type",
+        ),
+        (
+            "throw-string",
+            r#"export default () => { throw "just a string"; };"#,
+            "just a string",
+        ),
+        (
+            "reject",
+            r#"export default async () => { await null; throw new Error("async boom"); };"#,
+            "async boom",
+        ),
+        (
+            "top-throw",
+            r#"throw new Error("at load"); export default () => 1;"#,
+            "at load",
+        ),
+        (
+            "no-default",
+            "export const x = 1;",
+            "server/err/no-default.js must `export default` a function",
+        ),
+        (
+            "not-fn",
+            "export default 42;",
+            "server/err/not-fn.js must `export default` a function",
+        ),
+        // Values the Bun sandbox stringified (probed with src/sandbox.ts's runModule).
+        (
+            "obj",
+            "export default () => { throw { a: 1 }; };",
+            "[object Object]",
+        ),
+        ("null", "export default () => { throw null; };", "null"),
+        ("num", "export default () => { throw 42; };", "42"),
+        (
+            "named",
+            r#"export default () => { const e = new Error("x"); e.name = "Custom"; throw e; };"#,
+            "x",
+        ),
+        ("empty", "export default () => { throw new Error(); };", ""),
+        (
+            "fn",
+            "export default () => () => 1;",
+            "JSON Parse error: Unexpected identifier \"undefined\"",
+        ),
+        ("bad-input", "export default () => 1;", ""),
+    ];
+    for (name, src, msg) in cases {
+        env.write(&format!("server/err/{name}.js"), src);
+        if name == "bad-input" {
+            continue;
+        }
+        assert_eq!(
+            env.err(&format!("server/err/{name}.js")).await,
+            err(msg),
+            "{name}"
+        );
+    }
+    // A syntax error reports the engine's message.
+    env.write("server/err/syntax.js", "export default () => {");
+    let r = env.err("server/err/syntax.js").await;
+    assert!(
+        matches!(&r, RunResult::Error(m) if !m.trim().is_empty()),
+        "{r:?}"
+    );
+    // Input that isn't JSON fails in the driver's JSON.parse.
+    let r = env
+        .sb
+        .run_module(
+            SITE,
+            "server/err/bad-input.js",
+            "{nope",
+            RunOptions::new(Duration::from_secs(2)),
+        )
+        .await;
+    assert!(matches!(r, RunResult::Error(_)), "{r:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stack_overflow_is_reported_and_the_handler_recovers() {
+    let env = Env::new();
+    env.write(
+        "server/stack.js",
+        "function f(n) { return f(n + 1) + 1; } export default () => f(0);",
+    );
+    // QuickJS compiled at -O0 (a debug build) needs ~9x the stack per call.
+    let depth = if cfg!(debug_assertions) { 300 } else { 3000 };
+    env.write("server/ok.js", &format!("function f(n) {{ return n === 0 ? 0 : f(n - 1) + 1; }} export default () => f({depth});"));
+    assert_eq!(env.err("server/stack.js").await, err("stack overflow"));
+    assert_eq!(env.err("server/stack.js").await, err("stack overflow"));
+    assert_eq!(env.ok("server/ok.js", json!({})).await, depth);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn memory_limit_out_of_memory_and_recovery() {
+    let env = Env::new();
+    env.write(
+        "server/oom.js",
+        r#"export default (req) => {
+          if (req.query.small) return "small ok";
+          const a = []; for (;;) a.push(new Array(100000).fill(1));
+        };"#,
+    );
+    env.write("server/alloc.js", "export default () => { const a = new Uint8Array(32 * 1024 * 1024); a[a.length - 1] = 7; return a[a.length - 1]; };");
+    env.write(
+        "server/alloc-big.js",
+        "export default () => { const a = new Uint8Array(80 * 1024 * 1024); return a.length; };",
+    );
+    assert_eq!(
+        env.run("server/oom.js", json!({ "query": {} }), 20_000)
+            .await,
+        err("out of memory")
+    );
+    assert_eq!(
+        env.ok("server/oom.js", json!({ "query": { "small": 1 } }))
+            .await,
+        "small ok"
+    );
+    assert_eq!(env.ok("server/alloc.js", json!({})).await, 7);
+    assert_eq!(env.err("server/alloc-big.js").await, err("out of memory"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_exposes_the_documented_keys() {
+    let env = Env::new();
+    env.write("server/keys.js", "export default (req, ctx) => ({ keys: Object.keys(ctx).sort(), fetchSame: ctx.fetch === fetch, consoleSame: ctx.console === console });");
+    assert_eq!(
+        env.ok("server/keys.js", json!({})).await,
+        json!({ "keys": ["console", "env", "fetch", "html", "json", "kv", "text", "user"], "fetchSame": true, "consoleSame": true })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_env_from_env_file_and_mutation() {
+    let env = Env::new();
+    env.write(
+        "server/env.js",
+        "export default (req, ctx) => ({ env: ctx.env, frozen: Object.isFrozen(ctx.env) });",
+    );
+    assert_eq!(
+        env.ok("server/env.js", json!({})).await,
+        json!({ "env": {}, "frozen": true })
+    );
+    env.write(".env", "API_KEY=first\nQUOTED=\"a b\"\n");
+    assert_eq!(
+        env.ok("server/env.js", json!({})).await["env"],
+        json!({ "API_KEY": "first", "QUOTED": "a b" })
+    );
+    std::fs::remove_file(env.path(SITE, ".env")).unwrap();
+    assert_eq!(env.ok("server/env.js", json!({})).await["env"], json!({}));
+
+    env.write(".env", "A=1\n");
+    env.write("server/mutate.js", r#"export default (req, ctx) => { try { ctx.env.A = "x"; ctx.env.B = "y"; } catch (e) {} return ctx.env; };"#);
+    assert_eq!(
+        env.ok("server/mutate.js", json!({})).await,
+        json!({ "A": "1" })
+    );
+    assert_eq!(
+        env.ok("server/mutate.js", json!({})).await,
+        json!({ "A": "1" })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_kv_get_set_remove_keys() {
+    let env = Env::new();
+    env.write(
+        "server/kv.js",
+        r#"export default (req, ctx) => {
+        ctx.kv.set("n", 1);
+        ctx.kv.set("obj", { a: [1] });
+        ctx.kv.set("undef", undefined);
+        ctx.kv.set("p", "secret", { class: "private" });
+        ctx.user.kv.set("mine", true);
+        const before = ctx.kv.keys();
+        const got = [ctx.kv.get("n"), ctx.kv.get("obj"), ctx.kv.get("undef"), ctx.kv.get("missing"), ctx.kv.get("p")];
+        ctx.kv.remove("n");
+        return { before, got, after: ctx.kv.keys().filter((k) => !k.startsWith("user:")), user: ctx.user.kv.keys() };
+      };"#,
+    );
+    let mut opts = RunOptions::new(Duration::from_secs(2));
+    opts.user = Some("abc".into());
+    let v = json(&env.run_opts("server/kv.js", json!({}), opts).await);
+    assert_eq!(
+        v["before"],
+        json!(["n", "obj", "p", "undef", "user:abc:mine"])
+    );
+    assert_eq!(v["got"], json!([1, { "a": [1] }, null, null, "secret"]));
+    assert_eq!(v["after"], json!(["obj", "p", "undef"]));
+    assert_eq!(v["user"], json!(["mine"]));
+    assert_eq!(env.host.kv_entry(SITE, "obj").unwrap().0, r#"{"a":[1]}"#);
+    assert_eq!(env.host.kv_entry(SITE, "undef").unwrap().0, "null");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_kv_errors_surface_as_thrown_errors() {
+    let env = Env::new();
+    // A raw (non-JSON) value written by a client: ctx.kv.get's JSON.parse throws.
+    use singlepage_sandbox::SandboxHost;
+    env.host.kv_set(SITE, "raw", "not json", None).unwrap();
+    env.write(
+        "server/get.js",
+        r#"export default (req, ctx) => ctx.kv.get("raw");"#,
+    );
+    assert!(matches!(
+        env.err("server/get.js").await,
+        RunResult::Error(_)
+    ));
+
+    // Quota and class errors are thrown with the host's message, and catchable.
+    env.host.set_max_keys(Some(1));
+    env.write(
+        "server/quota.js",
+        r#"export default (req, ctx) => {
+          const out = [];
+          for (const f of [() => ctx.kv.set("q1", 1), () => ctx.kv.set("q2", 2), () => ctx.kv.set("q1", 3, { class: "bogus" }), () => ctx.kv.setClass("q1", "nope")]) {
+            try { f(); out.push("ok"); } catch (e) { out.push(e.constructor.name + ": " + e.message); }
+          }
+          return out;
+        };"#,
+    );
+    assert_eq!(
+        env.ok("server/quota.js", json!({})).await,
+        json!([
+            "Error: site key limit exceeded (1 keys)",
+            "Error: site key limit exceeded (1 keys)",
+            "Error: invalid kv class: bogus",
+            "Error: invalid kv class: nope"
+        ])
+    );
+    env.host.set_max_keys(None);
+    env.write(
+        "server/quota-uncaught.js",
+        r#"export default (req, ctx) => { ctx.kv.set("q3", 1); return 1; };"#,
+    );
+    env.host.set_max_keys(Some(1));
+    assert_eq!(
+        env.err("server/quota-uncaught.js").await,
+        err("site key limit exceeded (1 keys)")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn console_output_is_logged_with_the_call_source() {
+    let env = Env::new();
+    env.write("server/log.js", r#"export default () => { console.log("persist me", 1); console.warn("w"); console.info({ a: 1 }); console.error("e"); return 1; };"#);
+    let mut opts = RunOptions::new(Duration::from_secs(2));
+    opts.source = Some("server/log.js".into());
+    assert_eq!(
+        env.run_opts("server/log.js", json!({}), opts).await,
+        RunResult::Ok("1".into())
+    );
+    let line = |level: &str, message: &str| LogLine {
+        site: SITE.into(),
+        source: "server/log.js".into(),
+        level: level.into(),
+        message: message.into(),
+    };
+    assert_eq!(
+        env.host.logs(),
+        vec![
+            line("log", "persist me 1"),
+            line("warn", "w"),
+            line("log", r#"{"a":1}"#),
+            line("error", "e")
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn module_imports_across_roots_and_rejections() {
+    let env = Env::new();
+    env.write(
+        "server/lib/format.js",
+        r#"export const format = (v) => "hello " + v;"#,
+    );
+    env.write(
+        "server/lib/nested/deep.js",
+        r#"import { format } from "../format.js"; export default (v) => format(v) + "!";"#,
+    );
+    env.write(
+        "public/shared.js",
+        r#"export const shared = "from public";"#,
+    );
+    env.write("cron/helper.js", r#"export const helper = "from cron";"#);
+    env.write(
+        "server/imports/ok.js",
+        r#"import deep from "../lib/nested/deep.js";
+       import { shared } from "../../public/shared.js";
+       import { helper } from "../../cron/helper.js";
+       export default (req) => ({ deep: deep(req.query.n), shared, helper });"#,
+    );
+    assert_eq!(
+        env.ok("server/imports/ok.js", json!({ "query": { "n": "Ada" } }))
+            .await,
+        json!({ "deep": "hello Ada!", "shared": "from public", "helper": "from cron" })
+    );
+
+    let cases = [
+        ("lodash", "only relative module imports are allowed: lodash"),
+        (
+            "node:fs",
+            "only relative module imports are allowed: node:fs",
+        ),
+        (
+            "/etc/passwd",
+            "only relative module imports are allowed: /etc/passwd",
+        ),
+        (
+            "https://example.com/x.js",
+            "only relative module imports are allowed: https://example.com/x.js",
+        ),
+        (
+            "../../../outside.js",
+            "module path not allowed: ../../../outside.js",
+        ),
+        (
+            "../../../../../etc/passwd",
+            "module path not allowed: ../../../../../etc/passwd",
+        ),
+    ];
+    for (i, (spec, msg)) in cases.iter().enumerate() {
+        let rel = format!("server/imports/bad{i}.js");
+        env.write(
+            &rel,
+            &format!("import x from {}; export default () => x;", json!(spec)),
+        );
+        assert_eq!(env.err(&rel).await, err(msg), "{spec}");
+    }
+
+    env.write(
+        "server/imports/dyn-bad.js",
+        r#"export default async () => { await import("lodash"); return 1; };"#,
+    );
+    assert_eq!(
+        env.err("server/imports/dyn-bad.js").await,
+        err("only relative module imports are allowed: lodash")
+    );
+    env.write(
+        "server/imports/dyn-ok.js",
+        r#"export default async () => (await import("../lib/format.js")).format("dyn");"#,
+    );
+    assert_eq!(
+        env.ok("server/imports/dyn-ok.js", json!({})).await,
+        "hello dyn"
+    );
+
+    env.write(
+        "server/imports/missing.js",
+        r#"import x from "./nope.js"; export default () => x;"#,
+    );
+    let r = env.err("server/imports/missing.js").await;
+    assert!(
+        matches!(&r, RunResult::Error(m) if m.starts_with("could not load module server/imports/nope.js: ")),
+        "{r:?}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reloads_and_module_state() {
+    let env = Env::new();
+    env.write("server/reload.js", r#"export default () => "v1";"#);
+    assert_eq!(env.ok("server/reload.js", json!({})).await, "v1");
+    env.write("server/reload.js", r#"export default () => "v2";"#);
+    assert_eq!(env.ok("server/reload.js", json!({})).await, "v2");
+
+    env.write("server/counter.js", "let n = 0; export default () => ++n;");
+    assert_eq!(env.ok("server/counter.js", json!({})).await, 1);
+    assert_eq!(env.ok("server/counter.js", json!({})).await, 2);
+    env.write(
+        "server/counter.js",
+        "let n = 100; export default () => ++n;",
+    );
+    assert_eq!(env.ok("server/counter.js", json!({})).await, 101);
+
+    env.write("server/flaky.js", r#"export default () => "good";"#);
+    assert_eq!(env.ok("server/flaky.js", json!({})).await, "good");
+    env.write("server/flaky.js", "export default () => {");
+    assert!(matches!(
+        env.err("server/flaky.js").await,
+        RunResult::Error(_)
+    ));
+    env.write("server/flaky.js", r#"export default () => "good again";"#);
+    assert_eq!(env.ok("server/flaky.js", json!({})).await, "good again");
+
+    // A missing script is NotFound; a script outside the site is refused.
+    assert_eq!(
+        env.run("server/nope.js", json!({}), 1000).await,
+        RunResult::NotFound
+    );
+    assert_eq!(
+        env.run("../../escape.js", json!({}), 1000).await,
+        err("path not allowed")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn concurrent_calls_each_get_their_own_result_and_overlap() {
+    let env = Env::new();
+    env.write("server/concurrent.js", "export default async (req) => { await new Promise((r) => setTimeout(r, 20)); return { n: Number(req.query.n) }; };");
+    let rs = join_all(
+        (0..16).map(|i| env.run("server/concurrent.js", json!({ "query": { "n": i } }), 5000)),
+    )
+    .await;
+    let mut ns: Vec<i64> = rs.iter().map(|r| json(r)["n"].as_i64().unwrap()).collect();
+    ns.sort();
+    assert_eq!(ns, (0..16).collect::<Vec<_>>());
+
+    env.write(
+        "server/overlap.js",
+        "export default async () => { await new Promise((r) => setTimeout(r, 300)); return 1; };",
+    );
+    let t0 = Instant::now();
+    let rs = join_all((0..4).map(|_| env.run("server/overlap.js", json!({}), 5000))).await;
+    assert!(rs.iter().all(|r| matches!(r, RunResult::Ok(_))));
+    assert!(
+        t0.elapsed() < Duration::from_millis(1100),
+        "{:?}",
+        t0.elapsed()
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn at_most_8_calls_to_one_handler_run_at_once() {
+    let env = Env::new();
+    env.write(
+        "server/slot.js",
+        r#"export default async (req, ctx) => {
+        const active = (ctx.kv.get("active") || 0) + 1;
+        ctx.kv.set("active", active);
+        ctx.kv.set("max", Math.max(ctx.kv.get("max") || 0, active));
+        await new Promise((r) => setTimeout(r, 400));
+        ctx.kv.set("active", ctx.kv.get("active") - 1);
+        return Number(req.query.n);
+      };"#,
+    );
+    let rs =
+        join_all((0..12).map(|i| env.run("server/slot.js", json!({ "query": { "n": i } }), 5000)))
+            .await;
+    let mut ns: Vec<i64> = rs.iter().map(|r| json(r).as_i64().unwrap()).collect();
+    ns.sort();
+    assert_eq!(ns, (0..12).collect::<Vec<_>>());
+    // With real threads, concurrent read-modify-write of "active" can race, so
+    // the cap is checked on the pool itself as well as through KV.
+    assert!(
+        env.host
+            .kv_entry(SITE, "max")
+            .unwrap()
+            .0
+            .parse::<i64>()
+            .unwrap()
+            <= 8
+    );
+    assert_eq!(
+        env.sb.pool_snapshot(SITE, "server/slot.js").unwrap().live,
+        8
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cpu_bound_loop_is_interrupted_and_the_handler_recovers() {
+    let env = Env::new();
+    env.write(
+        "server/spin.js",
+        r#"export default (req) => { if (req.query.ok) return "ok"; for (;;) {} };"#,
+    );
+    let t0 = Instant::now();
+    let r = env.run("server/spin.js", json!({ "query": {} }), 300).await;
+    assert_eq!(r, RunResult::Timeout("interrupted".into()));
+    let took = t0.elapsed();
+    assert!(
+        took >= Duration::from_millis(300) && took < Duration::from_millis(1500),
+        "{took:?}"
+    );
+    assert_eq!(
+        env.ok("server/spin.js", json!({ "query": { "ok": 1 } }))
+            .await,
+        "ok"
+    );
+
+    // try/catch can't swallow the interrupt, and a loop after an await is stopped
+    // too. That loop runs as a promise job, whose interrupt leaves the call
+    // pending, so (as on Bun) it reports "deadline exceeded".
+    env.write("server/spin2.js", "export default async () => { await null; try { for (;;) {} } catch (e) { return 'caught'; } };");
+    assert_eq!(
+        env.run("server/spin2.js", json!({}), 200).await,
+        RunResult::Timeout("deadline exceeded".into())
+    );
+    env.write(
+        "server/spin3.js",
+        "export default () => { try { for (;;) {} } catch (e) { return 'caught'; } };",
+    );
+    assert_eq!(
+        env.run("server/spin3.js", json!({}), 200).await,
+        RunResult::Timeout("interrupted".into())
+    );
+}
