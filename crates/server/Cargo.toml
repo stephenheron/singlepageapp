@@ -1,0 +1,70 @@
+[package]
+name = "singlepage-server"
+version = "0.1.0"
+description = "single-page multi-tenant web host (Rust port of src/index.ts)"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lib]
+name = "singlepage_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "singlepage-server"
+path = "src/main.rs"
+
+[dependencies]
+# HTTP server. http1 only: Bun.serve speaks HTTP/1.1 and Caddy/kamal-proxy
+# terminate TLS + h2 in front of us.
+# `ws`: the `/__events` WebSocket.
+axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "signal", "sync", "time"] }
+# Streams file bodies (static assets can be large: video, wasm) without buffering.
+tokio-util = { version = "0.7", features = ["io"] }
+# WHATWG URL parsing: the Bun server routes on `new URL(req.url)`, so pathname
+# normalisation, host validation and query decoding must match the spec parser.
+url = "2.5.9"
+# Local time zone for the apex page's `Date#toLocaleString()` tooltip (honours TZ).
+jiff = "1.0.3"
+# Per-site SQLite databases (`data/db.sqlite`), SQLite compiled in so the
+# image doesn't depend on the system library's version or build options.
+rusqlite = { version = "0.43.0", features = ["bundled"] }
+# API bodies and responses. Responses are derive(Serialize) structs so field
+# order matches the TS object literals.
+serde = { version = "1.0.229", features = ["derive"] }
+# float_roundtrip: number parsing exactly as JSON.parse (re-serialised KV frames).
+serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+# Reads request bodies frame by frame with a byte cap (KV values, uploads).
+http-body-util = "0.1.5"
+# Deploy keys: SHA-256 hashes at rest, constant-time comparison, 32 random
+# bytes from the OS, base64url-encoded.
+sha2 = "0.11.2"
+subtle = "2.6.1"
+getrandom = "0.4.3"
+base64 = "0.23.1"
+# Identity: the `sp_uid` cookie signature is HMAC-SHA256.
+hmac = "0.13.0"
+# Custom domains: A/AAAA lookups (following CNAMEs) against the configured
+# nameservers, distinguishing "no records" from a failed lookup (see domains.rs).
+hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
+# Server functions and cron jobs run in the QuickJS sandbox.
+singlepage-sandbox = { path = "../sandbox" }
+# Cron expressions: the Rust port of the `croner` JS library the Bun server
+# schedules with. jiff backend (already a dependency) instead of chrono.
+croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
+
+[dev-dependencies]
+tempfile = "3.27.0"
+# WebSocket client for the /__events integration tests (the version axum's
+# `ws` feature uses, so it isn't built twice).
+tokio-tungstenite = "0.29.0"
+futures-util = { version = "0.3.34", default-features = false, features = ["sink"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
+
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+unwrap_used = "warn"
