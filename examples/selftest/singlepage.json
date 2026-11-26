@@ -1,0 +1,8 @@
+{
+  "endpoint": "https://singlepageapp.co",
+  "site": "selftest",
+  "url": "https://selftest.singlepageapp.co/",
+  "cron": {
+    "tick": "*/10 * * * * *"
+  }
+}

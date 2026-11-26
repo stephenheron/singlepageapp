@@ -39,7 +39,8 @@ Deploying changes production: only when the user asks, and confirm first.
    suffix and the image isn't found. To deploy another commit's image:
    `kamal deploy --skip-push --version <full sha>`.
 4. Verify: `https://$BASE_DOMAIN/` returns 200, and `kamal app logs` shows
-   `Listening on`.
+   `Listening on`. For anything beyond a trivial change, open the selftest
+   site (`examples/selftest`, README there): every check should pass.
 
 Other operations:
 
