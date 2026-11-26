@@ -1,9 +1,6 @@
-//! Host → site resolution (`siteFromHost`, `isKnownHost`, `canonicalRedirect`
-//! in `src/sites.ts`). These operate on the raw `Host` header string as the TS
-//! does, with one deliberate difference: the TS accepts any label without `/`
-//! or `..` (so `a.b.<base>` is site `a.b` and `..<base>` is site `.`, the
-//! sites directory itself); here a subdomain label must be slug-shaped
-//! ([`is_slug`]), the only names site creation ever produces.
+//! Host → site resolution, the TLS `ask` gate and canonical-domain redirects.
+//! A site's subdomain label must be slug-shaped ([`is_slug`]), the only names
+//! site creation ever produces; anything else is not a site host.
 
 use std::path::{Path, PathBuf};
 
@@ -48,14 +45,14 @@ pub fn site_from_host(state: &AppState, host: Option<&str>) -> Option<String> {
         return Some(site);
     }
     let label = hostname.strip_suffix(base)?.strip_suffix('.')?;
-    // A single slug-shaped label (deliberately stricter than the TS, see the
-    // module docs): dotted labels, `.`, `%41` etc. are no site at all.
+    // A single slug-shaped label: dotted labels, `.`, `%41` etc. are no site
+    // at all.
     is_slug(label).then(|| label.to_owned())
 }
 
-/// True if `site` has anything (directory or file) on disk under the sites dir.
+/// True if `site` has a directory under the sites dir.
 pub fn site_exists(state: &AppState, site: &str) -> bool {
-    state.site_dir(site).exists()
+    state.site_dir(site).is_dir()
 }
 
 /// The on-demand TLS `ask` gate: the apex, or a host that maps to an existing site.
@@ -73,7 +70,6 @@ pub fn is_known_host(state: &AppState, host: Option<&str>) -> bool {
 
 /// 301 to the site's primary custom domain when a page load (GET/HEAD, not a
 /// reserved `/__*` route) arrived on another host. `None` = serve here.
-/// Inert until phase 5 populates the domain index.
 pub fn canonical_redirect(
     state: &AppState,
     method: &Method,
@@ -137,7 +133,6 @@ mod tests {
         assert_eq!(site("demo.localhost:3000"), Some("demo".into()));
         assert_eq!(site("DEMO.LocalHost."), Some("demo".into()));
         assert_eq!(site("demo.localhost.:3000"), Some("demo".into()));
-        // Deliberate fix: the TS gives sites "a.b", "." and "%41" here.
         assert_eq!(site("a.b.localhost"), None);
         assert_eq!(site("..localhost"), None);
         assert_eq!(site("%41.localhost"), None);
@@ -177,8 +172,7 @@ mod tests {
         assert!(!known("localhost."));
         assert!(known("demo.localhost"));
         assert!(known("Demo.localhost."));
-        assert!(known("plainfile.localhost"));
-        // Deliberate fix: the TS treats this as site ".", the sites dir itself.
+        assert!(!known("plainfile.localhost")); // a stray file is not a site
         assert!(!known("..localhost"));
         assert!(!known("a.demo.localhost"));
         assert!(!known("missing.localhost"));

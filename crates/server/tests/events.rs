@@ -347,20 +347,37 @@ async fn a_client_that_stops_reading_never_blocks_writers() {
 }
 
 #[tokio::test]
-async fn unknown_sites_upgrade_and_non_upgrades_are_426() {
+async fn unknown_sites_refuse_and_non_upgrades_are_426() {
     let s = Server::start(&[]).await;
-    let mut ws = s.ws("nosuch").await;
+    // No site, no socket: the handshake is refused with the JSON 404.
+    let mut req = format!("ws://{}/__events", s.addr)
+        .into_client_request()
+        .expect("request");
+    req.headers_mut()
+        .insert("host", "nosuch.localhost".parse().expect("hv"));
+    match tokio_tungstenite::connect_async(req).await {
+        Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+            assert_eq!(resp.status(), 404);
+            assert!(resp.headers().get("set-cookie").is_none());
+        }
+        other => panic!("expected a refused handshake, got {other:?}"),
+    }
+    assert_eq!(s.state.events().socket_count("nosuch"), 0);
+
+    s.create_site("ev").await;
+    let mut ws = s.ws("ev").await;
     ws.send(Message::text(r#"{"type":"sub","patterns":["*"]}"#))
         .await
         .expect("send");
-    assert_eq!(s.state.events().socket_count("nosuch"), 1);
-    let r = s
-        .send("GET", "nosuch.localhost", "/__events", &[], b"")
-        .await;
-    assert_eq!((r.status, r.body.as_str()), (426, r#"{"error":"expected a WebSocket upgrade"}"#));
+    assert_eq!(s.state.events().socket_count("ev"), 1);
+    let r = s.send("GET", "ev.localhost", "/__events", &[], b"").await;
+    assert_eq!(
+        (r.status, r.body.as_str()),
+        (426, r#"{"error":"expected a WebSocket upgrade"}"#)
+    );
     drop(ws);
     for _ in 0..100 {
-        if s.state.events().socket_count("nosuch") == 0 {
+        if s.state.events().socket_count("ev") == 0 {
             return;
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
@@ -399,7 +416,7 @@ async fn rate_limits_fall_back_to_the_peer_address() {
         )
         .await;
     assert_eq!(r.status, 200);
-    // The fn bucket is separate, and applies to an unknown site too.
+    // The fn bucket is separate.
     assert_eq!(
         s.send("GET", "rl.localhost", "/__fn/x", &[], b"")
             .await
@@ -412,16 +429,13 @@ async fn rate_limits_fall_back_to_the_peer_address() {
             .status,
         429
     );
-    assert_eq!(
-        s.send("GET", "nope.localhost", "/__fn/x", &[], b"")
-            .await
-            .status,
-        404
-    );
-    assert_eq!(
-        s.send("GET", "nope.localhost", "/__fn/x", &[], b"")
-            .await
-            .status,
-        429
-    );
+    // An unknown site is a 404 before any limiting.
+    for _ in 0..3 {
+        assert_eq!(
+            s.send("GET", "nope.localhost", "/__fn/x", &[], b"")
+                .await
+                .status,
+            404
+        );
+    }
 }

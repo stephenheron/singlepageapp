@@ -333,7 +333,7 @@ async fn not_found_forbidden_and_errors() {
         assert_eq!(r.header("content-type"), Some("application/json"), "{target}");
     }
     let r = s.get("missing.localhost", "/").await;
-    assert_eq!((r.status, r.text().as_str()), (404, not_found));
+    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown site"}"#));
     let r = s.get("example.com", "/").await;
     assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown host"}"#));
     let r = s.get("LOCALHOST", "/").await; // the apex check is case-sensitive
@@ -479,8 +479,9 @@ async fn reserved_routes() {
     );
     assert_eq!(r.header("cache-control"), Some("no-cache"));
     assert_eq!(r.body, inject::INJECT_JS.as_bytes());
-    // Served on any site host, even one without a directory.
-    assert_eq!(s.get("missing.localhost", "/__inject.js").await.status, 200);
+    // Not on a subdomain without a site.
+    let r = s.get("missing.localhost", "/__inject.js").await;
+    assert_eq!((r.status, r.header("set-cookie")), (404, None));
 
     let r = s.get("demo.localhost", "/__events").await;
     assert_eq!((r.status, r.text().as_str()), (426, r#"{"error":"expected a WebSocket upgrade"}"#));
@@ -503,8 +504,11 @@ async fn reserved_routes() {
                 .is_some_and(|c| c.starts_with("sp_uid="))
         );
     }
-    let r = s.get("missing.localhost", "/__fn/hello").await;
-    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown site"}"#));
+    for path in ["/", "/__fn/hello", "/__kv", "/__me", "/__events"] {
+        let r = s.get("missing.localhost", path).await;
+        assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown site"}"#), "{path}");
+        assert_eq!(r.header("set-cookie"), None, "{path}");
+    }
     // Look-alikes are plain static paths.
     assert_eq!(s.get("demo.localhost", "/__kvx").await.status, 404);
 }

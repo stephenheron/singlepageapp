@@ -168,12 +168,8 @@ pub fn resolve_identity(
     Ok(Identity { id, set_cookie })
 }
 
-/// `withCookie`: append the minted cookie, if any, to a response. Not to Bun's
-/// error page: a throw skips `withCookie`.
+/// Append the minted cookie, if any, to a response.
 pub fn with_cookie(mut res: Res, identity: &Identity) -> Res {
-    if res.extensions().get::<http::Thrown>().is_some() {
-        return res;
-    }
     if let Some(c) = &identity.set_cookie
         && let Ok(v) = HeaderValue::from_str(c)
     {

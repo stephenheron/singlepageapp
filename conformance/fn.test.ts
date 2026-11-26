@@ -102,12 +102,12 @@ describe("path mapping", () => {
     expect(r.status).toBe(404);
   });
 
-  test("an unknown site is a 404 'Unknown site' (with an identity cookie)", async () => {
+  test("an unknown site is a 404 'unknown site' with no identity cookie", async () => {
     const r = await srv.raw("no-such-fn-site", "GET", "/__fn/hello");
     expect(r.status).toBe(404);
     expect(r.headers["content-type"]).toBe("application/json");
     expect(JSON.parse(r.text)).toEqual({ error: "unknown site" });
-    expect(r.setCookies.length).toBe(1);
+    expect(r.setCookies).toEqual([]);
   });
 });
 
@@ -302,8 +302,8 @@ describe("return shapes", () => {
     const r = await srv.raw(s.name, "GET", "/__fn/ret/status-999");
     expect(r.status).toBe(500);
     expect(JSON.parse(r.text)).toEqual({ error: "internal error" });
-    // The thrown error skips withCookie: no identity cookie on the error page.
-    expect(r.setCookies).toEqual([]);
+    // A new visitor's cookie is set on error responses too.
+    expect(r.setCookies.length).toBe(1);
   });
 
   test("descriptor statuses are converted like new Response's init.status", async () => {

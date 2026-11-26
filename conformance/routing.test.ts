@@ -104,33 +104,40 @@ describe("host routing", () => {
     expect(await r.text()).toContain("<title>Sites</title>");
   });
 
-  test("unknown site: static 404 Not found (with an identity cookie)", async () => {
-    const r = await srv.fetch("nosuch-site", "/");
-    expect(r.status).toBe(404);
-    expect(await r.json()).toEqual({ error: "not found" });
-    // QUIRK: an identity cookie is minted even for a site that doesn't exist.
-    expect(r.headers.getSetCookie().length).toBe(1);
-  });
-
-  test("unknown site: reserved routes answer 404 Unknown site", async () => {
-    for (const path of ["/__kv", "/__kv/k", "/__fn/x", "/__fn", "/__me", "/__me/kv"]) {
-      const r = await srv.fetch("nosuch-site", path);
-      expect(r.status).toBe(404);
-      expect(await r.json()).toEqual({ error: "unknown site" });
-      expect(r.headers.get("content-type")).toBe("application/json");
+  test("unknown site: every path is 404 unknown site, with no identity cookie", async () => {
+    for (const path of ["/", "/index.html", "/__kv", "/__kv/k", "/__fn/x", "/__fn", "/__me", "/__me/kv", "/__inject.js", "/__events"]) {
+      for (const method of ["GET", "PUT"]) {
+        const r = await srv.fetch("nosuch-site", path, { method, body: method === "PUT" ? "1" : undefined });
+        expect(r.status).toBe(404);
+        expect(r.headers.get("content-type")).toBe("application/json");
+        expect(await r.json()).toEqual({ error: "unknown site" });
+        expect(r.headers.getSetCookie()).toEqual([]);
+      }
     }
   });
 
-  test("unknown site: /__inject.js is still served", async () => {
-    const r = await srv.fetch("nosuch-site", "/__inject.js");
-    expect(r.status).toBe(200);
+  test("unknown site: the /__events upgrade is refused", async () => {
+    const r = await srv.raw("nosuch-site", "GET", "/__events", {
+      headers: { Upgrade: "websocket", Connection: "Upgrade, close", "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==", "Sec-WebSocket-Version": "13" },
+    });
+    expect(r.status).toBe(404);
+    expect(r.setCookies).toEqual([]);
   });
 
-  test("unknown site: /__events still upgrades", async () => {
-    // QUIRK: no existence check before the WebSocket upgrade.
-    const ws = await srv.events("nosuch-site");
-    expect(ws.ws.readyState).toBe(WebSocket.OPEN);
-    ws.close();
+  test("a stray file in the sites directory is not a site", async () => {
+    const { writeFileSync } = await import("node:fs");
+    writeFileSync(srv.sitePath("stray-file"), "x");
+    const r = await srv.fetch("stray-file", "/");
+    expect(r.status).toBe(404);
+    expect(await r.json()).toEqual({ error: "unknown site" });
+  });
+
+  test("an existing site: a new visitor's cookie comes with every answer, errors included", async () => {
+    for (const path of ["/hello.txt", "/nope.txt", "/__kv/nope", "/__fn/nope", "/%zz"]) {
+      const r = await srv.raw(site.name, "GET", path);
+      expect(r.setCookies.length).toBe(1);
+      expect(r.setCookies[0]).toStartWith("sp_uid=");
+    }
   });
 
   test("a multi-label or non-slug subdomain is an unknown host", async () => {

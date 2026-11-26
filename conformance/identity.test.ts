@@ -245,12 +245,12 @@ describe("/__me/kv", () => {
     expect(r.text).toBe('{"error":"malformed key encoding"}');
   });
 
-  test("unknown sites: 404 Unknown site, still with a cookie", async () => {
+  test("unknown sites: 404 unknown site, with no cookie", async () => {
     for (const path of ["/__me", "/__me/kv", "/__me/kv/k"]) {
       const r = await srv.fetch("id-nosuch", path, { method: path === "/__me/kv/k" ? "PUT" : "GET", body: path === "/__me/kv/k" ? "1" : undefined });
       expect(r.status).toBe(404);
       expect(await r.json()).toEqual({ error: "unknown site" });
-      expect(spUid(r)).not.toBeNull();
+      expect(spUid(r)).toBeNull();
     }
   });
 

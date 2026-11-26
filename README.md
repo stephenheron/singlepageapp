@@ -111,6 +111,12 @@ in front of static files:
 | `/__events` | WebSocket: live reload + KV change stream. |
 | `/__inject.js` | Shared client, auto-injected into every served HTML page. |
 
+A subdomain with no site behind it answers every path (reserved routes and
+`/__events` included) with 404 `{"error":"unknown site"}`, before any visitor
+identity work: no `sp_uid` cookie is minted for it and no WebSocket is opened.
+On an existing site, a visitor without a valid `sp_uid` cookie gets one on
+whatever the site answers, error responses included.
+
 Static files are served for GET and HEAD only (anything else is a 405 with
 `Allow: GET, HEAD`). `/dir/` serves `dir/index.html`, and `/dir` redirects to
 `/dir/` when that index exists. The Content-Type comes from the extension

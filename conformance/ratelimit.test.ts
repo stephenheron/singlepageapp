@@ -56,10 +56,13 @@ describe("/__fn", () => {
     await expect429(await srv.fn(site.name, "/missing", { headers: xff }));
   });
 
-  test("unknown sites are limited too (checked before existence)", async () => {
+  test("unknown sites are a 404 before any limiting", async () => {
     const xff = { "x-forwarded-for": freshIp() };
-    for (let i = 0; i < BURST; i++) expect((await srv.fn("rl-nosuch", "/x", { headers: xff })).status).toBe(404);
-    await expect429(await srv.fn("rl-nosuch", "/x", { headers: xff }));
+    for (let i = 0; i < BURST + 2; i++) {
+      const r = await srv.fn("rl-nosuch", "/x", { headers: xff });
+      expect(r.status).toBe(404);
+      expect(await r.json()).toEqual({ error: "unknown site" });
+    }
   });
 });
 

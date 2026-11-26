@@ -99,20 +99,26 @@ async fn route(state: &AppState, req: Request) -> Res {
         };
     };
 
+    // A subdomain with no site behind it: nothing below applies, and no
+    // identity is minted for it.
+    if !sites::site_exists(state, &site) {
+        return http::error(StatusCode::NOT_FOUND, "unknown site");
+    }
+
     // The site has a primary custom domain and this isn't it: page loads go there.
     if let Some(redirect) = sites::canonical_redirect(state, method, &url, host, &site) {
         return redirect;
     }
 
-    // Per-site event stream; answered before identity (an upgrade carries no
-    // cookie). As in the TS there is no existence check: any site host upgrades.
+    // Per-site event stream; answered before identity (the socket needs no
+    // cookie).
     if pathname == events::EVENTS_PATH {
         return events_upgrade(state, &site, &mut parts).await;
     }
 
-    // The visitor identity (signed `sp_uid` cookie), minted on first contact
-    // and appended to whatever the routes below answer, including for a site
-    // that doesn't exist.
+    // The visitor identity (signed `sp_uid` cookie): a visitor without a
+    // valid one gets a new id, and its cookie goes on whatever the site's
+    // routes answer, errors included.
     let identity = match identity::resolve_identity(&state.config().auth_secret, headers, &site) {
         Ok(i) => i,
         Err(e) => return http::internal_error(&format!("identity: {e}")),

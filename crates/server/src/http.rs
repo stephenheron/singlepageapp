@@ -68,18 +68,11 @@ pub fn percent_decode(s: &str) -> Result<String, BadEncoding> {
     String::from_utf8(out).map_err(|_| BadEncoding)
 }
 
-/// Response extension: the request failed inside the server, so no identity
-/// cookie is minted on it.
-#[derive(Debug, Clone, Copy)]
-pub struct Thrown;
-
 /// A 500 for a failure inside the server: `context` is logged, the client
 /// gets the generic error.
 pub fn internal_error(context: &dyn std::fmt::Display) -> Res {
     eprintln!("error: {context}");
-    let mut res = error(StatusCode::INTERNAL_SERVER_ERROR, "internal error");
-    res.extensions_mut().insert(Thrown);
-    res
+    error(StatusCode::INTERNAL_SERVER_ERROR, "internal error")
 }
 
 /// An error answered before the request is read (malformed request, body
