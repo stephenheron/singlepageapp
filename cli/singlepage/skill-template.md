@@ -198,7 +198,7 @@ import { z } from "zod";                        // from the project's node_modul
 import { formatDate } from "../shared/dates.js"; // shared code; .js finds dates.ts too
 ```
 
-Install packages in the project as usual (`bun add zod`). Pick packages that
+Install packages in the project as usual (`npm install zod`). Pick packages that
 work in a browser or edge runtime: the code runs in a sandbox, not Node. A
 handler may return a `Response` as well as `ctx.json(...)`.
 
