@@ -1,6 +1,6 @@
 // Host routing, /up, the apex page, unknown hosts/sites, and the TLS ask gate.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
-import { startServer, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, rawRequest, type TestServer, type CreatedSite } from "./harness.ts";
 
 let srv: TestServer;
 beforeAll(async () => {
@@ -63,8 +63,7 @@ describe("/up", () => {
       const r = await srv.fetch(null, "/up", { headers: { host } });
       expect(r.status).toBe(200);
       expect(await r.text()).toBe("ok");
-      // QUIRK: Bun's default content-type for a string Response (no space before charset).
-      expect(r.headers.get("content-type")).toBe("text/plain;charset=utf-8");
+      expect(r.headers.get("content-type")).toBe("text/plain; charset=utf-8");
       expect(r.headers.getSetCookie()).toEqual([]);
     }
   });
@@ -94,8 +93,8 @@ describe("host routing", () => {
   test("a host outside the base domain is 404 Unknown host", async () => {
     const r = await srv.fetch(null, "/", { headers: { host: "example.com" } });
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Unknown host");
-    expect(r.headers.get("content-type")).toBe("text/plain;charset=utf-8");
+    expect(await r.json()).toEqual({ error: "unknown host" });
+    expect(r.headers.get("content-type")).toBe("application/json");
     expect(r.headers.getSetCookie()).toEqual([]);
   });
 
@@ -117,8 +116,8 @@ describe("host routing", () => {
     for (const path of ["/__kv", "/__kv/k", "/__fn/x", "/__fn", "/__me", "/__me/kv"]) {
       const r = await srv.fetch("nosuch-site", path);
       expect(r.status).toBe(404);
-      expect(await r.text()).toBe("Unknown site");
-      expect(r.headers.get("content-type")).toBe("text/plain;charset=utf-8");
+      expect(await r.json()).toEqual({ error: "unknown site" });
+      expect(r.headers.get("content-type")).toBe("application/json");
     }
   });
 
@@ -139,26 +138,35 @@ describe("host routing", () => {
     for (const host of [`a.${site.name}.localhost:${srv.port}`, `A_B.localhost:${srv.port}`]) {
       const r = await srv.fetch(null, "/", { headers: { host } });
       expect(r.status).toBe(404);
-      expect(await r.text()).toBe("Unknown host");
+      expect(await r.json()).toEqual({ error: "unknown host" });
       const k = await srv.fetch(null, "/__kv", { headers: { host } });
-      expect(await k.text()).toBe("Unknown host");
+      expect(await k.json()).toEqual({ error: "unknown host" });
     }
   });
 
   test("/__events without an upgrade is 426", async () => {
     const r = await srv.fetch(site.name, "/__events");
     expect(r.status).toBe(426);
-    expect(await r.text()).toBe("expected websocket");
+    expect(r.headers.get("upgrade")).toBe("websocket");
+    expect(await r.json()).toEqual({ error: "expected a WebSocket upgrade" });
     expect(r.headers.getSetCookie()).toEqual([]); // handled before identity
   });
 
-  test("an empty Host header is a 500", async () => {
-    // QUIRK: Bun can't build req.url without a host and throws before routing.
-    const r = await srv.raw(null, "GET", "/", { headers: { Host: "" } });
-    expect(r.status).toBe(500);
-    // Bun's production error response, reproduced.
-    expect(r.text).toBe("Something went wrong!");
-    expect(r.headers["content-type"]).toBe("text/plain");
+  test("an empty or malformed Host header is a 400", async () => {
+    for (const host of ["", "a b", "user@localhost", "localhost:99999", "[::1"]) {
+      for (const path of ["/", "/up", "/api/sites"]) {
+        const r = await srv.raw(null, "GET", path, { headers: { Host: host } });
+        expect(r.status).toBe(400);
+        expect(r.headers["content-type"]).toBe("application/json");
+        expect(JSON.parse(r.text)).toEqual({ error: "invalid Host header" });
+      }
+    }
+  });
+
+  test("a request without Host is a 400", async () => {
+    const r = await rawRequest(srv.port, "GET /up HTTP/1.1\r\nConnection: close");
+    expect(r.status).toBe(400);
+    expect(JSON.parse(r.text)).toEqual({ error: "missing Host header" });
   });
 });
 
@@ -184,7 +192,7 @@ describe("/internal/allow_domain", () => {
     const r = await ask("?domain=localhost");
     expect(r.status).toBe(200);
     expect(await r.text()).toBe("ok");
-    expect(r.headers.get("content-type")).toBe("text/plain;charset=utf-8");
+    expect(r.headers.get("content-type")).toBe("text/plain; charset=utf-8");
   });
 
   test("an existing site's subdomain is allowed (case-insensitive, port stripped)", async () => {
@@ -199,7 +207,7 @@ describe("/internal/allow_domain", () => {
     for (const q of ["?domain=nosuch.localhost", "?domain=example.com", "", "?domain=", `?domain=a.${site.name}.localhost`]) {
       const r = await ask(q);
       expect(r.status).toBe(404);
-      expect(await r.text()).toBe("unknown host");
+      expect(await r.json()).toEqual({ error: "unknown host" });
       expect(r.headers.getSetCookie()).toEqual([]);
     }
   });
@@ -209,7 +217,7 @@ describe("/internal/allow_domain", () => {
     // the sites dir itself.
     const r = await ask("?domain=..localhost");
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("unknown host");
+    expect(await r.json()).toEqual({ error: "unknown host" });
   });
 
   test("answers on any Host header", async () => {

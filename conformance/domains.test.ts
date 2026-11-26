@@ -118,8 +118,10 @@ describe("validation on add", () => {
     });
   }
 
-  test("a number is stringified, then rejected as a hostname", async () => {
-    await expectJson(await add(12), 400, { error: `"12" is not a valid hostname` });
+  test("a domain that isn't a JSON string is rejected", async () => {
+    for (const d of [12, true, ["a.example.com"], { d: 1 }]) {
+      await expectJson(await add(d), 400, { error: "a 'domain' is required" });
+    }
   });
 });
 
@@ -301,7 +303,7 @@ describe("lifecycle (offline: domains stay pending)", () => {
       await dom(t.name, "", { method: "POST", json: { domain: name } }); // becomes primary, but pending
       const r = await srv.fetch(null, "/", { headers: { host: name } });
       expect(r.status).toBe(404);
-      expect(await r.text()).toBe("Unknown host");
+      expect(await r.json()).toEqual({ error: "unknown host" });
       expect((await srv.fetch(null, `/internal/allow_domain?domain=${name}`)).status).toBe(404);
       const page = await srv.fetch(t.name, "/");
       expect(page.status).toBe(200); // no canonical redirect while pending
@@ -564,7 +566,7 @@ describe("activation and canonical redirects [static DNS]", () => {
     await ndom(`/${secondary}`, "DELETE");
     const r = await net.fetch(null, "/", { headers: { host: secondary } });
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Unknown host");
+    expect(await r.json()).toEqual({ error: "unknown host" });
     expect((await net.fetch(null, `/internal/allow_domain?domain=${secondary}`)).status).toBe(404);
     expect((await net.fetch(null, "/", { headers: { host: primary } })).status).toBe(200);
   });

@@ -86,9 +86,8 @@ describe("request body cap (SINGLEPAGE_MAX_BODY_BYTES)", () => {
   test("an oversized upload is rejected with 413 before any handler", async () => {
     const r = await srv.putFile(s.name, s.deployKey, "public/big.txt", "x".repeat(5000));
     expect(r.status).toBe(413);
-    // QUIRK: Bun's own 413: empty body, no content-type, connection closed.
-    expect(await r.text()).toBe("");
-    expect(r.headers.get("content-type")).toBeNull();
+    expect(r.headers.get("content-type")).toBe("application/json");
+    expect(await r.json()).toEqual({ error: "request body too large" });
     expect((await srv.fetch(s.name, "/big.txt")).status).toBe(404);
   });
 

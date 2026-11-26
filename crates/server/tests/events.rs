@@ -357,7 +357,7 @@ async fn unknown_sites_upgrade_and_non_upgrades_are_426() {
     let r = s
         .send("GET", "nosuch.localhost", "/__events", &[], b"")
         .await;
-    assert_eq!((r.status, r.body.as_str()), (426, "expected websocket"));
+    assert_eq!((r.status, r.body.as_str()), (426, r#"{"error":"expected a WebSocket upgrade"}"#));
     drop(ws);
     for _ in 0..100 {
         if s.state.events().socket_count("nosuch") == 0 {

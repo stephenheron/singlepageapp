@@ -39,12 +39,18 @@ describe("POST /api/sites", () => {
       401,
       { error: "unauthorized" },
     );
-    // QUIRK: the auth scheme is matched case-sensitively ("Bearer " only).
     await expectJson(
-      await srv.api("POST", "/api/sites", { json: { name: "x" }, headers: { authorization: `bearer ${srv.token}` } }),
+      await srv.api("POST", "/api/sites", { json: { name: "x" }, headers: { authorization: `Basic ${srv.token}` } }),
       401,
       { error: "unauthorized" },
     );
+  });
+
+  test("the Bearer scheme is case-insensitive", async () => {
+    for (const scheme of ["bearer", "BEARER", "BeArEr"]) {
+      const r = await srv.api("POST", "/api/sites", { json: { name: uniq("auth") }, headers: { authorization: `${scheme} ${srv.token}` } });
+      expect(r.status).toBe(201);
+    }
   });
 
   test("creates a site: 201 { name, url, deployKey }", async () => {
@@ -79,7 +85,6 @@ describe("POST /api/sites", () => {
       ["My Cool Site!", "my-cool-site"],
       ["  --Hello__World--  ", "hello-world"],
       ["  Café__Ünïcode--Site  ", "caf-n-code-site"],
-      [123, "123"],
       ["a.b/c", "a-b-c"],
     ];
     for (const [input, slug] of cases) {
@@ -101,7 +106,7 @@ describe("POST /api/sites", () => {
       srv.api("POST", "/api/sites", { token: srv.token, body, headers: { "content-type": JSON_CT } });
     await expectJson(await bad("not json"), 400, { error: "invalid JSON body" });
     await expectJson(await bad(""), 400, { error: "invalid JSON body" });
-    for (const b of ["{}", "null", '["x"]', '{"name":""}', '{"name":"!!!"}', '{"name":"---"}']) {
+    for (const b of ["{}", "null", '["x"]', '{"name":""}', '{"name":"!!!"}', '{"name":"---"}', '{"name":123}', '{"name":["a"]}']) {
       await expectJson(await bad(b), 400, { error: "a valid 'name' is required" });
     }
   });
@@ -407,8 +412,8 @@ describe("DELETE /api/sites/<name>", () => {
     expect(existsSync(srv.sitePath(s.name))).toBe(false);
     expect(readdirSync(srv.sitesDir)).not.toContain(s.name);
     expect((await srv.fetch(s.name, "/page.txt")).status).toBe(404);
-    expect(await (await srv.fetch(s.name, "/__kv/k")).text()).toBe("Unknown site");
-    expect(await (await srv.fn(s.name, "/f")).text()).toBe("Unknown site");
+    expect(await (await srv.fetch(s.name, "/__kv/k")).json()).toEqual({ error: "unknown site" });
+    expect(await (await srv.fn(s.name, "/f")).json()).toEqual({ error: "unknown site" });
     await expectJson(await srv.putFile(s.name, s.deployKey, "public/x", "x"), 404, { error: "unknown site" });
     expect(existsSync(srv.sitePath(s.name))).toBe(false); // the failed upload didn't recreate it
     expect((await srv.fetch(null, `/internal/allow_domain?domain=${s.name}.localhost`)).status).toBe(404);

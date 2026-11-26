@@ -1,29 +1,24 @@
-//! Management API, `/api/*` (`handleApi` in `src/api.ts`). Host-agnostic.
+//! Management API, `/api/*`. Host-agnostic.
 //!
 //! Auth: site creation, deletion and deploy-key rotation take the admin token
 //! (`SINGLEPAGE_APP_TOKEN`); file writes take the target site's own deploy key
 //! (the admin token cannot deploy). Both arrive as `Authorization: Bearer <t>`
 //! and are compared in constant time; only the deploy key's SHA-256 is stored.
 //!
-//! Deliberate differences from the TS (everything else matches it):
-//! - Upload/delete paths are validated before use instead of prefix-checked
-//!   and then resolved: no `.`/`..`/empty segments (so no leading or trailing
-//!   slash), no backslash or NUL, and the result must be under `public/`,
-//!   `server/` or `cron/`, or be `singlepage.json` / `.env`. The TS accepts
-//!   `public/../data/db.sqlite`, letting a deploy key overwrite the database.
-//! - A path that is (or runs through) a directory/file conflict is a 400, not
-//!   an unhandled 500.
+//! Paths and names:
+//! - Upload/delete paths are validated before use: no `.`/`..`/empty segments
+//!   (so no leading or trailing slash), no backslash or NUL, and the result
+//!   must be under `public/`, `server/` or `cron/`, or be `singlepage.json` /
+//!   `.env`. A path that is (or runs through) a directory/file conflict is a 400.
 //! - Uploads are written to a temp file in the target directory and renamed
 //!   into place, so readers never see a partial file.
 //! - Every `/api/sites/<name>/...` route checks that the decoded name is
-//!   slug-shaped ([`sites::is_slug`]). Deletion and the domain routes already
-//!   did (400 `invalid site name`, kept); deploy-key rotation and file
-//!   transfer did not, so `POST /api/sites/..%2F<dir>/deploy-key` wrote a
-//!   deploy-key hash into the database of a directory outside the site (and
-//!   created `data/` there). Those now answer 404 `unknown site`, since no
-//!   such site can exist.
-//! - A malformed `%` escape in a path segment is a 400, not an unhandled
-//!   `URIError` 500.
+//!   slug-shaped ([`sites::is_slug`]): deletion and the domain routes answer
+//!   400 `invalid site name`, deploy-key rotation and file transfer 404
+//!   `unknown site` (no such site can exist).
+//! - A malformed `%` escape in a path segment is a 400.
+//!
+//! Errors are `{"error":"<message>"}` ([`http::error`]).
 
 use std::io;
 use std::path::Path;
@@ -39,7 +34,6 @@ use url::Url;
 
 use crate::domains::{self, DomainError};
 use crate::http::{self, Res};
-use crate::js;
 use crate::kv::{self, KvError, Storage};
 use crate::kv_route::{blocking, read_body_capped};
 use crate::sites;
@@ -136,10 +130,9 @@ pub async fn handle_api(
     }
 }
 
-/// `decodeURIComponent` of a path segment, or a 400 (deliberate fix: the TS
-/// throws, a 500).
+/// A percent-decoded path segment, or a 400.
 fn decode_segment(raw: &str) -> Result<String, Box<Res>> {
-    js::decode_uri_component(raw).map_err(|_| {
+    http::percent_decode(raw).map_err(|_| {
         Box::new(error(
             StatusCode::BAD_REQUEST,
             "malformed percent-encoding in path",
@@ -150,11 +143,7 @@ fn decode_segment(raw: &str) -> Result<String, Box<Res>> {
 // --- responses ---------------------------------------------------------------
 
 fn error(status: StatusCode, message: &str) -> Res {
-    #[derive(Serialize)]
-    struct E<'a> {
-        error: &'a str,
-    }
-    respond(status, &E { error: message })
+    http::error(status, message)
 }
 
 fn respond(status: StatusCode, body: &impl Serialize) -> Res {
@@ -178,25 +167,16 @@ fn storage_error(e: &KvError) -> Res {
 
 // --- auth --------------------------------------------------------------------
 
-/// `bearer(req)`: the token after a case-sensitive `Bearer ` ("" otherwise).
-/// Header bytes are taken as Latin-1, as the Fetch `Headers` object exposes them.
-fn bearer(headers: &HeaderMap) -> String {
-    // `Headers.get` joins repeated headers with ", ".
-    let joined = headers
-        .get_all(header::AUTHORIZATION)
-        .iter()
-        .map(|v| {
-            v.as_bytes()
-                .iter()
-                .map(|&b| char::from(b))
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join(", ");
-    joined
-        .strip_prefix("Bearer ")
-        .map(str::to_owned)
-        .unwrap_or_default()
+/// The token of a single `Authorization: Bearer <token>` header (the scheme
+/// is case-insensitive, RFC 9110 §11.1); `None` otherwise.
+fn bearer(headers: &HeaderMap) -> Option<&str> {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (value, None) = (values.next()?, values.next()) else {
+        return None;
+    };
+    let (scheme, token) = value.to_str().ok()?.split_once(' ')?;
+    let token = token.trim();
+    (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
 /// `secretEquals`: constant-time over the UTF-8 bytes (false on length mismatch).
@@ -205,7 +185,7 @@ pub fn secret_equals(a: &str, b: &str) -> bool {
 }
 
 fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {
-    secret_equals(&bearer(headers), &state.config().app_token)
+    bearer(headers).is_some_and(|t| secret_equals(t, &state.config().app_token))
 }
 
 /// `hashKey`: hex SHA-256, what is stored instead of the key.
@@ -249,7 +229,7 @@ pub fn slugify(input: &str) -> String {
     let lower = input.to_lowercase();
     let mut out = String::new();
     let mut last_dash = false;
-    for c in js::trim(&lower).chars() {
+    for c in lower.trim().chars() {
         let keep = c.is_ascii_lowercase() || c.is_ascii_digit();
         if keep {
             out.push(c);
@@ -309,14 +289,15 @@ pub fn starter_html(name: &str) -> String {
     )
 }
 
-/// The whole request body (Bun's global cap applies to chunked bodies when
-/// read), or Bun's bare 413.
+/// The whole request body (the global cap applies to chunked bodies as they
+/// are read), or a 413.
 async fn read_body(state: &AppState, body: Body) -> Result<axum::body::Bytes, Box<Res>> {
     let cap = state.config().max_body_bytes;
     match read_body_capped(body, cap, cap).await {
         Ok(Some(b)) => Ok(b),
         Ok(None) => Err(Box::new(http::reject_and_close(
             StatusCode::PAYLOAD_TOO_LARGE,
+            "request body too large",
         ))),
         Err(e) => Err(Box::new(http::internal_error(&format!(
             "reading request body: {e}"
@@ -332,16 +313,11 @@ async fn create_site(state: &AppState, headers: &HeaderMap, body: Body) -> Res {
         Ok(b) => b,
         Err(res) => return *res,
     };
-    // `await req.json()`; then `String(body?.name ?? "")`.
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&decode_text(&bytes)) else {
         return error(StatusCode::BAD_REQUEST, "invalid JSON body");
     };
-    let raw_name = match parsed.get("name") {
-        None | Some(serde_json::Value::Null) => String::new(),
-        Some(v) if parsed.is_object() => js::json_to_string(v),
-        Some(_) => String::new(),
-    };
-    let base = slugify(&raw_name);
+    let raw_name = parsed.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+    let base = slugify(raw_name);
     if base.is_empty() {
         return error(StatusCode::BAD_REQUEST, "a valid 'name' is required");
     }
@@ -564,12 +540,10 @@ async fn handle_domains(
             Ok(v) => v,
             Err(res) => return *res,
         };
-        // `normalizeDomain(body?.domain)`: `String(input ?? "")`.
-        let input = match field(&parsed, "domain") {
-            None | Some(serde_json::Value::Null) => String::new(),
-            Some(v) => js::json_to_string(v),
-        };
-        let domain = match domains::normalize_domain(&input, base) {
+        let input = field(&parsed, "domain")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let domain = match domains::normalize_domain(input, base) {
             Ok(d) => d,
             Err(msg) => return error(StatusCode::BAD_REQUEST, &msg),
         };
@@ -800,11 +774,13 @@ async fn files(
     };
     // Existence before the key check: checking the key opens the database,
     // which must not happen for a deleted site (or a path outside the sites
-    // dir: deliberate fix, the TS doesn't slug-check this name).
+    // dir).
     if !sites::is_slug(&name) || !state.site_dir(&name).exists() {
         return unknown_site();
     }
-    let token = bearer(headers);
+    let Some(token) = bearer(headers).map(str::to_owned) else {
+        return unauthorized();
+    };
     let authorized = {
         let (storage, n) = (state.storage().clone(), name.clone());
         blocking(move || verify_deploy_key(&storage, &n, &token)).await
@@ -1017,13 +993,20 @@ mod tests {
         assert!(secret_equals("", ""));
 
         let mut h = HeaderMap::new();
-        assert_eq!(bearer(&h), "");
-        h.insert(header::AUTHORIZATION, "Bearer tok".parse().expect("hv"));
-        assert_eq!(bearer(&h), "tok");
-        h.insert(header::AUTHORIZATION, "bearer tok".parse().expect("hv"));
-        assert_eq!(bearer(&h), "");
-        h.insert(header::AUTHORIZATION, "tok".parse().expect("hv"));
-        assert_eq!(bearer(&h), "");
+        assert_eq!(bearer(&h), None);
+        for (value, token) in [
+            ("Bearer tok", Some("tok")),
+            ("bearer tok", Some("tok")),
+            ("BEARER  tok ", Some("tok")),
+            ("tok", None),
+            ("Bearer ", None),
+            ("Basic dG9rOg==", None),
+        ] {
+            h.insert(header::AUTHORIZATION, value.parse().expect("hv"));
+            assert_eq!(bearer(&h), token, "{value:?}");
+        }
+        h.append(header::AUTHORIZATION, "Bearer other".parse().expect("hv"));
+        assert_eq!(bearer(&h), None, "repeated header");
     }
 
     #[test]

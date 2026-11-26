@@ -1,6 +1,5 @@
-//! Request dispatch: the `fetch` handler of `src/index.ts`, route for route and
-//! in the same order. Everything goes through one fallback handler because Bun
-//! routes on path and Host only (any method reaches any route).
+//! Request dispatch. Everything goes through one fallback handler that routes
+//! on the Host header and path; each route checks its own methods.
 
 use std::net::SocketAddr;
 
@@ -30,41 +29,38 @@ pub fn router(state: AppState) -> Router {
 }
 
 async fn dispatch(State(state): State<AppState>, req: Request) -> Res {
-    let is_head = req.method() == Method::HEAD;
-    let res = route(&state, req).await;
-    if is_head { http::finish_head(res) } else { res }
+    route(&state, req).await
 }
 
 async fn route(state: &AppState, req: Request) -> Res {
     let (mut parts, body) = req.into_parts();
-    // --- What Bun.serve rejects before the fetch handler runs. ---
-    // maxRequestBodySize: a declared length over the cap is refused unread.
-    // (A chunked body is only limited when a handler reads it.)
+    // A declared length over the cap is refused unread. (A chunked body is
+    // limited when a handler reads it.)
     if content_length(&parts.headers).is_some_and(|n| n > state.config().max_body_bytes) {
-        return http::reject_and_close(StatusCode::PAYLOAD_TOO_LARGE);
+        return http::reject_and_close(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
     }
-    // HTTP/1.1 requires Host; Bun's parser answers a bare 400.
+    // HTTP/1.1 requires Host.
     if parts.version == Version::HTTP_11 && !parts.headers.contains_key(header::HOST) {
-        return http::reject_and_close(StatusCode::BAD_REQUEST);
+        return http::reject_and_close(StatusCode::BAD_REQUEST, "missing Host header");
     }
-    // `*` and authority-form targets: likewise a parser-level 400 in Bun.
+    // Only origin-form targets (`/path?query`); not `*` or absolute/authority forms.
     let Some(target) = parts
         .uri
         .path_and_query()
         .map(|pq| pq.as_str())
         .filter(|t| t.starts_with('/'))
     else {
-        return http::reject_and_close(StatusCode::BAD_REQUEST);
+        return http::reject_and_close(StatusCode::BAD_REQUEST, "unsupported request target");
     };
-    // `new URL(req.url)` is the handler's first statement; when it throws (no
-    // usable Host) every route, /up included, is a 500.
+    // The URL normalises the path (dot segments) and splits the query; the
+    // Host must be a plain `host[:port]`.
     let parsed = parts
         .headers
         .get(header::HOST)
-        .and_then(|h| bun_host(h.as_bytes()))
+        .and_then(|h| valid_host(h.as_bytes()))
         .and_then(|host| Some((host, Url::parse(&format!("http://{host}{target}")).ok()?)));
     let Some((host, url)) = parsed else {
-        return http::internal_error(&format!("TypeError: Invalid URL ({target})"));
+        return http::error(StatusCode::BAD_REQUEST, "invalid Host header");
     };
     let method = &parts.method;
     let headers = &parts.headers;
@@ -89,7 +85,7 @@ async fn route(state: &AppState, req: Request) -> Res {
         return if sites::is_known_host(state, domain.as_deref()) {
             http::text(StatusCode::OK, "ok")
         } else {
-            http::text(StatusCode::NOT_FOUND, "unknown host")
+            http::error(StatusCode::NOT_FOUND, "unknown host")
         };
     }
 
@@ -99,7 +95,7 @@ async fn route(state: &AppState, req: Request) -> Res {
         return if hostname == state.config().base_domain || hostname.is_empty() {
             apex::apex_response(state, headers).await
         } else {
-            http::text(StatusCode::NOT_FOUND, "Unknown host")
+            http::error(StatusCode::NOT_FOUND, "unknown host")
         };
     };
 
@@ -199,11 +195,14 @@ async fn site_route(
     }
 }
 
-/// `/__events`: upgrade to a WebSocket, or Bun's 426 when the request isn't a
-/// WebSocket handshake (`server.upgrade` declined).
+/// `/__events`: upgrade to a WebSocket, or 426 when the request isn't a
+/// WebSocket handshake.
 async fn events_upgrade(state: &AppState, site: &str, parts: &mut Parts) -> Res {
     let Ok(ws) = WebSocketUpgrade::from_request_parts(parts, &()).await else {
-        return http::text(StatusCode::UPGRADE_REQUIRED, "expected websocket");
+        let mut res = http::error(StatusCode::UPGRADE_REQUIRED, "expected a WebSocket upgrade");
+        res.headers_mut()
+            .insert(header::UPGRADE, axum::http::HeaderValue::from_static("websocket"));
+        return res;
     };
     // Registered before the 101 is sent, so a frame broadcast right after the
     // client sees the socket open is never missed. A failed upgrade drops the
@@ -223,14 +222,10 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
         .ok()
 }
 
-/// The Host header as Bun uses it to build `req.url`. Bun discards a Host
-/// containing anything outside this set (measured byte by byte against Bun
-/// 1.4), which makes `new URL` throw; everything kept is then validated by the
-/// WHATWG parser (port range, brackets, percent-escapes).
-fn bun_host(raw: &[u8]) -> Option<&str> {
-    let allowed = |b: &u8| b.is_ascii_alphanumeric() || b"!$&'()*+,-.;=_~:[]%".contains(b);
-    if raw.is_empty() || !raw.iter().all(allowed) {
-        return None;
-    }
-    std::str::from_utf8(raw).ok()
+/// The Host header if it is a non-empty `host[:port]` authority with no
+/// userinfo (the URL parser then checks the host and port range).
+fn valid_host(raw: &[u8]) -> Option<&str> {
+    let host = std::str::from_utf8(raw).ok().filter(|h| !h.is_empty() && !h.contains('@'))?;
+    host.parse::<axum::http::uri::Authority>().ok()?;
+    Some(host)
 }

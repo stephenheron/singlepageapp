@@ -20,8 +20,7 @@
 //! DELETE /__me/kv/<key>   -> remove the key
 //! ```
 //!
-//! Deliberate difference: a malformed `%` escape in a `/__me/kv/` key is a 400
-//! (as for `/__kv`), not the TS's unhandled `URIError` 500.
+//! A malformed `%` escape in a `/__me/kv/` key is a 400 (as for `/__kv`).
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -32,7 +31,6 @@ use subtle::ConstantTimeEq;
 
 use crate::config::MAX_KV_VALUE_BYTES;
 use crate::http::{self, Res};
-use crate::js;
 use crate::kv::{KvClass, KvError};
 use crate::kv_route::{blocking, read_limited_body};
 use crate::state::AppState;
@@ -98,7 +96,7 @@ pub fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
     let header = header.filter(|h| !h.is_empty())?;
     header.split(';').find_map(|part| {
         let (k, v) = part.split_once('=')?;
-        (js::trim(k) == name).then(|| js::trim(v))
+        (k.trim() == name).then(|| v.trim())
     })
 }
 
@@ -111,7 +109,7 @@ pub fn is_https(headers: &HeaderMap) -> bool {
         header::HeaderName::from_static("x-forwarded-proto"),
         ", ",
     )
-    .is_some_and(|v| js::trim(v.split(',').next().unwrap_or("")) == "https")
+    .is_some_and(|v| v.split(',').next().unwrap_or("").trim() == "https")
 }
 
 /// `buildSetCookie`.
@@ -212,7 +210,7 @@ pub async fn handle_me(
     pathname: &str,
 ) -> Res {
     if !state.site_dir(site).exists() {
-        return http::text(StatusCode::NOT_FOUND, "Unknown site");
+        return http::error(StatusCode::NOT_FOUND, "unknown site");
     }
 
     if pathname == "/__me" || pathname == "/__me/" {
@@ -235,12 +233,12 @@ pub async fn handle_me(
         pathname.strip_prefix("/__me/kv/")
     };
     let Some(raw_key) = raw_key else {
-        return http::text(StatusCode::NOT_FOUND, "Not found");
+        return http::error(StatusCode::NOT_FOUND, "not found");
     };
     let key = if raw_key.is_empty() {
         None
     } else {
-        match js::decode_uri_component(raw_key) {
+        match http::percent_decode(raw_key) {
             Ok(k) => Some(k),
             Err(_) => {
                 return http::json(

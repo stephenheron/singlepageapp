@@ -231,12 +231,12 @@ async fn up_and_head_semantics() {
     let s = Server::start(|_| {}, &[]).await;
     let r = s.get("anything.example", "/up").await;
     assert_eq!((r.status, r.text().as_str()), (200, "ok"));
-    assert_eq!(r.header("content-type"), Some("text/plain;charset=utf-8"));
+    assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
 
-    // HEAD drops an inferred Content-Type but keeps the length (as Bun does).
+    // HEAD has GET's headers and no body.
     let r = s.req("HEAD", "localhost", "/up", &[]).await;
     assert_eq!(r.status, 200);
-    assert_eq!(r.header("content-type"), None);
+    assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
     assert_eq!(r.header("content-length"), Some("2"));
     assert!(r.body.is_empty());
 }
@@ -335,9 +335,9 @@ async fn not_found_forbidden_and_errors() {
     let r = s.get("missing.localhost", "/").await;
     assert_eq!((r.status, r.text().as_str()), (404, not_found));
     let r = s.get("example.com", "/").await;
-    assert_eq!((r.status, r.text().as_str()), (404, "Unknown host"));
+    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown host"}"#));
     let r = s.get("LOCALHOST", "/").await; // the apex check is case-sensitive
-    assert_eq!((r.status, r.text().as_str()), (404, "Unknown host"));
+    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown host"}"#));
 }
 
 #[tokio::test]
@@ -415,22 +415,24 @@ async fn ranges() {
 #[tokio::test]
 async fn host_validation() {
     let s = Server::start(demo_site, &[]).await;
-    // Bun builds req.url from Host; an unusable Host makes `new URL` throw.
-    for host in ["", "a b", "localhost:99999", "user@demo.localhost", "[::1"] {
+    // Every route needs a usable `host[:port]`.
+    for host in ["", "a b", "localhost:99999", "user@demo.localhost", "[::1", "a/b"] {
         let r = s.get(host, "/up").await;
         assert_eq!(
             (r.status, r.text().as_str()),
-            (500, "Something went wrong!"),
+            (400, r#"{"error":"invalid Host header"}"#),
             "{host:?}"
         );
-        assert_eq!(r.header("content-type"), Some("text/plain"));
+        assert_eq!(r.header("content-type"), Some("application/json"));
     }
-    // HTTP/1.1 without Host is a parser-level 400 in Bun.
+    // HTTP/1.1 requires Host.
     let r = s
         .raw(b"GET /up HTTP/1.1\r\nConnection: close\r\n\r\n")
         .await;
-    assert_eq!(r.status, 400);
-    assert!(r.body.is_empty());
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (400, r#"{"error":"missing Host header"}"#)
+    );
     let r = s
         .raw(b"OPTIONS * HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .await;
@@ -458,7 +460,7 @@ async fn allow_domain_gate() {
         let expected = if ok {
             (200, "ok")
         } else {
-            (404, "unknown host")
+            (404, r#"{"error":"unknown host"}"#)
         };
         assert_eq!((r.status, r.text().as_str()), expected, "{domain:?}");
     }
@@ -481,7 +483,7 @@ async fn reserved_routes() {
     assert_eq!(s.get("missing.localhost", "/__inject.js").await.status, 200);
 
     let r = s.get("demo.localhost", "/__events").await;
-    assert_eq!((r.status, r.text().as_str()), (426, "expected websocket"));
+    assert_eq!((r.status, r.text().as_str()), (426, r#"{"error":"expected a WebSocket upgrade"}"#));
     // An incomplete handshake is not an upgrade either.
     let r = s
         .req(
@@ -491,18 +493,18 @@ async fn reserved_routes() {
             &[("Upgrade", "websocket")],
         )
         .await;
-    assert_eq!((r.status, r.text().as_str()), (426, "expected websocket"));
+    assert_eq!((r.status, r.text().as_str()), (426, r#"{"error":"expected a WebSocket upgrade"}"#));
     assert_eq!(r.header("set-cookie"), None);
     for path in ["/__fn", "/__fn/hello"] {
         let r = s.get("demo.localhost", path).await;
-        assert_eq!((r.status, r.text().as_str()), (404, "Not found"), "{path}");
+        assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"not found"}"#), "{path}");
         assert!(
             r.header("set-cookie")
                 .is_some_and(|c| c.starts_with("sp_uid="))
         );
     }
     let r = s.get("missing.localhost", "/__fn/hello").await;
-    assert_eq!((r.status, r.text().as_str()), (404, "Unknown site"));
+    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown site"}"#));
     // Look-alikes are plain static paths.
     assert_eq!(s.get("demo.localhost", "/__kvx").await.status, 404);
 }
@@ -591,7 +593,7 @@ async fn body_cap() {
         .await;
     assert_eq!(over.status, 413);
     assert_eq!(over.header("connection"), Some("close"));
-    assert!(over.body.is_empty());
+    assert_eq!(over.text(), r#"{"error":"request body too large"}"#);
 }
 
 #[tokio::test]
@@ -701,7 +703,7 @@ async fn site_lifecycle() {
         (200, r#"{"ok":true,"name":"my-cool-site","deleted":true}"#)
     );
     assert!(!sites.join("my-cool-site").exists());
-    assert_eq!(s.get(host, "/__kv/k").await.text(), "Unknown site");
+    assert_eq!(s.get(host, "/__kv/k").await.text(), r#"{"error":"unknown site"}"#);
     assert_eq!(s.get(host, "/hello.txt").await.status, 404);
     let r = s.put_file(&name, &new_key, "public/x", b"x").await;
     assert_eq!(
@@ -894,7 +896,7 @@ async fn kv_over_http() {
     // Unknown sites.
     assert_eq!(
         s.get("nosuch.localhost", "/__kv").await.text(),
-        "Unknown site"
+        r#"{"error":"unknown site"}"#
     );
 }
 

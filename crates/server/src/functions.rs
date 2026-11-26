@@ -44,15 +44,12 @@ pub async fn handle_fn(
     user_id: &str,
 ) -> Res {
     if !state.site_dir(site).exists() {
-        return http::text(StatusCode::NOT_FOUND, "Unknown site");
+        return http::error(StatusCode::NOT_FOUND, "unknown site");
     }
     let relpath = match fn_relpath(url.path()) {
         Ok(r) => r,
         Err(FnPathError::Malformed) => {
-            return http::json(
-                StatusCode::BAD_REQUEST,
-                r#"{"error":"malformed percent-encoding in path"}"#.to_owned(),
-            );
+            return http::error(StatusCode::BAD_REQUEST, "malformed percent-encoding in path");
         }
         Err(FnPathError::OutsideServerDir) => return not_found(),
     };
@@ -82,16 +79,11 @@ pub fn response_for(result: RunResult) -> Res {
 }
 
 fn not_found() -> Res {
-    http::text(StatusCode::NOT_FOUND, "Not found")
+    http::error(StatusCode::NOT_FOUND, "not found")
 }
 
-/// `{ error }` as `application/json`.
 fn error_json(status: StatusCode, msg: &str) -> Res {
-    let body = JsonValue::Object(vec![(
-        "error".to_owned(),
-        JsonValue::String(msg.to_owned()),
-    )]);
-    http::json(status, body.stringify())
+    http::error(status, msg)
 }
 
 /// The body as `req.text()` gives it (UTF-8, BOM dropped, invalid sequences
@@ -422,8 +414,8 @@ mod tests {
         ] {
             let (s, h, b) = parts(to_response(json)).await;
             assert_eq!(s, 500, "{json}");
-            assert_eq!(header(&h, "content-type"), ["text/plain"]);
-            assert_eq!(b, "Something went wrong!");
+            assert_eq!(header(&h, "content-type"), ["application/json"]);
+            assert_eq!(b, r#"{"error":"internal error"}"#);
         }
     }
 
@@ -448,7 +440,7 @@ mod tests {
             r#""abc""#, r#""""#, "[]", "{}", "999",
         ] {
             let (s, _, b) = parts(to_response(&format!(r#"{{"status":{st},"body":"x"}}"#))).await;
-            assert_eq!((s, b.as_str()), (500, "Something went wrong!"), "{st}");
+            assert_eq!((s, b.as_str()), (500, r#"{"error":"internal error"}"#), "{st}");
         }
         // Null-body statuses drop the body.
         for st in [204, 205, 304] {
@@ -460,8 +452,8 @@ mod tests {
     #[tokio::test]
     async fn run_results() {
         let (s, h, b) = parts(response_for(RunResult::NotFound)).await;
-        assert_eq!((s, b.as_str()), (404, "Not found"));
-        assert_eq!(header(&h, "content-type"), [http::TEXT_PLAIN]);
+        assert_eq!((s, b.as_str()), (404, r#"{"error":"not found"}"#));
+        assert_eq!(header(&h, "content-type"), ["application/json"]);
         let (s, h, b) = parts(response_for(RunResult::Error("boom \"x\"".into()))).await;
         assert_eq!((s, b.as_str()), (500, r#"{"error":"boom \"x\""}"#));
         assert_eq!(header(&h, "content-type"), ["application/json"]);

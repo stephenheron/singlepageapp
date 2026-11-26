@@ -55,8 +55,8 @@ describe("path mapping", () => {
         expect(await r.json()).toBe(file);
       } else {
         expect(r.status).toBe(404);
-        expect(r.headers.get("content-type")).toBe("text/plain;charset=utf-8");
-        expect(await r.text()).toBe("Not found");
+        expect(r.headers.get("content-type")).toBe("application/json");
+        expect(await r.json()).toEqual({ error: "not found" });
       }
     });
   }
@@ -71,7 +71,7 @@ describe("path mapping", () => {
     // Any /__fn path normalising outside server/ is simply not a function.
     const r = await call("/..%2f..%2fescape");
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Not found");
+    expect(await r.json()).toEqual({ error: "not found" });
   });
 
   test("encoded traversal to another site directory is 404", async () => {
@@ -79,7 +79,7 @@ describe("path mapping", () => {
     await up("cron/job.js", `export default () => "cron/job.js via fn";`);
     const r = await call("/..%2fcron%2fjob");
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Not found");
+    expect(await r.json()).toEqual({ error: "not found" });
   });
 
   test("traversal that stays inside server/ runs the normalised file", async () => {
@@ -105,8 +105,8 @@ describe("path mapping", () => {
   test("an unknown site is a 404 'Unknown site' (with an identity cookie)", async () => {
     const r = await srv.raw("no-such-fn-site", "GET", "/__fn/hello");
     expect(r.status).toBe(404);
-    expect(r.headers["content-type"]).toBe("text/plain;charset=utf-8");
-    expect(r.text).toBe("Unknown site");
+    expect(r.headers["content-type"]).toBe("application/json");
+    expect(JSON.parse(r.text)).toEqual({ error: "unknown site" });
     expect(r.setCookies.length).toBe(1);
   });
 });
@@ -301,7 +301,7 @@ describe("return shapes", () => {
     // QUIRK: Bun's Response constructor throws a RangeError; Bun answers with its error page.
     const r = await srv.raw(s.name, "GET", "/__fn/ret/status-999");
     expect(r.status).toBe(500);
-    expect(r.text).toBe("Something went wrong!");
+    expect(JSON.parse(r.text)).toEqual({ error: "internal error" });
     // The thrown error skips withCookie: no identity cookie on the error page.
     expect(r.setCookies).toEqual([]);
   });
@@ -348,7 +348,7 @@ describe("return shapes", () => {
     for (const [i, headers] of [`{ "bad name": "v" }`, `{ "": "v" }`, `{ "x-v": "a\\nb" }`, `{ "x-v": "a\\u0000b" }`, `{ "x-v": "€" }`].entries()) {
       await up(`server/hv/bad${i}.js`, `export default () => ({ headers: ${headers}, body: "x" });`);
       const b = await srv.raw(s.name, "GET", `/__fn/hv/bad${i}`);
-      expect([i, b.status, b.text]).toEqual([i, 500, "Something went wrong!"]);
+      expect([i, b.status, b.text]).toEqual([i, 500, '{"error":"internal error"}']);
     }
   });
 

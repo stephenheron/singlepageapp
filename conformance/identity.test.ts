@@ -184,8 +184,8 @@ describe("/__me", () => {
     }
     const r = await srv.fetch(a.name, "/__me/other");
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Not found");
-    expect(r.headers.get("content-type")).toBe("text/plain;charset=utf-8");
+    expect(await r.json()).toEqual({ error: "not found" });
+    expect(r.headers.get("content-type")).toBe("application/json");
   });
 });
 
@@ -249,7 +249,7 @@ describe("/__me/kv", () => {
     for (const path of ["/__me", "/__me/kv", "/__me/kv/k"]) {
       const r = await srv.fetch("id-nosuch", path, { method: path === "/__me/kv/k" ? "PUT" : "GET", body: path === "/__me/kv/k" ? "1" : undefined });
       expect(r.status).toBe(404);
-      expect(await r.text()).toBe("Unknown site");
+      expect(await r.json()).toEqual({ error: "unknown site" });
       expect(spUid(r)).not.toBeNull();
     }
   });
@@ -257,7 +257,7 @@ describe("/__me/kv", () => {
   test("/__me/kvx is not the kv route", async () => {
     const r = await srv.fetch(a.name, "/__me/kvx");
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Not found");
+    expect(await r.json()).toEqual({ error: "not found" });
   });
 
   test("a visitor without a cookie writes under the freshly minted id", async () => {

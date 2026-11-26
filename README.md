@@ -339,8 +339,16 @@ Two secret types, strictly scoped:
 | `PUT /api/sites/<name>/files?path=<rel>` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `singlepage.json`, or `.env`. |
 | `DELETE /api/sites/<name>/files?path=<rel>` | deploy key | Delete a file. |
 
-All auth is `Authorization: Bearer <token>`. Upload paths are allow-listed and
-guarded against traversal.
+All auth is `Authorization: Bearer <token>` (the scheme is case-insensitive).
+Upload paths are allow-listed and guarded against traversal.
+
+Every error the server produces, on the API and on site hosts alike, is
+`application/json` with the body `{"error":"<message>"}` (for example
+`{"error":"not found"}`, `{"error":"unknown site"}`). Malformed requests (no or
+an invalid `Host`, bad percent-encoding, a NUL byte in a path) are 400s; an
+unexpected failure inside the server is a 500 `{"error":"internal error"}` with
+the details in the server log. `/up` and `/internal/allow_domain` answer a
+plain-text `ok`.
 
 ### Environment variables
 

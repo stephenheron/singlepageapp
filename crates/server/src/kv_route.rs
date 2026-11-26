@@ -14,7 +14,6 @@ use http_body_util::BodyExt;
 
 use crate::config::MAX_KV_VALUE_BYTES;
 use crate::http::{self, Res};
-use crate::js;
 use crate::kv::{KvClass, KvError};
 use crate::state::AppState;
 use crate::static_files::decode_text;
@@ -89,11 +88,11 @@ pub async fn read_limited_body(
     limit: u64,
     drain_cap: u64,
 ) -> Result<String, Box<Res>> {
-    // `Number(req.headers.get("content-length"))`: absent is 0.
-    let declared = headers.get(header::CONTENT_LENGTH).map_or(0.0, |v| {
-        js::to_number(&String::from_utf8_lossy(v.as_bytes()))
-    });
-    if declared.is_finite() && declared > limit as f64 {
+    // hyper has already rejected a malformed Content-Length.
+    let declared = headers
+        .get(header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok()?.parse::<u64>().ok());
+    if declared.is_some_and(|n| n > limit) {
         // Read and discard the body first (bounded), so an honest client
         // finishes sending and gets the response rather than a reset. The
         // declared length may be a lie (the TS answers without reading), so
@@ -163,11 +162,9 @@ pub async fn handle_kv(
     body: Body,
     raw_key: Option<&str>,
 ) -> Res {
-    // Decoded in the router in the TS, where a malformed escape throws (500).
-    // Deliberate fix: it is the client's mistake, so 400.
     let key = match raw_key.filter(|k| !k.is_empty()) {
         None => None,
-        Some(raw) => match js::decode_uri_component(raw) {
+        Some(raw) => match http::percent_decode(raw) {
             Ok(k) => Some(k),
             Err(_) => {
                 return http::json(
@@ -179,7 +176,7 @@ pub async fn handle_kv(
     };
 
     if !state.site_dir(site).exists() {
-        return http::text(StatusCode::NOT_FOUND, "Unknown site");
+        return http::error(StatusCode::NOT_FOUND, "unknown site");
     }
     let storage = state.storage().clone();
     let site = site.to_owned();
