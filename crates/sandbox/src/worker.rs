@@ -325,19 +325,14 @@ impl Worker<'_> {
     }
 }
 
-/// `JSON.stringify(readSiteEnv(site))`, keys in file order.
+/// The site's variables as the JSON object `ctx.env` is built from (a key
+/// given twice keeps its last value).
 fn env_json(pairs: &[(String, String)]) -> String {
-    let mut out = String::from("{");
-    for (i, (k, v)) in pairs.iter().enumerate() {
-        if i > 0 {
-            out.push(',');
-        }
-        out.push_str(&serde_json::Value::from(k.as_str()).to_string());
-        out.push(':');
-        out.push_str(&serde_json::Value::from(v.as_str()).to_string());
-    }
-    out.push('}');
-    out
+    let map: serde_json::Map<String, serde_json::Value> = pairs
+        .iter()
+        .map(|(k, v)| (k.clone(), serde_json::Value::from(v.as_str())))
+        .collect();
+    serde_json::Value::Object(map).to_string()
 }
 
 struct Timer {

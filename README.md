@@ -342,7 +342,16 @@ re-read per run, so an edited/re-synced `.env` takes effect on the next call
 without a restart. Keep only **site** secrets here; `SINGLEPAGE_*` operator
 tokens must not go in `.env` (the CLI refuses to sync a `.env` containing them,
 since it would leak them into site-readable `ctx.env`, and also one that isn't
-valid dotenv syntax). Implemented in `env.ts`.
+valid dotenv syntax). Implemented in `env.rs`.
+
+The syntax is dotenv's as the `dotenvy` crate reads it: `NAME=value` lines,
+optional `export`, `#` comments, `'single'` quotes (literal) and `"double"`
+quotes (`\n`, `\"`, `\\` escapes; may span lines). There is **no `$VAR`
+expansion**: the server takes every `$` literally, so a value can never pull
+in the server's own environment. Since dotenv tools usually expand `$` outside
+single quotes, the CLI refuses to sync a `.env` where that would make a
+difference; single-quote such values (`PASSWORD='pa$$word'`). A file the
+server can't parse gives the site an empty `ctx.env`.
 
 ### Client (`/__inject.js`)
 

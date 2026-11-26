@@ -120,19 +120,30 @@ pub fn scan_dir(project: &Path, dir: &str) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Why `.env` must not be synced, if it mustn't: it defines `SINGLEPAGE_*`
-/// operator variables (which would leak into the site's `ctx.env`), or it
-/// isn't a valid dotenv file (as parsed by dotenvy).
+/// Why `.env` must not be synced, if it mustn't: it isn't a valid dotenv
+/// file (as parsed by dotenvy), it defines `SINGLEPAGE_*` operator variables
+/// (which would leak into the site's `ctx.env`), or it relies on `$VAR`
+/// expansion, which the server doesn't do (it reads every `$` literally).
 pub fn env_file_problem(text: &str) -> Option<String> {
     let mut operator_vars = Vec::new();
+    let mut expanded = Vec::new();
     for entry in dotenvy::from_read_iter(text.as_bytes()) {
         match entry {
-            Ok((name, _)) if name.starts_with("SINGLEPAGE_") => operator_vars.push(name),
-            Ok(_) => {}
+            Ok((name, value)) => {
+                if name.starts_with("SINGLEPAGE_") {
+                    operator_vars.push(name.clone());
+                }
+                expanded.push((name, value));
+            }
             Err(e) => return Some(format!("it isn't a valid dotenv file: {e}")),
         }
     }
     if operator_vars.is_empty() {
+        if literal_env(text).as_ref() != Some(&expanded) {
+            return Some(format!(
+                "the server reads `$` literally (no $VAR expansion), so a value with `$` outside single quotes wouldn't be what dotenv tools show; single-quote it (NAME='a$b') in {ENV_FILE}"
+            ));
+        }
         return None;
     }
     Some(format!(
@@ -143,6 +154,20 @@ pub fn env_file_problem(text: &str) -> Option<String> {
             .collect::<Vec<_>>()
             .join("\n")
     ))
+}
+
+/// The `.env` entries as the server reads them: dotenvy's syntax with every
+/// `$` kept as written. `None` if that reading fails.
+fn literal_env(text: &str) -> Option<Vec<(String, String)>> {
+    const DOLLAR: char = '\u{FDD0}';
+    if text.contains(DOLLAR) {
+        return None;
+    }
+    let restore = |s: String| s.replace(DOLLAR, "$");
+    dotenvy::from_read_iter(text.replace('$', &DOLLAR.to_string()).as_bytes())
+        .map(|e| e.map(|(k, v)| (restore(k), restore(v))))
+        .collect::<Result<_, _>>()
+        .ok()
 }
 
 #[derive(Default)]

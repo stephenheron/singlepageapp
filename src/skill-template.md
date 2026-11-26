@@ -218,7 +218,14 @@ gitignored, by `singlepage init`). It's a normal dotenv file:
 ```
 OPENAI_API_KEY=sk-...
 NASA_KEY=abcd1234
+export REGION=eu        # `export` and comments are fine
+GREETING="hello world"  # double quotes: \n, \" and \\ escapes, may span lines
+PASSWORD='pa$$word'     # single quotes: taken exactly as written
 ```
+
+There's no `$VAR` expansion: every `$` is literal. Put a value containing `$`
+in single quotes, as above (`watch` refuses to sync a `.env` with `$` outside
+single quotes, because other dotenv tools would read it differently).
 
 It's synced to the server (kept out of `public/`, so **never** served to the
 browser) and exposed to `server/` and `cron/` code as `ctx.env`:

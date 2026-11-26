@@ -563,3 +563,14 @@ async fn directory_events_and_rapid_rewrites_settle_on_the_latest_content() {
     let calls = t.up.take();
     assert_eq!(calls.last(), Some(&put("public/x.txt", "v4")));
 }
+
+#[test]
+fn env_files_relying_on_dollar_expansion_are_refused() {
+    assert_eq!(env_file_problem("A=1\nexport B='x y'\nC=\"q\"\n"), None);
+    // `$` inside single quotes means the same to dotenvy and to the server.
+    assert_eq!(env_file_problem("P='pa$$word'\n"), None);
+    for expands in ["P=pa$word\n", "P=\"${HOME}\"\n", "P=a\\$b\n"] {
+        let why = env_file_problem(expands).expect(expands);
+        assert!(why.contains("no $VAR expansion"), "{expands}: {why}");
+    }
+}

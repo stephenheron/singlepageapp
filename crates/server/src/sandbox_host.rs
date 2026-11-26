@@ -85,7 +85,12 @@ impl SandboxHost for ServerHost {
     }
 
     fn read_env(&self, site: &str) -> Vec<(String, String)> {
-        self.env.read(site).vars.clone()
+        self.env
+            .read(site)
+            .vars
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
     }
 }
 

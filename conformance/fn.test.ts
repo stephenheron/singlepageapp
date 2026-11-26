@@ -467,6 +467,18 @@ describe("ctx", () => {
     expect((await (await call("/ctx/env")).json()).env).toEqual({});
   });
 
+  test("ctx.env takes `$` literally and ignores an invalid .env", async () => {
+    await up("server/ctx/env2.js", `export default (req, ctx) => ctx.env;`);
+    // Never the server's own environment (its admin token) nor another variable.
+    await up(".env", `A=1\nB=$A\nTOKEN=\${SINGLEPAGE_APP_TOKEN}\nHOME_DIR="$HOME"\nP='pa$$'\nM="two\nlines"\n`);
+    expect(await (await call("/ctx/env2")).json()).toEqual({
+      A: "1", B: "$A", TOKEN: "${SINGLEPAGE_APP_TOKEN}", HOME_DIR: "$HOME", P: "pa$$", M: "two\nlines",
+    });
+    await up(".env", `A=1\nB="unterminated\n`);
+    expect(await (await call("/ctx/env2")).json()).toEqual({});
+    await srv.deleteFile(s.name, s.deployKey, ".env");
+  });
+
   test("ctx.env cannot be mutated by a handler", async () => {
     await up(".env", "A=1\n");
     await up("server/ctx/mutate.js", `export default (req, ctx) => { try { ctx.env.A = "x"; ctx.env.B = "y"; } catch (e) {} return ctx.env; };`);
