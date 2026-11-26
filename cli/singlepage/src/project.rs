@@ -69,6 +69,30 @@ pub fn parse_endpoint(text: &str) -> anyhow::Result<Url> {
     Ok(url)
 }
 
+/// Sites live on subdomains of the endpoint's host (`<site>.<host>`), so a new
+/// site's endpoint must be a host name, not an IP address.
+pub fn require_host_name(url: &Url) -> anyhow::Result<()> {
+    let ip = match url.host() {
+        Some(url::Host::Ipv4(ip)) => std::net::IpAddr::V4(ip),
+        Some(url::Host::Ipv6(ip)) => std::net::IpAddr::V6(ip),
+        _ => return Ok(()),
+    };
+    let hint = if ip.is_loopback() {
+        let mut local = url.clone();
+        let _ = local.set_host(Some("localhost"));
+        format!(
+            "; for a server on this machine use {}",
+            endpoint_str(&local)
+        )
+    } else {
+        "; use a host name that resolves to the server, with a wildcard DNS record for its sites"
+            .to_string()
+    };
+    bail!(
+        "the endpoint must be a host name, not an IP address ({ip}): sites are served on subdomains of it{hint}"
+    )
+}
+
 /// The endpoint as written to files and shown to the user (no trailing `/`).
 pub fn endpoint_str(url: &Url) -> String {
     url.origin().ascii_serialization()
@@ -256,6 +280,18 @@ mod tests {
         ] {
             assert!(parse_endpoint(bad).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn site_endpoints_need_a_host_name() {
+        let check = |s: &str| require_host_name(&parse_endpoint(s).expect(s));
+        assert!(check("http://localhost:3000").is_ok());
+        assert!(check("https://example.com").is_ok());
+        let e = check("http://127.0.0.1:3000").expect_err("ip").to_string();
+        assert!(e.ends_with("use http://localhost:3000"), "{e}");
+        assert!(check("http://[::1]:8080").is_err());
+        let e = check("https://203.0.113.5").expect_err("ip").to_string();
+        assert!(e.contains("not an IP address (203.0.113.5)"), "{e}");
     }
 
     #[test]

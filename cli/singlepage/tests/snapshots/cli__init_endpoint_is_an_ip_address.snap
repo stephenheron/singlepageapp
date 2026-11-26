@@ -1,0 +1,11 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage init --endpoint http://127.0.0.1:3000
+exit: 1
+stdout: (empty)
+stderr:
+  | error: the endpoint must be a host name, not an IP address (127.0.0.1): sites are served on subdomains of it; for a server on this machine use http://localhost:3000
+requests:
+files:

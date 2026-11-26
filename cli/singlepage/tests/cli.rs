@@ -512,6 +512,16 @@ fn init_server_error() {
 }
 
 #[test]
+fn init_endpoint_is_an_ip_address() {
+    snap!(cli(&["init", "--endpoint", "http://127.0.0.1:3000"]).admin());
+}
+
+#[test]
+fn init_endpoint_is_not_a_url() {
+    snap!(cli(&["init"]).admin().stdin("localhost:3000\n"));
+}
+
+#[test]
 fn init_server_unreachable() {
     snap!(cli(&["init"]).stdin("http://localhost:1\n").admin());
 }
@@ -544,17 +554,12 @@ fn rotate_key() {
 /// An admin token from the environment is used, not saved.
 #[test]
 fn rotate_key_without_a_credentials_file() {
-    snap!(
-        cli(&["rotate-key"])
-            .admin()
-            .config("s")
-            .route(Route::new(
-                "POST",
-                "/api/sites/s/deploy-key",
-                200,
-                json!({ "name": "s", "deployKey": "new-key" })
-            ))
-    );
+    snap!(cli(&["rotate-key"]).admin().config("s").route(Route::new(
+        "POST",
+        "/api/sites/s/deploy-key",
+        200,
+        json!({ "name": "s", "deployKey": "new-key" })
+    )));
 }
 
 #[test]

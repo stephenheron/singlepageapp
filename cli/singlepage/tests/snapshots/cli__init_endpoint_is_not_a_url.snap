@@ -1,0 +1,12 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage init
+stdin: "localhost:3000\n"
+exit: 1
+stdout: (empty)
+stderr:
+  | Single Page API endpoint [http://localhost:3000]: error: invalid endpoint "localhost:3000": use an http:// or https:// URL
+requests:
+files:

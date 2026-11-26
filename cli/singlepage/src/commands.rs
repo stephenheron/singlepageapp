@@ -80,6 +80,7 @@ pub async fn init(endpoint: Option<String>) -> anyhow::Result<()> {
         }
     };
     let endpoint = project::parse_endpoint(&endpoint)?;
+    project::require_host_name(&endpoint)?;
 
     let dir_name = std::env::current_dir()
         .ok()
