@@ -198,19 +198,32 @@ pub async fn delete() -> anyhow::Result<()> {
     }
     let api = Api::new(&cfg.endpoint, Token::Admin, admin);
     let res = api.call(Method::DELETE, &[&cfg.site], Body::None).await?;
-    if res.status == StatusCode::NOT_FOUND {
-        bail!(
-            "site \"{}\" doesn't exist on the server (already deleted?)",
-            cfg.site
-        );
+    let already_gone = res.status == StatusCode::NOT_FOUND;
+    if !already_gone {
+        res.check()?;
     }
-    res.check()?;
-    // The site's deploy key died with it. Nothing else is changed.
-    if creds.deploy_key.take().is_some() {
+    // The site and its deploy key are gone: unlink the project so `init`
+    // creates a new site, keeping the rest of the config (cron, ...).
+    project::forget_site()?;
+    let had_key = creds.deploy_key.take().is_some();
+    if had_key {
         save_creds(&creds)?;
     }
-    println!("✓ Deleted site \"{}\".", cfg.site);
-    println!("  Run `singlepage init` to create a fresh site from this directory.");
+    if already_gone {
+        println!(
+            "Site \"{}\" doesn't exist on the server (already deleted?). Unlinked this project from it.",
+            cfg.site
+        );
+    } else {
+        println!("✓ Deleted site \"{}\".", cfg.site);
+    }
+    let key = if had_key {
+        format!(" and the deploy key from {CREDS}")
+    } else {
+        String::new()
+    };
+    println!("  Removed \"site\" and \"url\" from {CONFIG} (the rest is kept){key}.");
+    println!("  Run `singlepage init` to create a new site for this directory.");
     Ok(())
 }
 

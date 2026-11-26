@@ -142,11 +142,15 @@ pub fn load_config() -> anyhow::Result<Config> {
     };
     let file: ConfigFile =
         serde_json::from_str(&text).with_context(|| format!("cannot parse {CONFIG}"))?;
-    let (Some(endpoint), Some(site)) = (
-        file.endpoint.filter(|s| !s.is_empty()),
-        file.site.filter(|s| !s.is_empty()),
-    ) else {
-        bail!("{CONFIG} has no \"endpoint\" or \"site\"; run `singlepage init`");
+    let Some(site) = file.site.filter(|s| !s.is_empty()) else {
+        bail!(
+            "{CONFIG} names no site (none created yet, or it was deleted); run `singlepage init` to create one"
+        );
+    };
+    let Some(endpoint) = file.endpoint.filter(|s| !s.is_empty()) else {
+        bail!(
+            "{CONFIG} has no \"endpoint\"; add it, or run `singlepage init` in a fresh directory"
+        );
     };
     Ok(Config {
         endpoint: parse_endpoint(&endpoint).with_context(|| format!("in {CONFIG}"))?,
@@ -198,6 +202,20 @@ pub fn write_config(
         .entry("cron")
         .or_insert_with(|| serde_json::Value::Object(Default::default()));
     write_file(CONFIG, &to_pretty_json(&existing))
+}
+
+/// Unlink the project from its site after the site is deleted: drop `site`
+/// and `url` from `singlepage.json`, keeping `endpoint`, `cron` and every
+/// other key, so `init` creates a new site for it.
+pub fn forget_site() -> anyhow::Result<()> {
+    let Some(text) = read_text(CONFIG)? else {
+        return Ok(());
+    };
+    let mut map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&text).with_context(|| format!("cannot parse {CONFIG}"))?;
+    map.remove("site");
+    map.remove("url");
+    write_file(CONFIG, &to_pretty_json(&map))
 }
 
 /// `.singlepage.credentials.json`. Unknown keys are kept.

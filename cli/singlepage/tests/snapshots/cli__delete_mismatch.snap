@@ -14,4 +14,4 @@ files:
   .singlepage.credentials.json:
     | {"deployKey":"k","adminToken":"a","x":true}
   singlepage.json:
-    | {"endpoint":"http://localhost:PORT","site":"gsite"}
+    | {"endpoint":"http://localhost:PORT","site":"gsite","url":"http://gsite.localhost:3000/","cron":{"tick":"* * * * *"}}

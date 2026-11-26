@@ -4,16 +4,30 @@ expression: transcript
 ---
 $ singlepage delete
 stdin: "gsite\n"
-exit: 1
+exit: 0
 stdout:
   | This permanently deletes "gsite" on http://localhost:PORT: deployed files, KV data, logs, cron schedules and custom domains. Local files are untouched.
+  | Site "gsite" doesn't exist on the server (already deleted?). Unlinked this project from it.
+  |   Removed "site" and "url" from singlepage.json (the rest is kept) and the deploy key from .singlepage.credentials.json.
+  |   Run `singlepage init` to create a new site for this directory.
 stderr:
-  | Type the site name to confirm: error: site "gsite" doesn't exist on the server (already deleted?)
+  | Type the site name to confirm: 
+  | <no trailing newline>
 requests:
   DELETE /api/sites/gsite
     authorization: Bearer a
 files:
+  .gitignore:
+    | .singlepage.credentials.json
   .singlepage.credentials.json:
-    | {"deployKey":"k","adminToken":"a","x":true}
+    | {
+    |   "adminToken": "a",
+    |   "x": true
+    | }
   singlepage.json:
-    | {"endpoint":"http://localhost:PORT","site":"gsite"}
+    | {
+    |   "endpoint": "http://localhost:PORT",
+    |   "cron": {
+    |     "tick": "* * * * *"
+    |   }
+    | }

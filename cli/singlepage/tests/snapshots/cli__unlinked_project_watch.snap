@@ -1,0 +1,13 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage watch
+exit: 1
+stdout: (empty)
+stderr:
+  | error: singlepage.json names no site (none created yet, or it was deleted); run `singlepage init` to create one
+requests:
+files:
+  singlepage.json:
+    | {"cron":{"tick":"* * * * *"},"endpoint":"http://localhost:PORT"}

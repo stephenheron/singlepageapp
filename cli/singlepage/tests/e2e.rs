@@ -386,6 +386,10 @@ fn delete_requires_confirmation() {
     let p = Project::new("delete");
     p.init(&server);
     let site = p.name.clone();
+    let mut cfg: serde_json::Value =
+        serde_json::from_str(&p.read("singlepage.json")).expect("config");
+    cfg["cron"] = serde_json::json!({ "tick": "* * * * *" });
+    p.write("singlepage.json", &cfg.to_string());
     let alive = || {
         server
             .api("GET", &format!("/api/sites/{site}/domains"), ADMIN, b"")
@@ -416,7 +420,37 @@ fn delete_requires_confirmation() {
     );
     assert_eq!(alive(), Some(404));
 
-    let r = p.run(&["delete"], &format!("{site}\n"), &[]);
+    // The project is unlinked from the deleted site, keeping the rest of
+    // its config; init then creates a new site for it.
+    let cfg: serde_json::Value = serde_json::from_str(&p.read("singlepage.json")).expect("config");
+    assert!(
+        cfg.get("site").is_none() && cfg.get("url").is_none(),
+        "{cfg}"
+    );
+    assert_eq!(cfg["endpoint"], server.endpoint());
+    assert_eq!(cfg["cron"], serde_json::json!({ "tick": "* * * * *" }));
+    let r = p.run(&["watch"], "", &[]);
     assert_eq!(r.code, Some(1));
-    assert!(r.stderr.contains("doesn't exist on the server"), "{r:?}");
+    assert!(r.stderr.contains("names no site"), "{r:?}");
+
+    let r = p.run(&["init"], "\n", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("✓ Created site"), "{r:?}");
+    let cfg: serde_json::Value = serde_json::from_str(&p.read("singlepage.json")).expect("config");
+    assert_eq!(cfg["cron"], serde_json::json!({ "tick": "* * * * *" }));
+    assert_eq!(cfg["endpoint"], server.endpoint());
+    let new_site = cfg["site"].as_str().expect("site").to_string();
+    assert!(p.creds()["deployKey"].is_string());
+    let alive = server.api("GET", &format!("/api/sites/{new_site}/domains"), ADMIN, b"");
+    assert_eq!(alive.map(|r| r.0), Some(200));
+
+    // Deleting a site that is already gone unlinks the project too.
+    let gone = server.api("DELETE", &format!("/api/sites/{new_site}"), ADMIN, b"");
+    assert_eq!(gone.map(|r| r.0), Some(200));
+    let r = p.run(&["delete"], &format!("{new_site}\n"), &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("already deleted?"), "{r:?}");
+    let cfg: serde_json::Value = serde_json::from_str(&p.read("singlepage.json")).expect("config");
+    assert!(cfg.get("site").is_none(), "{cfg}");
+    assert_eq!(cfg["cron"], serde_json::json!({ "tick": "* * * * *" }));
 }
