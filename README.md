@@ -40,7 +40,8 @@ cargo build --release --manifest-path cli/Cargo.toml   # produces cli/target/rel
 
 mkdir my-site && cd my-site
 SINGLEPAGE_APP_TOKEN=dev-secret singlepage init --endpoint http://localhost:3000
-singlepage watch                              # uploads + live-syncs on change
+singlepage watch                              # uploads to the preview + live-syncs on change
+singlepage promote                            # puts the preview live as a release
 ```
 
 `init` calls the server, creates the site (named after the directory), scaffolds
@@ -65,16 +66,27 @@ another one or touch `singlepage.json`; it only refreshes the agent guide. A
 `singlepage.json` written by hand before the first `init` (say, with a `cron`
 map) keeps its keys; `init` adds the endpoint, site and URL.
 
-Then open the URL `init` printed (e.g. `http://my-site.localhost:3000/`). Edit
-files under `public/`, `server/`, or `cron/` and `watch` deploys them; open pages
-live-reload (CSS hot-swaps without a full reload).
+`watch` deploys to the site's private preview and prints its link (e.g.
+`http://preview--my-site.localhost:3000/?__preview=…`). Edit files under
+`public/`, `server/`, or `cron/` and `watch` deploys them; open pages
+live-reload (CSS hot-swaps without a full reload). `promote` copies the
+preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
+[Previews and releases](#previews-and-releases).
 
 ### CLI commands
 
 | Command | What it does |
 | --- | --- |
 | `singlepage init [--endpoint URL]` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). In an existing project: refresh the agent guide only. |
-| `singlepage watch` | Upload the project, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
+| `singlepage watch [--live]` | Upload the project to the site's preview (with `--live`: to the live site), print the preview link, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). `.env` always goes to the site itself (live and preview share it). Stops before uploading if the server has no previews, since it would put the files live. `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
+| `singlepage promote [-m MSG] [-y]` | Show the files the preview would change on live, ask, then put the preview's code live as a new release (deploy key). Records the git commit (and whether the tree is dirty) when run in a git work tree. |
+| `singlepage rollback [--to ID] [-y]` | Show the target release and the files that change, warn about live changes no release holds, ask, then restore it as a new release. Default: the release before the current one. |
+| `singlepage releases [show ID]` | List the releases, newest first (`*` = live), or one release's files. Says when live has changes no release holds. |
+| `singlepage diff A [B]` | The files added, changed and removed between two releases (default B: the current one). |
+| `singlepage release [-m MSG]` | Record live as it is as a release (for `watch --live`). |
+| `singlepage preview url [--rotate]` | Print the preview's private link; `--rotate` issues a new one, so earlier links and cookies stop working. |
+| `singlepage preview reset [--from-live]` | Empty the preview (files, KV, logs); `--from-live` makes it a copy of live's code and KV. |
+| `singlepage preview delete` | Remove the preview. |
 | `singlepage rotate-key` | Issue a new deploy key for the site and save it to the credentials file; the old one stops working. Also how a checkout without the credentials file gets a key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
 | `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, cron schedules, and custom domains. Local files stay; the project is unlinked from the site (`site` and `url` are removed from `singlepage.json`, keeping `endpoint`, `cron` and the rest, and the deploy key from the credentials file), so `init` then creates a new site for it. A site that is already gone on the server is unlinked the same way. |
@@ -362,7 +374,8 @@ OPENAI_API_KEY=sk-...
 
 `watch` syncs it to the server — stored at the site root, **outside `public/`**,
 so it is never served or broadcast — and it's exposed to `server/` and `cron/`
-code as a read-only object `ctx.env` (`ctx.env.OPENAI_API_KEY`). Values are
+code as a read-only object `ctx.env` (`ctx.env.OPENAI_API_KEY`). The site's
+preview reads the same file, with `SINGLEPAGE_PREVIEW=1` added. Values are
 re-read per run, so an edited/re-synced `.env` takes effect on the next call
 without a restart. Keep only **site** secrets here; `SINGLEPAGE_*` operator
 tokens must not go in `.env` (the CLI refuses to sync a `.env` containing them,
@@ -399,6 +412,40 @@ KV subscriptions are filtered **server-side**: the page sends the union of its
 patterns over the WebSocket and only matching changes are delivered (private keys
 never are).
 
+### Previews and releases
+
+Each site has one **preview**: `preview--<name>.<BASE_DOMAIN>`, served from
+`sites/<name>/preview/`. Uploads with `slot=preview` go there; `watch` uses it
+by default.
+
+- **Private.** A preview is served only to holders of its link
+  (`POST /api/sites/<name>/preview/link`). The link's `?__preview=<token>` is
+  swapped for an HttpOnly cookie (`sp_preview`, `__Host-sp_preview` on HTTPS)
+  by a redirect to the same URL without it; any other request gets a 401. The
+  token is an HMAC of the site name and a rotation counter, so nothing secret
+  is stored and rotating invalidates every earlier link and cookie. Every
+  preview response is `X-Robots-Tag: noindex`.
+- **Separate runtime.** The preview has its own KV and logs (in
+  `preview/data/`), event sockets, sandbox contexts and visitor identities.
+  Cron never runs there (jobs would run twice), and custom domains never
+  serve it.
+- **Shared secrets.** The preview reads the site's `.env`, plus
+  `SINGLEPAGE_PREVIEW=1`, which live never sees. `.env` can't be uploaded to
+  the preview, so promoting can never copy preview secrets over live's.
+
+**Releases** are numbered versions of a site's code: `public/`, `server/`,
+`cron/` and `singlepage.json`. KV data and `.env` are never versioned.
+`promote` records the preview as a release and swaps it into live;
+`rollback` restores a kept release as a new one (history is append-only, so
+rolling back twice undoes the first). The first promote on a site first
+records live as a `baseline`. Releases are stored in `sites/<name>/.releases/`
+as content-addressed files (hard links where the filesystem allows) and one
+JSON manifest each; the newest 10 are kept, and the archive is capped by
+`SINGLEPAGE_RELEASE_STORAGE_BYTES`. Uploads straight to live (`watch --live`)
+don't create releases; the release list reports them as `liveDirty`, and
+`POST /api/sites/<name>/releases` records live as it is. Implemented in
+`preview.rs` and `releases.rs`; the design is in `docs/preview-slots.md`.
+
 ### Deploy keys & isolation
 
 Two secret types, strictly scoped:
@@ -406,7 +453,8 @@ Two secret types, strictly scoped:
 - **Admin token** (`SINGLEPAGE_APP_TOKEN`) — site creation (`POST /api/sites`),
   site deletion, and deploy-key rotation only. It **cannot** write files.
 - **Per-site deploy key** — file uploads/deletes for one site
-  (`PUT/DELETE /api/sites/<name>/files`). Site A's key can't touch site B. Only
+  (`PUT/DELETE /api/sites/<name>/files`), its preview, promote, rollback and
+  releases. Site A's key can't touch site B. Only
   the SHA-256 hash is stored server-side; the raw key is shown once on issue.
 
 ## API & configuration reference
@@ -423,8 +471,16 @@ Two secret types, strictly scoped:
 | `POST /api/sites/<name>/domains/<domain>/verify` | admin token | Re-check DNS; activates the domain when it points here. |
 | `PATCH /api/sites/<name>/domains/<domain>` | admin token | `{ primary: true }` makes it the canonical host; `{ primary: false }` on the primary clears it. |
 | `DELETE /api/sites/<name>/domains/<domain>` | admin token | Detach the domain. |
-| `PUT /api/sites/<name>/files?path=<rel>` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `singlepage.json`, or `.env`. |
-| `DELETE /api/sites/<name>/files?path=<rel>` | deploy key | Delete a file. |
+| `PUT /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `singlepage.json`, or `.env` (live only). `slot=preview` writes to the preview, creating it. |
+| `DELETE /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Delete a file. |
+| `POST /api/sites/<name>/preview/link` | deploy key | `{ rotate? }` → `{ url }`: the preview's private link. |
+| `POST /api/sites/<name>/preview/reset` | deploy key | `{ fromLive? }`: empty the preview, or make it a copy of live's code and KV. |
+| `DELETE /api/sites/<name>/preview` | deploy key | Remove the preview. |
+| `POST /api/sites/<name>/promote` | deploy key | `{ message?, git?: { commit, dirty }, dryRun? }` → `{ release, changes }`. 409 without a preview, 507 over the release storage cap. |
+| `POST /api/sites/<name>/rollback` | deploy key | `{ to?, dryRun? }` → `{ release, target, changes }`. 409 with no earlier release, 404 for an unknown one. |
+| `GET /api/sites/<name>/releases` | deploy key | `{ current, liveDirty, releases }`, newest first. |
+| `POST /api/sites/<name>/releases` | deploy key | `{ message?, git? }`: record live as it is (201). |
+| `GET /api/sites/<name>/releases/<id>` | deploy key | One release's manifest (`files`: path → `{ sha256, size }`). |
 
 All auth is `Authorization: Bearer <token>` (the scheme is case-insensitive).
 Upload paths are allow-listed and guarded against traversal.
@@ -468,6 +524,7 @@ Sizes are UTF-8 bytes of keys plus values.
 | `SINGLEPAGE_MAX_SITE_KV_ROWS` | `100000` | Max number of the site's own keys. |
 | `SINGLEPAGE_MAX_USER_POOL_KV_BYTES` | `104857600` (100 MB) | Max bytes of all visitors' keys together. |
 | `SINGLEPAGE_MAX_USER_POOL_KV_ROWS` | `100000` | Max number of all visitors' keys together. |
+| `SINGLEPAGE_RELEASE_STORAGE_BYTES` | `209715200` (200 MB) | Max bytes of a site's release archive (`.releases/objects/`); a promote or snapshot past it is a 507. |
 | `SINGLEPAGE_MAX_USER_KV_KEYS` | `100` | Max keys per anonymous user (`user:<id>:*`). |
 | `SINGLEPAGE_MAX_USER_KV_BYTES` | `1048576` (1 MB) | Max bytes per anonymous user. |
 

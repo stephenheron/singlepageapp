@@ -1,6 +1,6 @@
 # Plan: preview slots and releases (preview → promote → live, with history)
 
-Status: server side done (rollout steps 1–5); CLI and docs to do. Scope is the server (`crates/server`, `crates/sandbox`)
+Status: done (rollout steps 1–7). README.md describes what shipped. Scope is the server (`crates/server`, `crates/sandbox`)
 and the `singlepage` CLI (`cli/singlepage`).
 
 ## Problem
