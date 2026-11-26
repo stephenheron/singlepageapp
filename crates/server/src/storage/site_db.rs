@@ -10,6 +10,8 @@ use crate::events::LogEntry;
 
 /// Meta key holding the last file-write time (epoch ms as a decimal string).
 pub const DEPLOYED_AT_META: &str = "deployed_at";
+/// Meta key holding the preview's last file-write time (epoch ms).
+pub const PREVIEW_DEPLOYED_AT_META: &str = "preview_deployed_at";
 /// Meta key holding the hex SHA-256 of the site's deploy key.
 pub const DEPLOY_KEY_META: &str = "deploy_key_hash";
 

@@ -168,8 +168,12 @@ impl AppState {
 
     /// `singlepage.json` changed (written or deleted);
     /// re-read its cron config and reschedule the site's jobs. Called within
-    /// the Tokio runtime.
+    /// the Tokio runtime. Previews never run cron (their jobs would run
+    /// twice, sending the same emails and API calls as live's).
     pub fn hook_cron_reschedule(&self, site: &str) {
+        if sites::is_preview(site) {
+            return;
+        }
         let config = self.site_dir(site).join("singlepage.json");
         self.inner
             .cron

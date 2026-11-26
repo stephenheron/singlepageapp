@@ -18,7 +18,7 @@ use crate::reserved::{self, Reserved};
 use crate::events::Refused;
 use crate::proxy::{self, Client};
 use crate::state::AppState;
-use crate::{apex, api, events, functions, inject, kv_route, sites, static_files};
+use crate::{apex, api, events, functions, inject, kv_route, preview, sites, static_files};
 
 pub fn router(state: AppState) -> Router {
     // Body extractors added in later phases inherit the global cap (axum's own
@@ -35,7 +35,7 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Res {
 }
 
 async fn route(state: &AppState, req: Request) -> Res {
-    let (mut parts, body) = req.into_parts();
+    let (parts, body) = req.into_parts();
     // A declared length over the cap is refused unread. (A chunked body is
     // limited when a handler reads it.)
     if content_length(&parts.headers).is_some_and(|n| n > state.config().max_body_bytes) {
@@ -61,9 +61,10 @@ async fn route(state: &AppState, req: Request) -> Res {
         .get(header::HOST)
         .and_then(|h| valid_host(h.as_bytes()))
         .and_then(|host| Some((host, Url::parse(&format!("http://{host}{target}")).ok()?)));
-    let Some((host, url)) = parsed else {
+    let Some((host, url)) = parsed.map(|(h, u)| (h.to_owned(), u)) else {
         return http::error(StatusCode::BAD_REQUEST, "invalid Host header");
     };
+    let host = host.as_str();
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -115,8 +116,35 @@ async fn route(state: &AppState, req: Request) -> Res {
         return http::error(StatusCode::NOT_FOUND, "unknown site");
     }
 
+    // A preview: only holders of its link get in, and nothing of it is indexed.
+    let key = sites::SiteKey::parse(&site);
+    if key.preview {
+        if let Some(res) = preview::gate(state, key.name, &url, headers, client.https).await {
+            return preview::noindex(res);
+        }
+        let res = serve_site(state, &site, host, &url, client, parts, body).await;
+        return preview::noindex(res);
+    }
+    serve_site(state, &site, host, &url, client, parts, body).await
+}
+
+/// Everything an existing site's host answers, once it may be served.
+async fn serve_site(
+    state: &AppState,
+    site: &str,
+    host: &str,
+    url: &Url,
+    client: Client,
+    mut parts: Parts,
+    body: Body,
+) -> Res {
+    let method = &parts.method;
+    let headers = &parts.headers;
+    let pathname = url.path();
+    let site = site.to_owned();
+
     // The site has a primary custom domain and this isn't it: page loads go there.
-    if let Some(redirect) = sites::canonical_redirect(state, method, &url, host, &site) {
+    if let Some(redirect) = sites::canonical_redirect(state, method, url, host, &site) {
         return redirect;
     }
 
@@ -134,7 +162,7 @@ async fn route(state: &AppState, req: Request) -> Res {
         Ok(i) => i,
         Err(e) => return http::internal_error(&format!("identity: {e}")),
     };
-    let res = site_route(state, &site, method, &url, headers, client, body, &identity).await;
+    let res = site_route(state, &site, method, url, headers, client, body, &identity).await;
     identity::with_cookie(res, &identity)
 }
 

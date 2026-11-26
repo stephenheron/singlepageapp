@@ -123,13 +123,28 @@ const DELETING_PREFIX: &str = ".deleting-";
 /// files or one of its databases gone; [`purge_deleted`] clears it at the
 /// next start. A missing directory is not an error.
 pub fn remove_site_dir(sites_dir: &Path, name: &str) -> io::Result<()> {
+    remove_aside(sites_dir, &site_dir(sites_dir, name), name)
+}
+
+/// [`remove_site_dir`] for `name`'s preview: the live site is untouched.
+pub fn remove_preview_dir(sites_dir: &Path, name: &str) -> io::Result<()> {
+    remove_aside(
+        sites_dir,
+        &site_dir(sites_dir, &preview_key(name)),
+        &format!("{name}-preview"),
+    )
+}
+
+/// Rename `dir` to a deletion leftover in `sites_dir` (same filesystem),
+/// then remove that.
+fn remove_aside(sites_dir: &Path, dir: &Path, label: &str) -> io::Result<()> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let aside = sites_dir.join(format!(
-        "{DELETING_PREFIX}{name}-{}-{}",
+        "{DELETING_PREFIX}{label}-{}-{}",
         std::process::id(),
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
-    match std::fs::rename(site_dir(sites_dir, name), &aside) {
+    match std::fs::rename(dir, &aside) {
         Ok(()) => std::fs::remove_dir_all(&aside),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
         Err(e) => Err(e),
@@ -341,6 +356,10 @@ mod tests {
         remove_site_dir(root, "a").expect("already gone");
         assert!(!root.join("a").exists());
         assert_eq!(list(root), ["b-site"]);
+        std::fs::create_dir_all(root.join("b-site/preview/public")).expect("mkdir");
+        remove_preview_dir(root, "b-site").expect("remove preview");
+        remove_preview_dir(root, "b-site").expect("already gone");
+        assert!(!root.join("b-site/preview").exists() && root.join("b-site").is_dir());
 
         purge_deleted(root);
         assert!(!root.join(".deleting-old-1-0").exists());

@@ -21,6 +21,7 @@
 //! | [`proxy`]      | Client IP and scheme behind trusted proxies. |
 //! | [`env`]        | Per-site `.env` (`ctx.env`), mtime-cached. |
 //! | [`api`]        | Management API, custom-domain routes included. |
+//! | [`releases`]   | A site's code: what promote, rollback and preview reset move. |
 //! | [`reserved`]   | Reserved route classes (`/__me`, `/__kv`, `/__fn`). |
 //! | [`functions`]  | `/__fn`: the `req` object, sandbox run, response conversion. |
 //! | [`sandbox_host`] | The sandbox's KV / log / `.env` host over [`storage`] and [`env`]. |
@@ -28,6 +29,7 @@
 //! | [`http`]       | Response helpers, the JSON error shape, percent-decoding. |
 //! | [`memory`]     | Host memory detection; sizes the sandbox context cap. |
 //! | [`mime`]       | Extension → Content-Type for static files. |
+//! | [`preview`]    | Preview access: token links, the `sp_preview` cookie, noindex. |
 
 pub mod apex;
 pub mod api;
@@ -45,8 +47,10 @@ pub mod storage;
 pub mod kv_route;
 pub mod memory;
 pub mod mime;
+pub mod preview;
 pub mod proxy;
 pub mod ratelimit;
+pub mod releases;
 pub mod reserved;
 pub mod sandbox_host;
 pub mod sites;

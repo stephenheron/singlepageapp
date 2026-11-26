@@ -40,10 +40,12 @@ use crate::events::StorageEvents;
 use crate::sites;
 
 pub use kv_db::{ClientWrite, KvClass};
-pub use site_db::{DEPLOY_KEY_META, DEPLOYED_AT_META};
+pub use site_db::{DEPLOY_KEY_META, DEPLOYED_AT_META, PREVIEW_DEPLOYED_AT_META};
 
 /// The directory holding a site's database files.
 pub const DATA_DIR: &str = "data";
+/// The KV database's file name inside [`DATA_DIR`].
+pub const KV_FILE: &str = kv_db::SCHEMA.file;
 
 /// How long a statement waits for a lock held by another connection (an
 /// operator's `sqlite3` shell or backup) before failing with `SQLITE_BUSY`.
@@ -221,6 +223,17 @@ impl Storage {
         // Dropping the last handle closes the connections; a handle still
         // borrowed by an in-flight call closes when that call finishes.
         drop(dbs);
+    }
+
+    /// Write a consistent copy of the site's `kv.sqlite` (KV and quota usage)
+    /// to `dest`, which must not exist yet (`VACUUM INTO`). Seeds a preview
+    /// from live.
+    pub fn copy_kv_to(&self, site: &str, dest: &Path) -> Result<(), StorageError> {
+        let dest = dest.to_string_lossy().into_owned();
+        self.with_kv_db(site, |conn| {
+            conn.execute("VACUUM INTO ?1", [dest])?;
+            Ok(())
+        })
     }
 
     /// True if the site's `site.sqlite` exists, without creating anything.

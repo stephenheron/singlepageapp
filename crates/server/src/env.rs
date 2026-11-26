@@ -2,7 +2,9 @@
 //!
 //! A site's secrets live in `sites/<name>/.env`, uploaded through the
 //! deploy-key API, outside `public/` so never served, never broadcast. User
-//! code can't write it. Parsed results are cached per site, keyed on the
+//! code can't write it. The site's preview reads the same file, plus
+//! [`PREVIEW_VAR`]`=1` so its code can tell where it runs; live code never
+//! sees that variable, even if the file sets it. Parsed results are cached per site, keyed on the
 //! file's mtime and size, so a re-uploaded file is picked up on the next call
 //! without re-reading an unchanged one.
 //!
@@ -32,6 +34,9 @@ impl SiteEnv {
         self.vars.get(key).map(String::as_str)
     }
 }
+
+/// Set to `"1"` in a preview's `ctx.env`, and never in a live site's.
+pub const PREVIEW_VAR: &str = "SINGLEPAGE_PREVIEW";
 
 /// Stands in for `$` while dotenvy parses, so it never substitutes. A
 /// Unicode noncharacter: no text file has a reason to contain it.
@@ -72,8 +77,23 @@ impl EnvCache {
         }
     }
 
-    /// The site's parsed `.env`; empty if absent, unreadable or invalid.
-    pub fn read(&self, site: &str) -> Arc<SiteEnv> {
+    /// The site key's `.env` values: the site's parsed file (empty if absent,
+    /// unreadable or invalid), with [`PREVIEW_VAR`] set for a preview and
+    /// removed for the live site.
+    pub fn read(&self, key: &str) -> Arc<SiteEnv> {
+        let k = sites::SiteKey::parse(key);
+        let file = self.read_file(k.name);
+        let mut env = (*file).clone();
+        if k.preview {
+            env.vars.insert(PREVIEW_VAR.to_owned(), "1".to_owned());
+        } else if env.vars.remove(PREVIEW_VAR).is_none() {
+            return file;
+        }
+        Arc::new(env)
+    }
+
+    /// The site's parsed `.env` file, cached on its mtime and size.
+    fn read_file(&self, site: &str) -> Arc<SiteEnv> {
         let path = sites::site_dir(&self.sites_dir, site).join(".env");
         let mut cache = self.cache.lock().unwrap_or_else(|e| e.into_inner());
         let sig = match std::fs::metadata(&path) {
@@ -191,5 +211,22 @@ mod tests {
         std::fs::remove_file(&f).expect("rm");
         assert_eq!(*cache.read("s"), SiteEnv::default());
         assert_eq!(*cache.read("missing-site"), SiteEnv::default());
+    }
+
+    #[test]
+    fn a_preview_shares_the_site_file_and_is_flagged() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("s/preview")).expect("mkdir");
+        let cache = EnvCache::new(dir.path().to_owned());
+        assert_eq!(cache.read("preview--s").get(PREVIEW_VAR), Some("1"));
+        std::fs::write(dir.path().join("s/.env"), "K=v\nSINGLEPAGE_PREVIEW=1\n").expect("write");
+        // A preview-local file is never read.
+        std::fs::write(dir.path().join("s/preview/.env"), "K=other\n").expect("write");
+        let preview = cache.read("preview--s");
+        assert_eq!(preview.get("K"), Some("v"));
+        assert_eq!(preview.get(PREVIEW_VAR), Some("1"));
+        let live = cache.read("s");
+        assert_eq!(live.get("K"), Some("v"));
+        assert_eq!(live.get(PREVIEW_VAR), None);
     }
 }

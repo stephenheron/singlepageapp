@@ -59,6 +59,17 @@ pub enum ApiRoute {
     RotateDeployKey { name: String },
     /// `PUT|DELETE /api/sites/<name>/files`
     Files { name: String },
+    /// `DELETE /api/sites/<name>/preview`, `POST …/preview/reset`,
+    /// `POST …/preview/link`
+    Preview { name: String, action: PreviewAction },
+}
+
+/// What a [`ApiRoute::Preview`] request does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreviewAction {
+    Delete,
+    Reset,
+    Link,
 }
 
 /// The route for a method and path; `None` is `404 {"error":"not found"}`.
@@ -94,6 +105,18 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
         ["files"] if method == Method::PUT || method == Method::DELETE => {
             Some(ApiRoute::Files { name })
         }
+        ["preview"] if method == Method::DELETE => Some(ApiRoute::Preview {
+            name,
+            action: PreviewAction::Delete,
+        }),
+        ["preview", "reset"] if method == Method::POST => Some(ApiRoute::Preview {
+            name,
+            action: PreviewAction::Reset,
+        }),
+        ["preview", "link"] if method == Method::POST => Some(ApiRoute::Preview {
+            name,
+            action: PreviewAction::Link,
+        }),
         _ => None,
     }
 }
@@ -112,6 +135,9 @@ pub async fn handle_api(
         Some(ApiRoute::DeleteSite { name }) => delete_site(state, headers, &name).await,
         Some(ApiRoute::RotateDeployKey { name }) => rotate_key(state, headers, &name).await,
         Some(ApiRoute::Files { name }) => files(state, method, url, headers, body, &name).await,
+        Some(ApiRoute::Preview { name, action }) => {
+            preview_route(state, headers, https, body, &name, action).await
+        }
         Some(ApiRoute::Domains {
             name,
             domain,
@@ -220,6 +246,43 @@ fn verify_deploy_key(storage: &Storage, site: &str, token: &str) -> Result<bool,
         Some(stored) if !stored.is_empty() => secret_equals(&hash_key(token), &stored),
         _ => false,
     })
+}
+
+/// The decoded site name, if it names an existing site and the request
+/// carries that site's deploy key; otherwise the response to send. Existence
+/// is checked first: checking the key opens the site's database, which must
+/// not happen for a deleted site (or a path outside the sites dir).
+async fn deploy_auth(
+    state: &AppState,
+    headers: &HeaderMap,
+    raw_name: &str,
+) -> Result<String, Box<Res>> {
+    let name = decode_segment(raw_name)?;
+    if !sites::is_site_name(&name) || !state.site_dir(&name).exists() {
+        return Err(Box::new(unknown_site()));
+    }
+    let Some(token) = bearer(headers).map(str::to_owned) else {
+        return Err(Box::new(unauthorized()));
+    };
+    let authorized = {
+        let (storage, n) = (state.storage().clone(), name.clone());
+        blocking(move || verify_deploy_key(&storage, &n, &token)).await
+    };
+    match authorized {
+        Ok(true) => Ok(name),
+        Ok(false) => Err(Box::new(unauthorized())),
+        Err(e) => Err(Box::new(storage_error(&e))),
+    }
+}
+
+/// Drop what is held in memory for a site key: sandbox contexts and
+/// database handles (and its sockets, if `close_sockets`).
+fn forget_key(state: &AppState, key: &str, close_sockets: bool) {
+    state.hook_sandbox_invalidate_site(key);
+    if close_sockets {
+        state.hook_close_site_sockets(key);
+    }
+    state.storage().close_site(key);
 }
 
 // --- site creation / deletion --------------------------------------------------
@@ -392,17 +455,18 @@ async fn delete_site(state: &AppState, headers: &HeaderMap, raw_name: &str) -> R
     let n = name.clone();
     let removed = blocking(move || {
         let _guard = lifecycle_lock().write().unwrap_or_else(|e| e.into_inner());
+        let preview = sites::preview_key(&n);
         st.hook_cron_stop(&n);
-        st.hook_sandbox_invalidate_site(&n);
-        st.hook_close_site_sockets(&n);
         st.hook_domains_forget_site(&n);
-        st.storage().close_site(&n);
+        forget_key(&st, &n, true);
+        forget_key(&st, &preview, true);
         let res = sites::remove_site_dir(&st.config().sites_dir, &n);
         // A request that reopened the databases before the directory was
         // renamed holds files that are now gone; forget them so a recreated
         // site is fresh. (Opening never recreates the site directory, so
         // nothing reappears.)
         st.storage().close_site(&n);
+        st.storage().close_site(&preview);
         res.map_err(StorageError::Io)
     })
     .await;
@@ -773,6 +837,13 @@ fn after_change(state: &AppState, site: &str, rel: &str) {
     }
 }
 
+/// Which slot a file request writes to (`?slot=`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Slot {
+    Live,
+    Preview,
+}
+
 async fn files(
     state: &AppState,
     method: &Method,
@@ -781,40 +852,34 @@ async fn files(
     body: Body,
     raw_name: &str,
 ) -> Res {
-    let name = match decode_segment(raw_name) {
+    let name = match deploy_auth(state, headers, raw_name).await {
         Ok(n) => n,
         Err(res) => return *res,
     };
-    // Existence before the key check: checking the key opens the database,
-    // which must not happen for a deleted site (or a path outside the sites
-    // dir).
-    if !sites::is_site_name(&name) || !state.site_dir(&name).exists() {
-        return unknown_site();
-    }
-    let Some(token) = bearer(headers).map(str::to_owned) else {
-        return unauthorized();
-    };
-    let authorized = {
-        let (storage, n) = (state.storage().clone(), name.clone());
-        blocking(move || verify_deploy_key(&storage, &n, &token)).await
-    };
-    match authorized {
-        Ok(true) => {}
-        Ok(false) => return unauthorized(),
-        Err(e) => return storage_error(&e),
-    }
 
     // `url.searchParams.get("path") ?? ""`.
-    let relpath = url
-        .query_pairs()
-        .find(|(k, _)| k == "path")
-        .map(|(_, v)| v.into_owned())
-        .unwrap_or_default();
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    let relpath = param("path").unwrap_or_default();
     if relpath.is_empty() {
         return error(StatusCode::BAD_REQUEST, "'path' query param is required");
     }
     if allowed_upload_path(&relpath).is_none() {
         return error(StatusCode::BAD_REQUEST, "path not allowed");
+    }
+    let slot = match param("slot").as_deref() {
+        None | Some("live") => Slot::Live,
+        Some("preview") => Slot::Preview,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "'slot' must be live or preview"),
+    };
+    if slot == Slot::Preview && relpath == ".env" {
+        return error(
+            StatusCode::BAD_REQUEST,
+            ".env is shared by the site and its preview: upload it without slot=preview",
+        );
     }
 
     let is_put = method == Method::PUT;
@@ -833,18 +898,29 @@ async fn files(
         let _guard = lifecycle_lock().read().unwrap_or_else(|e| e.into_inner());
         // Checked again under the lock: the site may have been deleted while
         // the body was arriving, and writing would recreate its directory.
-        let dir = st.site_dir(&n);
-        if !dir.is_dir() {
+        if !st.site_dir(&n).is_dir() {
             return Err(FileError::NoSite);
+        }
+        let (key, deployed_meta) = match slot {
+            Slot::Live => (n.clone(), storage::DEPLOYED_AT_META),
+            Slot::Preview => (sites::preview_key(&n), storage::PREVIEW_DEPLOYED_AT_META),
+        };
+        let dir = st.site_dir(&key);
+        if slot == Slot::Preview {
+            // The first preview write creates the preview.
+            match std::fs::create_dir(&dir) {
+                Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e.into()),
+                _ => {}
+            }
         }
         match &bytes {
             Some(b) => put_file(&dir, &rel, b)?,
             None => delete_file(&dir, &rel)?,
         }
         st.storage()
-            .meta_set(&n, storage::DEPLOYED_AT_META, &storage::now_ms().to_string())
+            .meta_set(&n, deployed_meta, &storage::now_ms().to_string())
             .map_err(|e| FileError::Other(io::Error::other(e.to_string())))?;
-        after_change(&st, &n, &rel);
+        after_change(&st, &key, &rel);
         Ok::<(), FileError>(())
     })
     .await;
@@ -871,6 +947,160 @@ async fn files(
             deleted: (!is_put).then_some(true),
         },
     )
+}
+
+// --- preview ---------------------------------------------------------------------
+
+/// A JSON object body, where an empty body counts as `{}`.
+async fn optional_json(state: &AppState, body: Body) -> Result<serde_json::Value, Box<Res>> {
+    let bytes = read_body(state, body).await?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(serde_json::json!({}));
+    }
+    match serde_json::from_str::<serde_json::Value>(&decode_text(&bytes)) {
+        Ok(v) if v.is_object() => Ok(v),
+        _ => Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid JSON body"))),
+    }
+}
+
+/// `true` if the body's `field` is `true`; a 400 if it is there but not a boolean.
+fn flag(body: &serde_json::Value, name: &str) -> Result<bool, Box<Res>> {
+    match field(body, name) {
+        None | Some(serde_json::Value::Null) => Ok(false),
+        Some(serde_json::Value::Bool(b)) => Ok(*b),
+        Some(_) => Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            &format!("'{name}' must be a boolean"),
+        ))),
+    }
+}
+
+/// `handlePreview` (deploy key):
+///
+/// ```text
+/// DELETE /api/sites/<name>/preview                         -> { ok, deleted }
+/// POST   /api/sites/<name>/preview/reset { fromLive? }     -> { ok, fromLive }
+/// POST   /api/sites/<name>/preview/link  { rotate? }       -> { url }
+/// ```
+async fn preview_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    https: bool,
+    body: Body,
+    raw_name: &str,
+    action: PreviewAction,
+) -> Res {
+    let name = match deploy_auth(state, headers, raw_name).await {
+        Ok(n) => n,
+        Err(res) => return *res,
+    };
+    let parsed = match action {
+        PreviewAction::Delete => serde_json::json!({}),
+        _ => match optional_json(state, body).await {
+            Ok(v) => v,
+            Err(res) => return *res,
+        },
+    };
+    match action {
+        PreviewAction::Link => {
+            let rotate = match flag(&parsed, "rotate") {
+                Ok(b) => b,
+                Err(res) => return *res,
+            };
+            let (storage, secret, n) = (
+                state.storage().clone(),
+                state.config().auth_secret.clone(),
+                name.clone(),
+            );
+            let token = match blocking(move || {
+                crate::preview::current_token(&storage, &secret, &n, rotate)
+            })
+            .await
+            {
+                Ok(t) => t,
+                Err(e) => return storage_error(&e),
+            };
+            let (scheme, authority) = state.config().request_origin(headers, https);
+            let key = sites::preview_key(&name);
+            #[derive(Serialize)]
+            struct Link {
+                url: String,
+            }
+            let url = format!(
+                "{scheme}://{key}.{authority}/?{}={token}",
+                crate::preview::TOKEN_PARAM
+            );
+            respond(StatusCode::OK, &Link { url })
+        }
+        PreviewAction::Delete | PreviewAction::Reset => {
+            let reset = action == PreviewAction::Reset;
+            let from_live = match flag(&parsed, "fromLive") {
+                Ok(b) => b && reset,
+                Err(res) => return *res,
+            };
+            let st = state.clone();
+            let n = name.clone();
+            let done = blocking(move || {
+                let _guard = lifecycle_lock().write().unwrap_or_else(|e| e.into_inner());
+                if !st.site_dir(&n).is_dir() {
+                    return Err(StorageError::NoSite);
+                }
+                let key = sites::preview_key(&n);
+                forget_key(&st, &key, !reset);
+                sites::remove_preview_dir(&st.config().sites_dir, &n)?;
+                st.storage().close_site(&key);
+                if reset {
+                    // Built aside and renamed into place, so a request to the
+                    // preview meanwhile finds no preview rather than a
+                    // half-built one (and can't create databases in it).
+                    let live = st.site_dir(&n);
+                    let staging = live.join(".preview-new");
+                    let _ = std::fs::remove_dir_all(&staging);
+                    std::fs::create_dir(&staging)?;
+                    let built = (|| {
+                        if from_live {
+                            crate::releases::link_code(&live, &staging)?;
+                            let data = staging.join(storage::DATA_DIR);
+                            std::fs::create_dir(&data)?;
+                            st.storage().copy_kv_to(&n, &data.join(storage::KV_FILE))?;
+                        }
+                        std::fs::rename(&staging, st.site_dir(&key))?;
+                        Ok::<(), StorageError>(())
+                    })();
+                    if built.is_err() {
+                        let _ = std::fs::remove_dir_all(&staging);
+                    }
+                    built?;
+                    st.storage()
+                        .meta_set(&n, storage::PREVIEW_DEPLOYED_AT_META, &storage::now_ms().to_string())?;
+                    st.hook_reload(&key, "/");
+                }
+                Ok(())
+            })
+            .await;
+            match done {
+                Ok(()) => {}
+                Err(StorageError::NoSite) => return unknown_site(),
+                Err(e) => return storage_error(&e),
+            }
+            if reset {
+                #[derive(Serialize)]
+                struct Reset {
+                    ok: bool,
+                    #[serde(rename = "fromLive")]
+                    from_live: bool,
+                }
+                respond(StatusCode::OK, &Reset { ok: true, from_live })
+            } else {
+                #[derive(Serialize)]
+                struct Deleted {
+                    ok: bool,
+                    deleted: bool,
+                }
+                respond(StatusCode::OK, &Deleted { ok: true, deleted: true })
+            }
+        }
+    }
 }
 
 #[cfg(test)]
@@ -925,6 +1155,18 @@ mod tests {
             Some(ApiRoute::Files { name: name() })
         );
         assert_eq!(m(Method::POST, "/api/sites/demo/files"), None);
+        for (method, path, action) in [
+            (Method::DELETE, "/api/sites/demo/preview", PreviewAction::Delete),
+            (Method::POST, "/api/sites/demo/preview/reset", PreviewAction::Reset),
+            (Method::POST, "/api/sites/demo/preview/link", PreviewAction::Link),
+        ] {
+            assert_eq!(
+                m(method, path),
+                Some(ApiRoute::Preview { name: name(), action })
+            );
+        }
+        assert_eq!(m(Method::GET, "/api/sites/demo/preview"), None);
+        assert_eq!(m(Method::GET, "/api/sites/demo/preview/link"), None);
         assert_eq!(m(Method::GET, "/api/nope"), None);
         assert_eq!(m(Method::DELETE, "/api/sites//files"), None);
     }
