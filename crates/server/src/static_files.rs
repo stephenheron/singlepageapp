@@ -124,14 +124,6 @@ async fn file_response(path: &Path, method: &Method, headers: &HeaderMap) -> io:
     let size = file.metadata().await?.len();
     let content_type = mime::content_type(path);
     let range = range_for(method, headers, size);
-    let mut extra = Vec::new();
-    // Bun leaves the disposition off its (bodiless) 416.
-    if range != ByteRange::Unsatisfiable
-        && let Some(cd) = mime::content_disposition(content_type, path)
-        && let Ok(v) = HeaderValue::from_bytes(&cd)
-    {
-        extra.push((header::CONTENT_DISPOSITION, v));
-    }
     let body = match range {
         ByteRange::Partial { start, end } if *method != Method::HEAD => {
             file.seek(SeekFrom::Start(start)).await?;
@@ -142,13 +134,7 @@ async fn file_response(path: &Path, method: &Method, headers: &HeaderMap) -> io:
         }
         _ => Body::empty(),
     };
-    Ok(ranged(
-        range,
-        size,
-        HeaderValue::from_static(content_type),
-        extra,
-        body,
-    ))
+    Ok(ranged(range, size, content_type, Vec::new(), body))
 }
 
 /// A `Bun.file()`-style response for in-memory bytes (the embedded inject script).

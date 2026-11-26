@@ -258,7 +258,7 @@ async fn static_files_and_injection() {
     let r = s.get("demo.localhost", "/style.css?v=2").await;
     assert_eq!(
         (r.status, r.header("content-type")),
-        (200, Some("text/css;charset=utf-8"))
+        (200, Some("text/css; charset=utf-8"))
     );
     assert_eq!(r.header("content-disposition"), None);
     assert_eq!(r.header("etag"), None);
@@ -266,14 +266,11 @@ async fn static_files_and_injection() {
 
     let r = s.get("demo.localhost", "/blob.bin").await;
     assert_eq!(r.header("content-type"), Some("application/octet-stream"));
-    assert_eq!(
-        r.header("content-disposition"),
-        Some("filename=\"blob.bin\"")
-    );
+    assert_eq!(r.header("content-disposition"), None);
     assert_eq!(r.body, [0, 1, 2, 3]);
 
     let r = s.req("HEAD", "demo.localhost", "/style.css", &[]).await;
-    assert_eq!(r.header("content-type"), Some("text/css;charset=utf-8"));
+    assert_eq!(r.header("content-type"), Some("text/css; charset=utf-8"));
     assert_eq!(r.header("content-length"), Some("6"));
     assert!(r.body.is_empty());
 }

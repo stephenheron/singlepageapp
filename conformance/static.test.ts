@@ -18,59 +18,53 @@ afterAll(() => srv?.stop());
 const get = (path: string, init?: RequestInit & { headers?: Record<string, string> }) => srv.fetch(site.name, path, init);
 
 describe("content types", () => {
-  // The server's extension table (copied from Bun's; see the QUIRKs).
-  const table: Array<[string, string, string | null]> = [
-    // [file, content-type, content-disposition]
-    ["a.css", "text/css;charset=utf-8", null],
-    ["a.js", "text/javascript;charset=utf-8", null],
-    ["a.mjs", "text/javascript;charset=utf-8", null],
-    ["a.json", "application/json;charset=utf-8", null],
-    ["a.map", "application/json;charset=utf-8", null],
-    ["a.txt", "text/plain;charset=utf-8", null],
-    ["a.htm", "text/html;charset=utf-8", null],
-    ["a.svg", "image/svg+xml", null],
-    ["a.png", "image/png", null],
-    ["a.jpg", "image/jpeg", null],
-    ["a.gif", "image/gif", null],
-    ["a.webp", "image/webp", null],
-    ["a.avif", "image/avif", null],
-    ["a.ico", "image/x-icon", null],
-    ["a.woff", "font/woff", null],
-    ["a.woff2", "font/woff2", null],
-    ["a.ttf", "font/ttf", null],
-    ["a.otf", "font/otf", null],
-    ["a.wasm", "application/wasm", null],
-    ["a.mp3", "audio/mpeg", null],
-    ["a.mp4", "video/mp4", null],
-    ["a.md", "text/markdown", null],
-    ["a.csv", "text/csv", null],
-    // QUIRK: Bun serves TypeScript source as JavaScript.
-    ["a.ts", "text/javascript;charset=utf-8", null],
-    // QUIRK: for these types Bun adds `content-disposition: filename="<name>"`.
-    ["a.xml", "application/xml", `filename="a.xml"`],
-    ["a.pdf", "application/pdf", `filename="a.pdf"`],
-    ["a.zip", "application/zip", `filename="a.zip"`],
-    ["a.webmanifest", "application/manifest+json", `filename="a.webmanifest"`],
-    // QUIRK: Bun's mime table maps .xyz to chemical/x-xyz.
-    ["a.xyz", "chemical/x-xyz", `filename="a.xyz"`],
-    ["noext", "application/octet-stream", `filename="noext"`],
-    // Extension matching is case-insensitive; upper-case .HTML is NOT injected.
-    ["UP.CSS", "text/css;charset=utf-8", null],
-    ["UP.HTML", "text/html;charset=utf-8", null],
+  // Standard registrations by extension (case-insensitive); text types are
+  // labelled UTF-8 and nothing is sent as an attachment.
+  const table: Array<[string, string]> = [
+    ["a.css", "text/css; charset=utf-8"],
+    ["a.js", "text/javascript; charset=utf-8"],
+    ["a.mjs", "text/javascript; charset=utf-8"],
+    ["a.json", "application/json"],
+    ["a.map", "application/json"],
+    ["a.txt", "text/plain; charset=utf-8"],
+    ["a.svg", "image/svg+xml"],
+    ["a.png", "image/png"],
+    ["a.jpg", "image/jpeg"],
+    ["a.gif", "image/gif"],
+    ["a.webp", "image/webp"],
+    ["a.avif", "image/avif"],
+    ["a.ico", "image/x-icon"],
+    ["a.woff", "font/woff"],
+    ["a.woff2", "font/woff2"],
+    ["a.ttf", "font/ttf"],
+    ["a.otf", "font/otf"],
+    ["a.wasm", "application/wasm"],
+    ["a.mp3", "audio/mpeg"],
+    ["a.mp4", "video/mp4"],
+    ["a.ts", "video/mp2t"],
+    ["a.md", "text/markdown; charset=utf-8"],
+    ["a.csv", "text/csv; charset=utf-8"],
+    ["a.xml", "text/xml; charset=utf-8"],
+    ["a.pdf", "application/pdf"],
+    ["a.zip", "application/zip"],
+    ["a.webmanifest", "application/manifest+json"],
+    ["noext", "application/octet-stream"],
+    ["a.unknownext", "application/octet-stream"],
+    ["UP.CSS", "text/css; charset=utf-8"],
   ];
 
   beforeAll(async () => {
     await Promise.all(table.map(([f]) => srv.upload(site.name, site.deployKey, `public/types/${f}`, "x")));
   });
 
-  for (const [file, ct, cd] of table) {
+  for (const [file, ct] of table) {
     test(file, async () => {
       const r = await get(`/types/${file}`);
       expect(r.status).toBe(200);
       expect(r.headers.get("content-type")).toBe(ct);
-      expect(r.headers.get("content-disposition")).toBe(cd);
+      expect(r.headers.get("content-disposition")).toBeNull();
       expect(r.headers.get("content-length")).toBe("1");
-      expect(await r.text()).toBe("x"); // .htm / .HTML are served verbatim, no injection
+      expect(await r.text()).toBe("x");
     });
   }
 
