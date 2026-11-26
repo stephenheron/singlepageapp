@@ -1,13 +1,12 @@
 //! Regenerate the checked-in JavaScript artifacts built with Rolldown (see
-//! `src/regen.rs`): the bundler's pre-bundled Node polyfills and the sandbox
-//! runtime, each with its THIRD_PARTY_NOTICES.
+//! `src/regen.rs`): the bundler's pre-bundled Node polyfills with their
+//! THIRD_PARTY_NOTICES, and the sandbox runtime.
 //!
-//!   npm ci --prefix cli/bundler/polyfills
-//!   npm ci --prefix crates/sandbox/runtime
+//!   npm ci --prefix cli/bundler/polyfills   # the polyfills only
 //!   cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate            # write
 //!   cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate -- --check # exit 1 if stale
 //!
-//! `--polyfills` or `--runtime` limits it to one set (and its npm install).
+//! `--polyfills` or `--runtime` limits it to one set (`--runtime` needs no npm).
 
 use std::{path::Path, process::ExitCode};
 

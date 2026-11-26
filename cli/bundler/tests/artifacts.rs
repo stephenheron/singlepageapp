@@ -1,9 +1,8 @@
 //! The checked-in artifacts must be what the generator (src/regen.rs) produces
-//! today: the polyfills and the bundler's THIRD_PARTY_NOTICES when
-//! `cli/bundler/polyfills` is installed, and the sandbox runtime and its
-//! notices when `crates/sandbox/runtime` is installed (`npm ci --prefix <dir>`).
-//! Without the packages only the cheap checks run (and the sandbox crate's own
-//! tests check the runtime's inputs digest).
+//! today: the sandbox runtime always (it needs no packages), and the polyfills
+//! and the bundler's THIRD_PARTY_NOTICES when `cli/bundler/polyfills` is
+//! installed (`npm ci --prefix cli/bundler/polyfills`). Without those packages
+//! only the cheap polyfill checks run.
 #![allow(clippy::unwrap_used)]
 
 mod common;
@@ -43,10 +42,8 @@ fn polyfills_and_notices_are_fresh() {
 }
 
 #[test]
-fn sandbox_runtime_and_notices_are_fresh() {
-    if installed(regen::RUNTIME_DIR) {
-        assert_fresh(&regen::runtime_artifacts(common::repo_root()).unwrap());
-    }
+fn sandbox_runtime_is_fresh() {
+    assert_fresh(&regen::runtime_artifacts(common::repo_root()).unwrap());
 }
 
 #[test]

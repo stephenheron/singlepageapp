@@ -14,17 +14,17 @@
 //!   requires; ESM output would turn them into a throwing `__require` shim.
 //! - `cli/bundler/THIRD_PARTY_NOTICES`.
 //!
-//! The sandbox runtime (needs `npm ci --prefix crates/sandbox/runtime`):
+//! The sandbox runtime (needs nothing installed):
 //!
 //! - `crates/sandbox/src/js/sandbox-runtime.js`: `crates/sandbox/runtime/index.js`
-//!   and its npm polyfills as one IIFE script, which the sandbox crate embeds
-//!   and evaluates into every context. Its first line records
+//!   and the files it imports as one IIFE script, which the sandbox crate
+//!   embeds and evaluates into every context. Its first line records
 //!   [`runtime_inputs_digest`] of the sources, which the sandbox crate's own
 //!   tests check without Rolldown (the server workspace can't depend on it).
-//! - `crates/sandbox/THIRD_PARTY_NOTICES`.
+//!   It uses no npm packages.
 //!
-//! Each notices file lists the name, version, licence and licence text of
-//! every npm package whose code is in the artifacts, from the lockfile and the
+//! The notices file lists the name, version, licence and licence text of
+//! every npm package whose code is in the polyfills, from the lockfile and the
 //! installed packages.
 
 use std::{
@@ -289,13 +289,12 @@ pub fn polyfill_artifacts(repo: &Path) -> Result<Vec<Artifact>, String> {
 /// The sandbox runtime source directory, relative to the repo root.
 pub const RUNTIME_DIR: &str = "crates/sandbox/runtime";
 
-/// The sandbox runtime (`crates/sandbox/src/js/sandbox-runtime.js`, built from
-/// `crates/sandbox/runtime/` and its `node_modules`) and
-/// `crates/sandbox/THIRD_PARTY_NOTICES`.
+/// The sandbox runtime (`crates/sandbox/src/js/sandbox-runtime.js`), built
+/// from the sources in `crates/sandbox/runtime/` alone: it uses no npm
+/// packages, so it needs no install and carries no third-party notices.
 pub fn runtime_artifacts(repo: &Path) -> Result<Vec<Artifact>, String> {
     let repo = &canonical(repo)?;
     let dir = repo.join(RUNTIME_DIR);
-    require_installed(&dir, repo)?;
     let rt = runtime()?;
     let options = BundlerOptions {
         input: Some(vec![InputItem {
@@ -305,51 +304,38 @@ pub fn runtime_artifacts(repo: &Path) -> Result<Vec<Artifact>, String> {
         cwd: Some(dir.clone()),
         platform: Some(Platform::Browser),
         format: Some(OutputFormat::Iife),
-        // Parsed again into every new context: minified, a context builds as
-        // fast as with Bun's unminified bundle did and idles ~10% smaller.
-        // keep_names: classes and functions keep their `name` (site code and
-        // packages check `x.constructor.name`).
+        // Parsed again into every new context, so minified. keep_names:
+        // classes and functions keep their `name` (site code and packages
+        // check `x.constructor.name`).
         minify: Some(RawMinifyOptions::Bool(true)),
         keep_names: Some(true),
         code_splitting: Some(CodeSplittingMode::Bool(false)),
-        define: defines(&[("process.env.NODE_ENV", "\"production\"")]),
-        // `*.lazy.js` sources are imported as text and compiled by the
-        // runtime on first use (`crypto.subtle`), not in every context.
+        // `*.lazy.js` sources are imported as text (minified by the plugin)
+        // and compiled by the runtime on first use, not in every context.
         module_types: Some([("lazy.js".into(), ModuleType::Text)].into_iter().collect()),
         ..Default::default()
     };
     let (code, inputs) = prebuild(&rt, options, false, &dir)
         .map_err(|e| format!("building the sandbox runtime failed:\n{e}"))?;
-    let mut packages = BTreeMap::new();
-    for input in &inputs {
-        if let Some(pkg) = package_dir(input) {
-            packages.entry(pkg).or_insert_with(Vec::new).push("runtime");
-        }
+    if let Some(outside) = inputs.iter().find(|p| !p.starts_with(&dir)) {
+        return Err(format!(
+            "the sandbox runtime must be built from {RUNTIME_DIR}/ alone, but it imports {}",
+            outside.display()
+        ));
     }
     let header = format!(
         "// @generated from {RUNTIME_DIR} (inputs sha256:{}) by\n\
          // `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate`. Do not edit.\n",
         runtime_inputs_digest(&dir)?
     );
-    Ok(vec![
-        Artifact {
-            path: "crates/sandbox/src/js/sandbox-runtime.js".into(),
-            contents: header + &code,
-        },
-        Artifact {
-            path: "crates/sandbox/THIRD_PARTY_NOTICES".into(),
-            contents: notices(
-                "the JavaScript packages in the sandbox runtime embedded in singlepage-server",
-                RUNTIME_DIR,
-                &dir,
-                &packages,
-            )?,
-        },
-    ])
+    Ok(vec![Artifact {
+        path: "crates/sandbox/src/js/sandbox-runtime.js".into(),
+        contents: header + &code,
+    }])
 }
 
-/// SHA-256 (hex) over the files directly in `dir` (the runtime's sources,
-/// `package.json` and `package-lock.json`; not `node_modules`), in name order,
+/// SHA-256 (hex) over the files directly in `dir` (the runtime's sources),
+/// in name order,
 /// each as `name\0len\0contents`. Kept identical to the sandbox crate's
 /// `tests/artifact.rs`, which recomputes it to catch a source edited without
 /// regenerating.

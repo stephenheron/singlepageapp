@@ -232,7 +232,7 @@ minimal string-only `FormData`, since the available polyfills need `Blob`.
 Hashing is host-backed because pure-JS hashing in QuickJS is ~250× slower than
 native (SHA-256 of 1 MB: ~500 ms vs 2 ms; PBKDF2 at 100k iterations: ~10 s).
 The runtime is ~100 KB (minified), parsed into each new context: a fresh
-context costs a few milliseconds, and warm calls reuse pooled contexts. Licences of the packages in it: `crates/sandbox/THIRD_PARTY_NOTICES`.
+context costs a few milliseconds, and warm calls reuse pooled contexts.
 
 Available:
 
@@ -528,14 +528,21 @@ suite and installs the bundler's package corpus
 (`cli/bundler/README.md`). Nothing built or shipped needs it.
 
 **Embedded JavaScript.** The sandbox runtime
-(`crates/sandbox/src/js/sandbox-runtime.js`) and the bundler's Node polyfills
-(`cli/bundler/generated/`) are built with the CLI's embedded Rolldown from
-pinned npm packages and checked in, with their `THIRD_PARTY_NOTICES`. After
-changing `crates/sandbox/runtime/` or a package pin, regenerate them (needs
-`npm` and the npm registry):
+(`crates/sandbox/src/js/sandbox-runtime.js`, from the hand-written sources in
+`crates/sandbox/runtime/`, no npm packages) and the bundler's Node polyfills
+(`cli/bundler/generated/`, from pinned npm packages, with their
+`THIRD_PARTY_NOTICES`) are built with the CLI's embedded Rolldown and checked
+in. After changing `crates/sandbox/runtime/`, regenerate the runtime (needs
+nothing installed):
 
 ```sh
-npm ci --prefix crates/sandbox/runtime
+cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate -- --runtime
+```
+
+After changing a polyfill pin, regenerate everything (needs `npm` and the npm
+registry):
+
+```sh
 npm ci --prefix cli/bundler/polyfills
 cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate
 ```

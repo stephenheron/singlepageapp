@@ -1,4 +1,4 @@
-// The parts of the runtime that can't come from a library: QuickJS has no
+// The parts of the runtime that need the host for more than data: QuickJS has no
 // clock-driven event loop and no secure randomness, so these call host
 // functions installed by the host (src/engine/quickjs.rs; the full list is in
 // docs/host-calls.md). Bytes are Uint8Arrays both ways.

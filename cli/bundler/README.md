@@ -20,7 +20,7 @@ rustdoc in `src/lib.rs`.
 | `src/guard.rs` | The plugin mapping Node built-ins to shims, polyfills, `{}` or build errors |
 | `src/build.rs` | One Rolldown build, and `file:line:col: message` error rendering |
 | `src/builtins.rs` | Built-in tables and the polyfill list; embeds `generated/` |
-| `src/regen.rs` | Generator for `generated/`, the sandbox runtime and both `THIRD_PARTY_NOTICES` |
+| `src/regen.rs` | Generator for `generated/`, `THIRD_PARTY_NOTICES` and the sandbox runtime |
 | `generated/polyfills/` | Pre-bundled polyfills (checked in, generated) |
 | `shims/` | The `node:crypto` and Node-globals shims (hand-written source) |
 | `polyfills/` | `package.json` + lockfile for the polyfill npm packages |
@@ -74,48 +74,49 @@ the `expected.json` diff before recording it.
 
 ## Checked-in artifacts
 
-`examples/regenerate.rs` (over `src/regen.rs`) writes two sets of artifacts,
-each from an npm lockfile:
+`examples/regenerate.rs` (over `src/regen.rs`) writes two sets of artifacts:
 
 | Set | Inputs | Outputs |
 | --- | --- | --- |
-| polyfills | `cli/bundler/polyfills/` | `generated/polyfills/*.js`, `THIRD_PARTY_NOTICES` |
-| sandbox runtime | `crates/sandbox/runtime/` | `crates/sandbox/src/js/sandbox-runtime.js`, `crates/sandbox/THIRD_PARTY_NOTICES` |
+| polyfills | `cli/bundler/polyfills/` (an npm lockfile) | `generated/polyfills/*.js`, `THIRD_PARTY_NOTICES` |
+| sandbox runtime | `crates/sandbox/runtime/` (hand-written sources, no packages) | `crates/sandbox/src/js/sandbox-runtime.js` |
 
 The sandbox runtime is built here, not in the server workspace, because the
-server must never depend on Rolldown. Regenerating needs Node's `npm` (for
-`npm ci`) and network access to the npm registry, nothing else:
+server must never depend on Rolldown. It imports nothing outside its
+directory (the generator refuses a package import), and its `*.lazy.js`
+sources are minified with the same oxc and embedded as text. Regenerating the
+polyfills needs Node's `npm` (for `npm ci`) and network access to the npm
+registry, nothing else; the runtime needs nothing:
 
 ```sh
 npm ci --prefix cli/bundler/polyfills
-npm ci --prefix crates/sandbox/runtime
 cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate      # --check: exit 1 if stale
 ```
 
 `--polyfills` or `--runtime` limits it to one set. `tests/artifacts.rs` fails
-when an artifact is stale; each set is checked only when its packages are
-installed. The sandbox crate's `tests/artifact.rs` also checks, with no
-packages installed, that the runtime's sources still match the digest recorded
-in the artifact's first line.
+when an artifact is stale: the runtime always, the polyfills when their
+packages are installed. The sandbox crate's `tests/artifact.rs` also checks
+that the runtime's sources still match the digest recorded in the artifact's
+first line.
 
 `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example bundle -- <project> <entry> [--code]`
 bundles one entry, for debugging.
 
 ## Upgrading Rolldown
 
-Every `rolldown*` crate is pinned with `=`, as is `oxc_resolver` (it must match
-the version `rolldown_common` uses). Minor releases of the 1.x crates break
-small things, so:
+Every `rolldown*` crate is pinned with `=`, as are `oxc_resolver` and the
+`oxc_*` crates `src/regen.rs` minifies with (they must match the versions
+Rolldown uses). Minor releases of the 1.x crates break small things, so:
 
 1. Bump all `rolldown*` pins in `Cargo.toml` to the same version, and
-   `oxc_resolver` to the version that `rolldown_common` now requires
-   (`cargo tree --manifest-path cli/Cargo.toml -p singlepage-bundler -i oxc_resolver`).
+   `oxc_resolver` and the other `oxc_*` pins to the versions Rolldown now
+   requires (`cargo tree --manifest-path cli/Cargo.toml -p singlepage-bundler -i oxc_resolver`,
+   and `-i oxc_minifier`).
 2. `cargo build --manifest-path cli/Cargo.toml -p singlepage-bundler` and fix API changes. The likely spots
    are the plugin hooks in `src/guard.rs` / `src/regen.rs`,
    `rolldown_plugin::__inner::SharedPluginable` and diagnostics
    (`src/build.rs`).
-3. Install the polyfills, the sandbox runtime's packages and the corpus
-   (commands above) and regenerate the artifacts. Review the `generated/` and
+3. Install the polyfills and the corpus (commands above) and regenerate the artifacts. Review the `generated/` and
    `sandbox-runtime.js` diffs: Rolldown's output changes with upgrades. Run
    the server's tests and conformance suite too, since the runtime changed.
 4. Gate: `cargo test --manifest-path cli/Cargo.toml -p singlepage-bundler` with the corpus installed, so the
@@ -123,10 +124,9 @@ small things, so:
    as recorded (and the known failures still known). Also check
    `cargo clippy --manifest-path cli/Cargo.toml -p singlepage-bundler --all-targets -- -D warnings`.
 
-Upgrading the polyfill or runtime packages is the same from step 3, starting
-with `npm install --prefix cli/bundler/polyfills <package>@<version>` (or
-`--prefix crates/sandbox/runtime`); check the licence summary at the top of
-the regenerated `THIRD_PARTY_NOTICES`.
+Upgrading the polyfill packages is the same from step 3, starting with
+`npm install --prefix cli/bundler/polyfills <package>@<version>`; check the
+licence summary at the top of the regenerated `THIRD_PARTY_NOTICES`.
 
 ## Differences from the Bun CLI's bundles
 

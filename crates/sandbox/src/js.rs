@@ -1,13 +1,12 @@
 //! The JavaScript evaluated into every context: the web-platform runtime, the
 //! `ctx` prelude and the per-call driver.
 
-/// The web-platform runtime: `runtime/index.js` and its npm polyfills as one
-/// IIFE, checked in so building the server needs neither npm nor Rolldown.
-/// Never edit it by hand; after changing anything in `runtime/` (including its
-/// `package.json`), regenerate it from the repo root:
+/// The web-platform runtime: `runtime/index.js` and the files it imports as
+/// one IIFE, checked in so building the server needs no Rolldown. Never edit
+/// it by hand; after changing anything in `runtime/`, regenerate it from the
+/// repo root:
 ///
 /// ```sh
-/// npm ci --prefix crates/sandbox/runtime
 /// cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate -- --runtime
 /// ```
 ///
