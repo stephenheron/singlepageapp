@@ -246,6 +246,12 @@ pub fn runtime_artifacts(repo: &Path) -> Result<Vec<Artifact>, String> {
         cwd: Some(dir.clone()),
         platform: Some(Platform::Browser),
         format: Some(OutputFormat::Iife),
+        // Parsed again into every new context: minified, a context builds as
+        // fast as with Bun's unminified bundle did and idles ~10% smaller.
+        // keep_names: classes and functions keep their `name` (site code and
+        // packages check `x.constructor.name`).
+        minify: Some(RawMinifyOptions::Bool(true)),
+        keep_names: Some(true),
         code_splitting: Some(CodeSplittingMode::Bool(false)),
         define: defines(&[("process.env.NODE_ENV", "\"production\"")]),
         ..Default::default()
