@@ -214,6 +214,9 @@ describe("return shapes", () => {
       response: `export default () => new Response("made", { status: 201, headers: { "x-a": "1" } });`,
       "response-json": `export default () => new Response(JSON.stringify({ r: 1 }), { headers: { "content-type": "application/json" } });`,
       "response-bytes": `export default () => new Response(new Uint8Array([104, 105]));`,
+      "descriptor-cookies": `export default () => ({ headers: { "set-cookie": ["a=1", "b=2"] }, body: "c" });`,
+      "descriptor-cookie-pairs": `export default () => ({ headers: [["Set-Cookie", "a=1"], ["set-cookie", "b=2"]], body: "c" });`,
+      "json-cookies": `export default (req, ctx) => { const headers = new Headers(); headers.append("set-cookie", "a=1"); headers.append("set-cookie", "b=2"); return ctx.json(1, { headers }); };`,
       "response-cookies": `export default () => { const h = new Headers(); h.append("set-cookie", "a=1"); h.append("set-cookie", "b=2"); return new Response("c", { headers: h }); };`,
       "response-empty": `export default () => new Response(null, { status: 204 });`,
       "status-999": `export default () => ({ status: 999, body: "x" });`,
@@ -230,9 +233,8 @@ describe("return shapes", () => {
     const init = await ret("json-init");
     expect(init).toMatchObject({ status: 201, ct: "application/json", body: "[1]" });
     expect(init.headers.get("x-a")).toBe("1");
-    // QUIRK: a differently-cased "Content-Type" in init.headers doesn't replace the
-    // default "content-type" key; both end up in the response, comma-joined.
-    expect(await ret("json-ct")).toMatchObject({ status: 418, ct: "application/json, application/vnd.x+json", body: '{"ok":1}' });
+    // Header names are case-insensitive: a given Content-Type replaces the default.
+    expect(await ret("json-ct")).toMatchObject({ status: 418, ct: "application/vnd.x+json", body: '{"ok":1}' });
   });
 
   test("ctx.text and ctx.html", async () => {
@@ -261,12 +263,12 @@ describe("return shapes", () => {
     expect(d).toMatchObject({ status: 203, ct: "text/plain; charset=utf-8", body: "raw" });
     expect(d.headers.get("x-b")).toBe("2");
     expect(d.headers.get("cache-control")).toBe("max-age=60");
-    // QUIRK: a non-string body is JSON-encoded but keeps the text/plain default.
-    expect(await ret("descriptor-obj")).toMatchObject({ status: 200, ct: "text/plain; charset=utf-8", body: '{"a":1}' });
-    expect(await ret("descriptor-num")).toMatchObject({ ct: "text/plain; charset=utf-8", body: "5" });
-    expect(await ret("descriptor-null")).toMatchObject({ ct: "text/plain; charset=utf-8", body: "null" });
-    // QUIRK: body: undefined is dropped by the JSON round-trip, so the object is a bare value.
-    expect(await ret("descriptor-undef")).toMatchObject({ status: 200, ct: "application/json", body: '{"status":202}' });
+    // A non-string body is sent as JSON and labelled so.
+    expect(await ret("descriptor-obj")).toMatchObject({ status: 200, ct: "application/json", body: '{"a":1}' });
+    expect(await ret("descriptor-num")).toMatchObject({ ct: "application/json", body: "5" });
+    // A null or undefined body is an empty one, with no default content-type.
+    expect(await ret("descriptor-null")).toMatchObject({ status: 200, ct: null, body: "" });
+    expect(await ret("descriptor-undef")).toMatchObject({ status: 202, ct: null, body: "" });
   });
 
   test("a descriptor's set-cookie is sent alongside the identity cookie", async () => {
@@ -285,31 +287,39 @@ describe("return shapes", () => {
     const bytes = await ret("response-bytes");
     expect(bytes.body).toBe("hi");
     expect(bytes.ct).toBe("text/plain; charset=utf-8"); // no content-type -> descriptor default
-    // QUIRK: a 204 Response is re-emitted with a body of "" and status 204.
     const empty = await call("/ret/response-empty");
     expect(empty.status).toBe(204);
     expect(await empty.text()).toBe("");
   });
 
-  test("multiple Set-Cookie headers on a returned Response are comma-joined", async () => {
-    // QUIRK: headers.forEach joins them into one "a=1, b=2" header.
-    const r = await call("/ret/response-cookies");
-    expect(r.headers.getSetCookie()[0]).toBe("a=1, b=2");
+  test("every Set-Cookie is sent separately", async () => {
+    const mine = (r: Response) => r.headers.getSetCookie().filter((c) => !c.startsWith("sp_uid="));
+    for (const name of ["response-cookies", "descriptor-cookies", "descriptor-cookie-pairs", "json-cookies"]) {
+      expect([name, mine(await call(`/ret/${name}`))]).toEqual([name, ["a=1", "b=2"]]);
+    }
   });
 
-  test("an out-of-range status is a 500", async () => {
-    // QUIRK: Bun's Response constructor throws a RangeError; Bun answers with its error page.
+  test("an invalid status is a 500 that says why, logged for the site", async () => {
     const r = await srv.raw(s.name, "GET", "/__fn/ret/status-999");
     expect(r.status).toBe(500);
-    expect(JSON.parse(r.text)).toEqual({ error: "internal error" });
+    expect(r.headers["content-type"]).toBe("application/json");
+    const error = "invalid response status 999: must be an integer from 200 to 599";
+    expect(JSON.parse(r.text)).toEqual({ error });
     // A new visitor's cookie is set on error responses too.
     expect(r.setCookies.length).toBe(1);
+    const db = new Database(srv.sitePath(s.name, "data", "db.sqlite"), { readonly: true });
+    try {
+      const rows = db.query("SELECT source, level, message FROM logs WHERE message = ?").all(error);
+      expect(rows).toEqual([{ source: "server/ret/status-999.js", level: "error", message: error }]);
+    } finally {
+      db.close();
+    }
   });
 
-  test("descriptor statuses are converted like new Response's init.status", async () => {
+  test("descriptor statuses must be integers from 200 to 599", async () => {
     const cases: Array<[unknown, number]> = [
-      ["201", 201], [201.9, 201], ["0x12C", 300], [[404], 404], [null, 200], [599.99, 599],
-      [0, 500], [100, 500], [199, 500], [600, 500], [65737, 500], [-1, 500], [true, 500], ["abc", 500], [{}, 500],
+      [201, 201], [599, 599], [null, 200],
+      ["201", 500], [201.9, 500], [[404], 500], [0, 500], [100, 500], [199, 500], [600, 500], [-1, 500], [true, 500], [{}, 500],
     ];
     for (const [i, [status]] of cases.entries()) {
       await up(`server/st/${i}.js`, `export default () => ({ status: ${JSON.stringify(status)}, body: "x" });`);
@@ -333,30 +343,39 @@ describe("return shapes", () => {
     expect((await srv.raw(s.name, "GET", "/__fn/st/101")).status).toBe(500);
   });
 
-  test("descriptor header values go through String(); names and values are validated", async () => {
+  test("descriptor header values are strings or numbers; names and values are validated", async () => {
     await up(
       "server/hv/ok.js",
-      `export default () => ({ headers: { "x-n": 1.5, "x-b": true, "x-nul": null, "x-o": { a: 1 }, "x-a": [1, null, 2], "x-sp": "  pad  ", "x-e": "", "x-l": "é", "content-length": "99" }, body: "body" });`,
+      `export default () => ({ headers: { "x-n": 1.5, "x-sp": "  pad  ", "x-e": "", "x-l": "é", "X-List": ["1", 2], "Content-Type": "text/x-custom", "content-length": "99" }, body: "body" });`,
     );
     const r = await srv.raw(s.name, "GET", "/__fn/hv/ok");
     expect(r.status).toBe(200);
-    expect(r.headers).toMatchObject({ "x-n": "1.5", "x-b": "true", "x-nul": "null", "x-o": "[object Object]", "x-a": "1,,2", "x-sp": "pad", "x-e": "" });
+    expect(r.headers).toMatchObject({ "x-n": "1.5", "x-sp": "pad", "x-e": "", "x-list": "1, 2", "content-type": "text/x-custom" });
+    expect(r.rawHeaderNames.filter((n) => n.toLowerCase() === "content-type").length).toBe(1);
     expect(r.body.equals(Buffer.from("body"))).toBe(true);
     expect(r.headers["content-length"]).toBe("4"); // the server's own framing wins
-    const raw = r.rawHeaderNames.map((n) => n.toLowerCase());
-    expect(raw).toContain("x-l");
-    for (const [i, headers] of [`{ "bad name": "v" }`, `{ "": "v" }`, `{ "x-v": "a\\nb" }`, `{ "x-v": "a\\u0000b" }`, `{ "x-v": "€" }`].entries()) {
+    expect(Buffer.from(r.headers["x-l"]!, "latin1").toString("utf8")).toBe("é"); // sent as UTF-8
+    const bad: Array<[string, string]> = [
+      [`{ "bad name": "v" }`, `invalid response header name "bad name"`],
+      [`{ "": "v" }`, `invalid response header name ""`],
+      [`{ "x-v": "a\\nb" }`, `invalid value for response header "x-v": "a\\nb"`],
+      [`{ "x-v": true }`, `invalid value for response header "x-v": true (must be a string or number)`],
+      [`{ "x-v": { a: 1 } }`, `invalid value for response header "x-v": {"a":1} (must be a string or number)`],
+      [`"ab"`, `invalid response headers "ab": must be an object or a list of [name, value] pairs`],
+      [`[["x"]]`, `invalid response header ["x"]: must be a [name, value] pair`],
+    ];
+    for (const [i, [headers, error]] of bad.entries()) {
       await up(`server/hv/bad${i}.js`, `export default () => ({ headers: ${headers}, body: "x" });`);
       const b = await srv.raw(s.name, "GET", `/__fn/hv/bad${i}`);
-      expect([i, b.status, b.text]).toEqual([i, 500, '{"error":"internal error"}']);
+      expect([i, b.status, JSON.parse(b.text)]).toEqual([i, 500, { error }]);
     }
   });
 
-  test("string and array headers spread by index", async () => {
-    await up("server/hv/str.js", `export default () => ({ headers: "ab", body: "x" });`);
-    await up("server/hv/arr.js", `export default () => ({ headers: ["v1", ["a", "b"]], body: "x" });`);
-    expect((await srv.raw(s.name, "GET", "/__fn/hv/str")).headers).toMatchObject({ "0": "a", "1": "b" });
-    expect((await srv.raw(s.name, "GET", "/__fn/hv/arr")).headers).toMatchObject({ "0": "v1", "1": "a,b" });
+  test("headers can be a list of [name, value] pairs", async () => {
+    await up("server/hv/pairs.js", `export default () => ({ headers: [["X-A", "1"], ["x-a", "2"], ["content-type", "text/csv"]], body: "a,b" });`);
+    const r = await srv.raw(s.name, "GET", "/__fn/hv/pairs");
+    expect(r.status).toBe(200);
+    expect(r.headers).toMatchObject({ "x-a": "1, 2", "content-type": "text/csv" });
   });
 
   test("HEAD keeps the descriptor's content-type and length", async () => {

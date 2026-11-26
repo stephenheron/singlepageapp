@@ -162,6 +162,23 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
     (see "Secrets" below). Absent keys are `undefined`. Backend-only — never
     exposed to the browser.
 
+What the handler returns becomes the response:
+
+- `ctx.json(...)`, `ctx.text(...)`, `ctx.html(...)`, a `Response`, or your own
+  `{ status, headers, body }` object. `status` must be an integer from 200 to
+  599 (default 200). `headers` is an object, a list of `[name, value]` pairs or
+  a `Headers`; values are strings or numbers. Header names are
+  case-insensitive, so a `Content-Type` you give replaces the default. To send
+  several cookies, give a list: `{ "set-cookie": ["a=1", "b=2"] }` (each is
+  sent as its own header).
+- In your own object, a string `body` is sent as `text/plain; charset=utf-8`,
+  any other value as JSON with `application/json`, and `null`/`undefined` as
+  an empty body (unless you set `Content-Type`).
+- Anything else (a plain object without `body`, an array, a string, a number)
+  is sent as JSON.
+- An invalid status or header is a 500 with `{"error": "..."}` saying what's
+  wrong, and the same message appears in the site's logs.
+
 `singlepage watch` **bundles** each `server/` and `cron/` file before uploading
 it, so server code can use npm packages, shared code from anywhere in the
 project, and TypeScript:

@@ -24,27 +24,27 @@ async fn return_shapes_are_the_json_of_the_value() {
         (
             "json",
             "export default (req, ctx) => ctx.json({ a: 1 });",
-            json!({ "status": 200, "headers": { "content-type": "application/json" }, "body": "{\"a\":1}" }),
+            json!({ "headers": [["content-type", "application/json"]], "body": "{\"a\":1}" }),
         ),
         (
             "json-ct",
             r#"export default (req, ctx) => ctx.json({ ok: 1 }, { status: 418, headers: { "Content-Type": "application/vnd.x+json" } });"#,
-            json!({ "status": 418, "headers": { "content-type": "application/json", "Content-Type": "application/vnd.x+json" }, "body": "{\"ok\":1}" }),
+            json!({ "status": 418, "headers": [["content-type", "application/vnd.x+json"]], "body": "{\"ok\":1}" }),
         ),
         (
             "text",
             r#"export default (req, ctx) => ctx.text("hi");"#,
-            json!({ "status": 200, "headers": { "content-type": "text/plain; charset=utf-8" }, "body": "hi" }),
+            json!({ "headers": [["content-type", "text/plain; charset=utf-8"]], "body": "hi" }),
         ),
         (
             "text-obj",
             r#"export default (req, ctx) => ctx.text({ not: "a string" });"#,
-            json!({ "status": 200, "headers": { "content-type": "text/plain; charset=utf-8" }, "body": "{\"not\":\"a string\"}" }),
+            json!({ "headers": [["content-type", "text/plain; charset=utf-8"]], "body": "{\"not\":\"a string\"}" }),
         ),
         (
             "html",
             r#"export default (req, ctx) => ctx.html("<p>x</p>", { status: 202 });"#,
-            json!({ "status": 202, "headers": { "content-type": "text/html; charset=utf-8" }, "body": "<p>x</p>" }),
+            json!({ "status": 202, "headers": [["content-type", "text/html; charset=utf-8"]], "body": "<p>x</p>" }),
         ),
         (
             "object",
@@ -64,22 +64,32 @@ async fn return_shapes_are_the_json_of_the_value() {
         (
             "descriptor-undef",
             "export default () => ({ status: 202, body: undefined });",
-            json!({ "status": 202 }),
+            json!({ "status": 202, "body": null }),
         ),
         (
             "response-bytes",
             "export default () => new Response(new Uint8Array([104, 105]));",
-            json!({ "status": 200, "headers": {}, "body": "hi" }),
+            json!({ "status": 200, "headers": [], "body": "hi" }),
         ),
         (
             "response-cookies",
             r#"export default () => { const h = new Headers(); h.append("set-cookie", "a=1"); h.append("set-cookie", "b=2"); return new Response("c", { headers: h }); };"#,
-            json!({ "status": 200, "headers": { "content-type": "text/plain;charset=UTF-8", "set-cookie": "a=1, b=2" }, "body": "c" }),
+            json!({ "status": 200, "headers": [["set-cookie", "a=1"], ["set-cookie", "b=2"], ["content-type", "text/plain;charset=UTF-8"]], "body": "c" }),
         ),
         (
             "response-empty",
             "export default () => new Response(null, { status: 204 });",
-            json!({ "status": 204, "headers": {}, "body": "" }),
+            json!({ "status": 204, "headers": [], "body": "" }),
+        ),
+        (
+            "headers-object",
+            r#"export default () => { const h = new Headers({ "x-a": "1" }); h.append("Set-Cookie", "a=1"); h.append("set-cookie", "b=2"); return { headers: h, body: "c" }; };"#,
+            json!({ "headers": [["x-a", "1"], ["set-cookie", "a=1"], ["set-cookie", "b=2"]], "body": "c" }),
+        ),
+        (
+            "json-cookies",
+            r#"export default (req, ctx) => ctx.json(1, { headers: [["set-cookie", "a=1"], ["set-cookie", "b=2"]] });"#,
+            json!({ "headers": [["set-cookie", "a=1"], ["set-cookie", "b=2"], ["content-type", "application/json"]], "body": "1" }),
         ),
         (
             "status-999",
@@ -541,41 +551,48 @@ async fn concurrent_calls_each_get_their_own_result_and_overlap() {
     );
 }
 
+/// Calls hold their context until the test releases them, so the cap is
+/// observed directly rather than inferred from timing: however slowly
+/// contexts are built, exactly 8 calls start and the other 4 wait.
 #[tokio::test(flavor = "multi_thread")]
 async fn at_most_8_calls_to_one_handler_run_at_once() {
+    use singlepage_sandbox::SandboxHost;
     let env = Env::new();
     env.write(
         "server/slot.js",
         r#"export default async (req, ctx) => {
-        const active = (ctx.kv.get("active") || 0) + 1;
-        ctx.kv.set("active", active);
-        ctx.kv.set("max", Math.max(ctx.kv.get("max") || 0, active));
-        await new Promise((r) => setTimeout(r, 400));
-        ctx.kv.set("active", ctx.kv.get("active") - 1);
+        ctx.kv.set("started:" + req.query.n, true);
+        while (!ctx.kv.get("release")) await new Promise((r) => setTimeout(r, 5));
         return Number(req.query.n);
       };"#,
     );
-    let rs =
-        join_all((0..12).map(|i| env.run("server/slot.js", json!({ "query": { "n": i } }), 5000)))
-            .await;
+    let started = || {
+        env.host
+            .kv_keys(SITE)
+            .unwrap()
+            .iter()
+            .filter(|k| k.starts_with("started:"))
+            .count()
+    };
+    let calls =
+        join_all((0..12).map(|i| env.run("server/slot.js", json!({ "query": { "n": i } }), 30_000)));
+    let check = async {
+        let t0 = Instant::now();
+        while started() < 8 && t0.elapsed() < Duration::from_secs(20) {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        // Give any call over the cap time to start, then look again.
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let seen = (started(), env.sb.pool_snapshot(SITE, "server/slot.js").unwrap().live);
+        env.host.kv_set(SITE, "release", "true", None).unwrap();
+        seen
+    };
+    let (rs, seen) = tokio::join!(calls, check);
+    assert_eq!(seen, (8, 8), "(calls started, live contexts) while held");
     let mut ns: Vec<i64> = rs.iter().map(|r| json(r).as_i64().unwrap()).collect();
     ns.sort();
     assert_eq!(ns, (0..12).collect::<Vec<_>>());
-    // With real threads, concurrent read-modify-write of "active" can race, so
-    // the cap is checked on the pool itself as well as through KV.
-    assert!(
-        env.host
-            .kv_entry(SITE, "max")
-            .unwrap()
-            .0
-            .parse::<i64>()
-            .unwrap()
-            <= 8
-    );
-    assert_eq!(
-        env.sb.pool_snapshot(SITE, "server/slot.js").unwrap().live,
-        8
-    );
+    assert_eq!(started(), 12);
 }
 
 #[tokio::test(flavor = "multi_thread")]

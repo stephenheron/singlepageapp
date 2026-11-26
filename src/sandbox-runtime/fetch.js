@@ -28,12 +28,40 @@ for (const proto of [Request.prototype, Response.prototype]) {
   proto.blob = () => Promise.reject(new TypeError("Blob isn't supported in server code; use arrayBuffer() or text()"));
 }
 
-// Set-Cookie can't be comma-joined, so responses from the host keep the list.
-Headers.prototype.getSetCookie = function () {
-  if (this._setCookie) return [...this._setCookie];
-  const v = this.get("set-cookie");
-  return v === null ? [] : [v];
-};
+// Set-Cookie can't be comma-joined: keep each value, as the Fetch standard
+// does. `get` still returns the joined text; `getSetCookie` and iteration
+// (forEach, entries, spreading, copying into another Headers) give each value
+// separately.
+{
+  const proto = Headers.prototype;
+  const { append, set } = proto;
+  const del = proto.delete;
+  const isSetCookie = (name) => String(name).toLowerCase() === "set-cookie";
+  proto.append = function (name, value) {
+    append.call(this, name, value);
+    if (isSetCookie(name)) (this._setCookie || (this._setCookie = [])).push(String(value));
+  };
+  proto.set = function (name, value) {
+    set.call(this, name, value);
+    if (isSetCookie(name)) this._setCookie = [String(value)];
+  };
+  proto.delete = function (name) {
+    del.call(this, name);
+    if (isSetCookie(name)) this._setCookie = [];
+  };
+  proto.getSetCookie = function () {
+    return this._setCookie ? [...this._setCookie] : [];
+  };
+  proto.forEach = function (callback, thisArg) {
+    for (const name of Object.keys(this.map)) {
+      if (name === "set-cookie" && this._setCookie) {
+        for (const v of this._setCookie) callback.call(thisArg, v, name, this);
+      } else {
+        callback.call(thisArg, this.map[name], name, this);
+      }
+    }
+  };
+}
 
 Object.defineProperty(Response.prototype, "body", { get: () => null, configurable: true }); // no streams here
 
@@ -80,7 +108,6 @@ async function fetch(input, init = {}) {
   }
   // whatwg-fetch adds a text/plain content-type for string bodies; keep the server's.
   if (!raw.headers.some(([k]) => k === "content-type")) res.headers.delete("content-type");
-  res.headers._setCookie = raw.headers.filter(([k]) => k === "set-cookie").map(([, v]) => v);
   res.redirected = !!raw.redirected;
   res.type = "basic";
   return res;

@@ -462,7 +462,9 @@ async fn stress_interrupts_timeouts_and_teardown() {
 
 #[tokio::test(flavor = "multi_thread")]
 async fn idle_contexts_expire_after_the_ttl() {
-    let env = Env::with(|c| c.idle_ttl = Some(Duration::from_millis(150)));
+    // The TTL is well above the gaps between calls below, so a loaded machine
+    // doesn't expire a context the test expects to be reused.
+    let env = Env::with(|c| c.idle_ttl = Some(Duration::from_millis(600)));
     // Module state shows whether a call reused the context.
     env.write("server/n.js", "let n = 0; export default () => ++n;");
     assert_eq!(env.ok("server/n.js", json!({})).await, 1);

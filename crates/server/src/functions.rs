@@ -1,25 +1,18 @@
-//! Server functions, `/__fn[/...]` (`src/server.ts`): a request to
-//! `/__fn/<rest>` runs the default export of `sites/<site>/server/<rest>.js` in
-//! the sandbox with a plain, pre-marshalled request object, and turns what it
-//! returns into the response.
+//! Server functions, `/__fn[/...]`: a request to `/__fn/<rest>` runs the
+//! default export of `sites/<site>/server/<rest>.js` in the sandbox with a
+//! plain request object, and turns what it returns into the response.
 //!
-//! Deliberate differences from the Bun server, all on paths no working site
-//! uses:
-//! - `/__fn` paths that normalise outside `server/` (e.g. `/__fn/..%2fcron%2fjob`,
-//!   which Bun runs as `cron/job.js`) are a 404, and a NUL in the path is a 404
-//!   rather than Bun's 500; malformed percent-encoding is a
-//!   `400 {"error":"malformed percent-encoding in path"}` rather than Bun's
-//!   500 error page. (See [`singlepage_sandbox::fn_relpath`].)
-//! - A descriptor status of 101 is a 500 (Bun sends a bare `101 Switching
-//!   protocols` that isn't one), and a header value containing a control
-//!   character other than tab (DEL, `\x01`, ...) is a 500 (Bun sends the raw
-//!   byte; hyper refuses to).
+//! Paths that normalise outside `server/` and paths containing a NUL are a
+//! 404; malformed percent-encoding is a 400 (see
+//! [`singlepage_sandbox::fn_relpath`]).
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
 use singlepage_sandbox::{FnPathError, RunOptions, RunResult, fn_relpath};
+use serde_json::value::RawValue;
 use url::Url;
 
 use crate::http::{self, Res};
@@ -65,25 +58,38 @@ pub async fn handle_fn(
         .sandbox()
         .run_module(site, &relpath, &request, opts)
         .await;
-    response_for(result)
+    response_for(state, site, &relpath, result)
 }
 
-/// The response for a finished run (the tail of `handleServer`).
-pub fn response_for(result: RunResult) -> Res {
+/// The response for a finished run. A handler result that can't be turned
+/// into a response (an invalid status or header) is a 500 whose message says
+/// why; it is also written to the site's logs under `source`.
+pub fn response_for(state: &AppState, site: &str, source: &str, result: RunResult) -> Res {
     match result {
-        RunResult::Ok(json) => to_response(&json),
-        RunResult::NotFound => not_found(),
-        RunResult::Timeout(msg) => error_json(StatusCode::GATEWAY_TIMEOUT, &msg),
-        RunResult::Error(msg) => error_json(StatusCode::INTERNAL_SERVER_ERROR, &msg),
+        RunResult::Ok(json) => match to_response(&json) {
+            Ok(res) => res,
+            Err(why) => {
+                if let Err(e) = state.storage().append_log(site, source, "error", &why) {
+                    eprintln!("log append failed for {site}: {e}");
+                }
+                http::error(StatusCode::INTERNAL_SERVER_ERROR, &why)
+            }
+        },
+        other => run_error(other),
+    }
+}
+
+/// The response for a run that produced no result.
+fn run_error(result: RunResult) -> Res {
+    match result {
+        RunResult::Ok(_) | RunResult::NotFound => not_found(),
+        RunResult::Timeout(msg) => http::error(StatusCode::GATEWAY_TIMEOUT, &msg),
+        RunResult::Error(msg) => http::error(StatusCode::INTERNAL_SERVER_ERROR, &msg),
     }
 }
 
 fn not_found() -> Res {
     http::error(StatusCode::NOT_FOUND, "not found")
-}
-
-fn error_json(status: StatusCode, msg: &str) -> Res {
-    http::error(status, msg)
 }
 
 /// The body as `req.text()` gives it (UTF-8, BOM dropped, invalid sequences
@@ -156,80 +162,72 @@ pub fn marshal_request(method: &Method, url: &Url, headers: &HeaderMap, body: St
     .stringify()
 }
 
-/// `toResponse`: the handler's return value (as JSON text) to a response.
-///
-/// An object with a `body` key is a `{ status?, headers?, body }` descriptor
-/// (also what `ctx.json` / `ctx.text` / `ctx.html` and a returned `Response`
-/// produce): `headers` is spread over a `text/plain; charset=utf-8` default
-/// and a non-string body is JSON-encoded. Anything else is sent as JSON.
-/// Where `new Response(...)` would throw (a status outside 200-599, a header
-/// that isn't a valid name/value pair), the answer is Bun's 500 error page.
-pub fn to_response(json: &str) -> Res {
-    let Some(value) = JsonValue::parse(json) else {
-        return http::internal_error(&format!("handler result is not JSON: {json}"));
-    };
-    let Some(body) = value.get("body") else {
-        // Bare value -> JSON (the sandbox already serialised it).
-        return http::json(StatusCode::OK, value.stringify());
-    };
-    match descriptor_response(&value, body) {
-        Ok(res) => res,
-        Err(why) => http::internal_error(&why),
-    }
+const DEFAULT_TEXT_TYPE: &str = "text/plain; charset=utf-8";
+const JSON_TYPE: &str = "application/json";
+
+/// A `{ status?, headers?, body }` descriptor as the sandbox driver hands it
+/// over (from `ctx.json` / `ctx.text` / `ctx.html`, a returned `Response`, or
+/// a plain object with a `body` property).
+#[derive(serde::Deserialize)]
+struct Descriptor<'a> {
+    #[serde(default)]
+    status: Option<serde_json::Value>,
+    #[serde(default)]
+    headers: Option<serde_json::Value>,
+    #[serde(borrow)]
+    body: &'a RawValue,
 }
 
-fn descriptor_response(value: &JsonValue, body: &JsonValue) -> Result<Res, String> {
-    let status = match value.get("status") {
-        None | Some(JsonValue::Null) => StatusCode::OK,
+/// The handler's return value (as JSON text) to a response.
+///
+/// An object with a `body` property is a descriptor:
+/// - `status` is an integer from 200 to 599 (default 200);
+/// - `headers` is an object (`name: value`, or `name: [values]` for a header
+///   sent more than once) or a list of `[name, value]` pairs; values are
+///   strings or numbers; names are case-insensitive and replace the default
+///   Content-Type;
+/// - a string `body` is sent as is (default `text/plain; charset=utf-8`), any
+///   other JSON value is sent as JSON (default `application/json`), `null` is
+///   an empty body; 204, 205 and 304 never carry a body.
+///
+/// Anything else is sent unchanged as JSON. `Err` says what was invalid.
+pub fn to_response(json: &str) -> Result<Res, String> {
+    let is_descriptor = serde_json::from_str::<HashMap<String, &RawValue>>(json)
+        .is_ok_and(|fields| fields.contains_key("body"));
+    if !is_descriptor {
+        return Ok(http::json(StatusCode::OK, json.to_owned()));
+    }
+    let d: Descriptor = serde_json::from_str(json).map_err(|e| format!("invalid response: {e}"))?;
+    descriptor_response(d)
+}
+
+fn descriptor_response(d: Descriptor) -> Result<Res, String> {
+    let status = match &d.status {
+        None | Some(serde_json::Value::Null) => StatusCode::OK,
         Some(s) => response_status(s)?,
     };
-
-    // `{ "content-type": default, ...v.headers }`, then `new Headers(record)`:
-    // one append per property in JS key order, so a differently-cased
-    // `Content-Type` is joined onto the default rather than replacing it.
-    let mut record: Vec<(String, JsonValue)> = vec![(
-        "content-type".to_owned(),
-        JsonValue::String("text/plain; charset=utf-8".to_owned()),
-    )];
-    if let Some(h) = value.get("headers") {
-        for (k, v) in h.own_entries() {
-            match record.iter_mut().find(|(ek, _)| *ek == k) {
-                Some(slot) => slot.1 = v,
-                None => record.push((k, v)),
-            }
-        }
-    }
-    let record = JsonValue::Object(record).own_entries();
-
     let mut headers = HeaderMap::new();
-    for (name, v) in &record {
-        let (name, v) = header_pair(name, &v.to_js_string())?;
-        // Bun computes the framing headers itself.
+    for (name, value) in header_pairs(d.headers.as_ref())? {
+        let (name, value) = header_pair(&name, &value)?;
+        // Framing is the server's.
         if name == header::CONTENT_LENGTH || name == header::TRANSFER_ENCODING {
             continue;
         }
-        if name == header::SET_COOKIE {
-            headers.append(name, v);
-            continue;
-        }
-        // A Headers object keeps one comma-joined value per name.
-        let joined = match headers.get(&name) {
-            Some(prev) => {
-                let mut b = prev.as_bytes().to_vec();
-                b.extend_from_slice(b", ");
-                b.extend_from_slice(v.as_bytes());
-                HeaderValue::from_bytes(&b).map_err(|e| e.to_string())?
-            }
-            None => v,
-        };
-        headers.insert(name, joined);
+        headers.append(name, value);
     }
 
-    let text = match body {
-        JsonValue::String(s) => s.clone(),
-        other => other.stringify(),
+    let raw = d.body.get();
+    let (text, default_type) = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(serde_json::Value::String(s)) => (s, Some(DEFAULT_TEXT_TYPE)),
+        Ok(serde_json::Value::Null) => (String::new(), None),
+        _ => (raw.to_owned(), Some(JSON_TYPE)),
     };
-    // A null-body status sends no body (Bun drops it rather than throwing).
+    if let Some(ct) = default_type
+        && !headers.contains_key(header::CONTENT_TYPE)
+    {
+        headers.insert(header::CONTENT_TYPE, HeaderValue::from_static(ct));
+    }
+
     let null_body = matches!(status.as_u16(), 204 | 205 | 304);
     let mut res = axum::http::Response::new(if null_body {
         Body::empty()
@@ -241,40 +239,68 @@ fn descriptor_response(value: &JsonValue, body: &JsonValue) -> Result<Res, Strin
     Ok(res)
 }
 
-/// `new Response(_, { status })` from a descriptor's `status`: WebIDL
-/// `unsigned short` conversion (ToNumber, truncated) followed by Bun's range
-/// check, which accepts 200-599 (and 101, refused here: see the module docs).
-fn response_status(v: &JsonValue) -> Result<StatusCode, String> {
-    let n = v.to_number();
-    let t = n.trunc();
-    if n.is_finite() && (200.0..=599.0).contains(&t) {
-        // In range, so the cast is exact.
-        StatusCode::from_u16(t as u16).map_err(|e| e.to_string())
-    } else {
-        Err(format!(
-            "RangeError: The status provided ({}) must be 200-599",
-            v.to_js_string()
-        ))
-    }
+/// A descriptor's `status`: an integer from 200 to 599.
+fn response_status(v: &serde_json::Value) -> Result<StatusCode, String> {
+    v.as_u64()
+        .filter(|n| (200..=599).contains(n))
+        .and_then(|n| u16::try_from(n).ok())
+        .and_then(|n| StatusCode::from_u16(n).ok())
+        .ok_or_else(|| format!("invalid response status {v}: must be an integer from 200 to 599"))
 }
 
-/// One `Headers#append(name, value)`: the value must be a ByteString (every
-/// character U+00FF or below, sent as that byte) and is trimmed of HTTP
-/// whitespace; the name must be a token.
-fn header_pair(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), String> {
-    let invalid = || format!("TypeError: invalid header {name:?}: {value:?}");
-    let mut bytes = Vec::with_capacity(value.len());
-    for c in value.chars() {
-        bytes.push(u8::try_from(u32::from(c)).map_err(|_| invalid())?);
+/// A descriptor's `headers` as `(name, value)` pairs, in order.
+fn header_pairs(headers: Option<&serde_json::Value>) -> Result<Vec<(String, String)>, String> {
+    use serde_json::Value;
+    let scalar = |name: &str, v: &Value| match v {
+        Value::String(s) => Ok(s.clone()),
+        Value::Number(n) => Ok(n.to_string()),
+        other => Err(format!(
+            "invalid value for response header {name:?}: {other} (must be a string or number)"
+        )),
+    };
+    let mut out = Vec::new();
+    match headers {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(map)) => {
+            for (name, v) in map {
+                match v {
+                    Value::Array(items) => {
+                        for item in items {
+                            out.push((name.clone(), scalar(name, item)?));
+                        }
+                    }
+                    v => out.push((name.clone(), scalar(name, v)?)),
+                }
+            }
+        }
+        Some(Value::Array(pairs)) => {
+            for pair in pairs {
+                match pair.as_array().map(Vec::as_slice) {
+                    Some([Value::String(name), v]) => out.push((name.clone(), scalar(name, v)?)),
+                    _ => {
+                        return Err(format!(
+                            "invalid response header {pair}: must be a [name, value] pair"
+                        ));
+                    }
+                }
+            }
+        }
+        Some(other) => {
+            return Err(format!(
+                "invalid response headers {other}: must be an object or a list of [name, value] pairs"
+            ));
+        }
     }
-    let is_ws = |b: &u8| matches!(b, b'\t' | b'\n' | b'\r' | b' ');
-    let start = bytes.iter().position(|b| !is_ws(b)).unwrap_or(bytes.len());
-    let end = bytes
-        .iter()
-        .rposition(|b| !is_ws(b))
-        .map_or(start, |i| i + 1);
-    let name = HeaderName::from_bytes(name.as_bytes()).map_err(|_| invalid())?;
-    let value = HeaderValue::from_bytes(&bytes[start..end]).map_err(|_| invalid())?;
+    Ok(out)
+}
+
+/// One header: the name must be an HTTP token, the value (trimmed of spaces
+/// and tabs) must not contain control characters.
+fn header_pair(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), String> {
+    let name = HeaderName::from_bytes(name.as_bytes())
+        .map_err(|_| format!("invalid response header name {name:?}"))?;
+    let value = HeaderValue::from_bytes(value.trim_matches([' ', '\t']).as_bytes())
+        .map_err(|_| format!("invalid value for response header {:?}: {value:?}", name.as_str()))?;
     Ok((name, value))
 }
 
@@ -306,28 +332,31 @@ mod tests {
             .collect()
     }
 
+    fn ok(json: &str) -> Res {
+        to_response(json).unwrap_or_else(|e| panic!("{json}: {e}"))
+    }
+
     #[tokio::test]
-    async fn bare_values_are_json() {
-        for (json, body) in [
-            (r#"{"a":[1,"two"]}"#, r#"{"a":[1,"two"]}"#),
-            (r#""hello""#, r#""hello""#),
-            ("42", "42"),
-            ("false", "false"),
-            ("null", "null"),
-            (r#"["body"]"#, r#"["body"]"#),
-            // body: undefined was dropped by the JSON round trip.
-            (r#"{"status":202}"#, r#"{"status":202}"#),
+    async fn bare_values_are_sent_unchanged_as_json() {
+        for json in [
+            r#"{"b":[1,"two"],"a":1.50}"#,
+            r#""hello""#,
+            "42",
+            "false",
+            "null",
+            r#"["body"]"#,
+            r#"{"status":202}"#,
         ] {
-            let (status, h, b) = parts(to_response(json)).await;
+            let (status, h, b) = parts(ok(json)).await;
             assert_eq!(status, 200, "{json}");
             assert_eq!(header(&h, "content-type"), ["application/json"], "{json}");
-            assert_eq!(b, body, "{json}");
+            assert_eq!(b, json);
         }
     }
 
     #[tokio::test]
-    async fn descriptors() {
-        let (s, h, b) = parts(to_response(
+    async fn descriptor_bodies_and_default_types() {
+        let (s, h, b) = parts(ok(
             r#"{"status":203,"headers":{"x-b":"2","cache-control":"max-age=60"},"body":"raw"}"#,
         ))
         .await;
@@ -336,65 +365,51 @@ mod tests {
         assert_eq!(header(&h, "x-b"), ["2"]);
         assert_eq!(header(&h, "cache-control"), ["max-age=60"]);
 
+        // Non-string bodies are JSON, sent as the handler serialised them.
         for (json, body) in [
-            (r#"{"body":{"a":1}}"#, r#"{"a":1}"#),
+            (r#"{"body":{"b":1,"a":2}}"#, r#"{"b":1,"a":2}"#),
             (r#"{"body":5}"#, "5"),
-            (r#"{"body":null}"#, "null"),
-            (r#"{"body":1e21}"#, "1e+21"),
             (r#"{"body":[1,"a"]}"#, r#"[1,"a"]"#),
+            (r#"{"body":true}"#, "true"),
         ] {
-            let (s, h, b) = parts(to_response(json)).await;
+            let (s, h, b) = parts(ok(json)).await;
             assert_eq!(s, 200);
-            assert_eq!(header(&h, "content-type"), ["text/plain; charset=utf-8"]);
+            assert_eq!(header(&h, "content-type"), ["application/json"], "{json}");
             assert_eq!(b, body, "{json}");
         }
+        // A null body is empty and has no default type.
+        let (s, h, b) = parts(ok(r#"{"status":201,"body":null}"#)).await;
+        assert_eq!((s, b.as_str()), (201, ""));
+        assert!(header(&h, "content-type").is_empty());
     }
 
     #[tokio::test]
-    async fn descriptor_headers_follow_the_spread_and_headers_rules() {
-        // Differently-cased names join onto the default; set-cookie stays separate.
-        let (_, h, _) = parts(to_response(
-            r#"{"headers":{"Content-Type":"a/b","X-A":"1","x-a":"2","Set-Cookie":"a=1","set-cookie":"b=2"},"body":"x"}"#,
-        ))
-        .await;
-        assert_eq!(
-            header(&h, "content-type"),
-            ["text/plain; charset=utf-8, a/b"]
-        );
-        assert_eq!(header(&h, "x-a"), ["1, 2"]);
-        assert_eq!(header(&h, "set-cookie"), ["a=1", "b=2"]);
-        // The exact key replaces the default; values go through String().
-        let (_, h, _) = parts(to_response(
-            r#"{"headers":{"content-type":"a/b","x-n":1.5,"x-b":true,"x-nul":null,"x-o":{"a":1},"x-a":[1,null,2],"x-sp":"  pad  ","x-e":"","x-u":"é"},"body":"x"}"#,
+    async fn descriptor_headers() {
+        // Names are case-insensitive: a user Content-Type replaces the default.
+        let (_, h, _) = parts(ok(
+            r#"{"headers":{"Content-Type":"a/b","X-N":1.5,"x-sp":"  pad  ","x-e":"","x-u":"é"},"body":{"a":1}}"#,
         ))
         .await;
         assert_eq!(header(&h, "content-type"), ["a/b"]);
-        for (k, v) in [
-            ("x-n", "1.5"),
-            ("x-b", "true"),
-            ("x-nul", "null"),
-            ("x-o", "[object Object]"),
-            ("x-a", "1,,2"),
-            ("x-sp", "pad"),
-            ("x-e", ""),
-        ] {
-            assert_eq!(header(&h, k), [v], "{k}");
-        }
-        // Latin-1 characters go out as single bytes.
-        let res = to_response(r#"{"headers":{"x-u":"é"},"body":"x"}"#);
-        assert_eq!(res.headers()["x-u"].as_bytes(), [0xE9]);
-        // Strings and arrays spread by index; other primitives add nothing.
-        let (_, h, _) = parts(to_response(r#"{"headers":"ab","body":"x"}"#)).await;
-        assert_eq!((header(&h, "0"), header(&h, "1")), (vec!["a"], vec!["b"]));
-        let (_, h, _) = parts(to_response(r#"{"headers":["v1",["a","b"]],"body":"x"}"#)).await;
-        assert_eq!(
-            (header(&h, "0"), header(&h, "1")),
-            (vec!["v1"], vec!["a,b"])
-        );
-        let (_, h, _) = parts(to_response(r#"{"headers":5,"body":"x"}"#)).await;
-        assert_eq!(h.len(), 1);
+        assert_eq!(header(&h, "x-n"), ["1.5"]);
+        assert_eq!(header(&h, "x-sp"), ["pad"]);
+        assert_eq!(header(&h, "x-e"), [""]);
+        assert_eq!(header(&h, "x-u"), ["é"]);
+        // A list of values, or repeated pairs, sends the header more than once.
+        let (_, h, _) = parts(ok(
+            r#"{"headers":{"set-cookie":["a=1","b=2"],"x-a":["1",2]},"body":"x"}"#,
+        ))
+        .await;
+        assert_eq!(header(&h, "set-cookie"), ["a=1", "b=2"]);
+        assert_eq!(header(&h, "x-a"), ["1", "2"]);
+        let (_, h, _) = parts(ok(
+            r#"{"headers":[["content-type","text/html"],["Set-Cookie","a=1"],["set-cookie","b=2"]],"body":"x"}"#,
+        ))
+        .await;
+        assert_eq!(header(&h, "content-type"), ["text/html"]);
+        assert_eq!(header(&h, "set-cookie"), ["a=1", "b=2"]);
         // Framing headers are the server's.
-        let (_, h, b) = parts(to_response(
+        let (_, h, b) = parts(ok(
             r#"{"headers":{"content-length":"99","transfer-encoding":"chunked"},"body":"x"}"#,
         ))
         .await;
@@ -403,64 +418,55 @@ mod tests {
         assert!(header(&h, "transfer-encoding").is_empty());
     }
 
-    #[tokio::test]
-    async fn invalid_headers_are_500() {
-        for json in [
-            r#"{"headers":{"bad name":"v"},"body":"x"}"#,
-            r#"{"headers":{"":"v"},"body":"x"}"#,
-            r#"{"headers":{"x-v":"a\nb"},"body":"x"}"#,
-            r#"{"headers":{"x-v":"a\u0000b"},"body":"x"}"#,
-            r#"{"headers":{"x-u":"€"},"body":"x"}"#,
+    #[test]
+    fn invalid_descriptors_say_why() {
+        for (json, why) in [
+            (r#"{"headers":{"bad name":"v"},"body":"x"}"#, r#"invalid response header name "bad name""#),
+            (r#"{"headers":{"":"v"},"body":"x"}"#, r#"invalid response header name """#),
+            (r#"{"headers":{"x-v":"a\nb"},"body":"x"}"#, r#"invalid value for response header "x-v": "a\nb""#),
+            (r#"{"headers":{"x-v":"a\u0000b"},"body":"x"}"#, r#"invalid value for response header "x-v": "a\0b""#),
+            (r#"{"headers":{"x-b":true},"body":"x"}"#, r#"invalid value for response header "x-b": true (must be a string or number)"#),
+            (r#"{"headers":{"x-o":{"a":1}},"body":"x"}"#, r#"invalid value for response header "x-o": {"a":1} (must be a string or number)"#),
+            (r#"{"headers":[["x"]],"body":"x"}"#, r#"invalid response header ["x"]: must be a [name, value] pair"#),
+            (r#"{"headers":"ab","body":"x"}"#, r#"invalid response headers "ab": must be an object or a list of [name, value] pairs"#),
         ] {
-            let (s, h, b) = parts(to_response(json)).await;
-            assert_eq!(s, 500, "{json}");
-            assert_eq!(header(&h, "content-type"), ["application/json"]);
-            assert_eq!(b, r#"{"error":"internal error"}"#);
+            assert_eq!(to_response(json).err().as_deref(), Some(why), "{json}");
         }
     }
 
     #[tokio::test]
     async fn statuses() {
-        for (st, want) in [
-            (r#""201""#, 201),
-            ("201.9", 201),
-            ("200.5", 200),
-            ("599.99", 599),
-            (r#""  201 ""#, 201),
-            (r#""0x12C""#, 300),
-            (r#""2e2""#, 200),
-            ("[404]", 404),
-            ("null", 200),
-        ] {
-            let (s, _, _) = parts(to_response(&format!(r#"{{"status":{st},"body":"x"}}"#))).await;
+        for (st, want) in [("201", 201), ("599", 599), ("200", 200), ("null", 200)] {
+            let (s, _, _) = parts(ok(&format!(r#"{{"status":{st},"body":"x"}}"#))).await;
             assert_eq!(s, want, "{st}");
         }
         for st in [
-            "0", "99", "100", "101", "102", "199", "600", "65737", "1e10", "-1", "true", "false",
-            r#""abc""#, r#""""#, "[]", "{}", "999",
+            "0", "99", "100", "101", "199", "600", "999", "201.5", "-1", "true", r#""201""#, "[]",
+            "{}",
         ] {
-            let (s, _, b) = parts(to_response(&format!(r#"{{"status":{st},"body":"x"}}"#))).await;
-            assert_eq!((s, b.as_str()), (500, r#"{"error":"internal error"}"#), "{st}");
+            let err = to_response(&format!(r#"{{"status":{st},"body":"x"}}"#)).expect_err(st);
+            assert_eq!(
+                err,
+                format!("invalid response status {st}: must be an integer from 200 to 599")
+            );
         }
         // Null-body statuses drop the body.
         for st in [204, 205, 304] {
-            let (s, _, b) = parts(to_response(&format!(r#"{{"status":{st},"body":"x"}}"#))).await;
+            let (s, _, b) = parts(ok(&format!(r#"{{"status":{st},"body":"x"}}"#))).await;
             assert_eq!((s, b.as_str()), (st, ""));
         }
     }
 
     #[tokio::test]
-    async fn run_results() {
-        let (s, h, b) = parts(response_for(RunResult::NotFound)).await;
+    async fn run_errors() {
+        let (s, h, b) = parts(run_error(RunResult::NotFound)).await;
         assert_eq!((s, b.as_str()), (404, r#"{"error":"not found"}"#));
         assert_eq!(header(&h, "content-type"), ["application/json"]);
-        let (s, h, b) = parts(response_for(RunResult::Error("boom \"x\"".into()))).await;
+        let (s, h, b) = parts(run_error(RunResult::Error("boom \"x\"".into()))).await;
         assert_eq!((s, b.as_str()), (500, r#"{"error":"boom \"x\""}"#));
         assert_eq!(header(&h, "content-type"), ["application/json"]);
-        let (s, _, b) = parts(response_for(RunResult::Timeout("interrupted".into()))).await;
+        let (s, _, b) = parts(run_error(RunResult::Timeout("interrupted".into()))).await;
         assert_eq!((s, b.as_str()), (504, r#"{"error":"interrupted"}"#));
-        let (s, _, b) = parts(response_for(RunResult::Ok(r#"{"a":1}"#.into()))).await;
-        assert_eq!((s, b.as_str()), (200, r#"{"a":1}"#));
     }
 
     #[test]

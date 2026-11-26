@@ -34,8 +34,8 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 # API bodies and responses. Responses are derive(Serialize) structs so field
 # order matches the TS object literals.
 serde = { version = "1.0.229", features = ["derive"] }
-# float_roundtrip: number parsing exactly as JSON.parse (re-serialised KV frames).
-serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
+# raw_value: a function's JSON result is passed through without re-serialising.
+serde_json = { version = "1.0.154", features = ["float_roundtrip", "raw_value"] }
 # Reads request bodies frame by frame with a byte cap (KV values, uploads).
 http-body-util = "0.1.5"
 # Deploy keys: SHA-256 hashes at rest, constant-time comparison, 32 random

@@ -253,7 +253,24 @@ so a pooled context doesn't stay busy.
   (the same function as the global `fetch`) is guarded against SSRF
   (loopback/private/link-local hosts blocked, every redirect re-checked, 5 MB
   response cap); `console` output is captured as logs. `ctx.env` exposes the
-  site's secrets (below). A handler may also return a `Response`.
+  site's secrets (below).
+
+What a handler returns becomes the response:
+
+- A `Response`, or a `{ status?, headers?, body }` object (what `ctx.json`,
+  `ctx.text` and `ctx.html` build), is sent as that response. `status` must be
+  an integer from 200 to 599 (default 200). `headers` is an object
+  (`{ "x-a": "1" }`, or `{ "set-cookie": ["a=1", "b=2"] }` for a header sent
+  more than once), a list of `[name, value]` pairs, or a `Headers`; values are
+  strings or numbers, and names are case-insensitive, so a given
+  `Content-Type` replaces the default. A string `body` is sent as is
+  (default `text/plain; charset=utf-8`); any other value is sent as JSON
+  (default `application/json`); `null` or `undefined` is an empty body. Each
+  `Set-Cookie` is sent as its own header. 204, 205 and 304 never carry a body.
+- Any other value (an object without `body`, an array, a string, a number,
+  `null`) is sent as JSON with `application/json`.
+- An invalid status or header is a 500 whose `{"error": ...}` says what was
+  wrong; the same message is written to the site's logs.
 
 Cron jobs are `cron/<name>.js`, scheduled from the `cron` map in
 `singlepage.json` (`{ "<name>": "<cron expression>" }`) and run with the same

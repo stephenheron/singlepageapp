@@ -345,7 +345,7 @@ async fn a_handler_can_return_a_response() {
         .await;
     assert_eq!(
         v,
-        json!({ "status": 201, "headers": { "content-type": "text/plain;charset=UTF-8", "x-a": "1" }, "body": "made" })
+        json!({ "status": 201, "headers": [["x-a", "1"], ["content-type", "text/plain;charset=UTF-8"]], "body": "made" })
     );
 }
 
