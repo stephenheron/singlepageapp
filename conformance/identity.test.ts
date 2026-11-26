@@ -58,9 +58,9 @@ describe("sp_uid cookie", () => {
     const r = await srv.fetch(a.name, "/p.txt", https);
     expect(spUid(r)).toBeNull();
     const c = spUid(r, "__Host-sp_uid")!;
-    expect(c.attrs).toBe(`; HttpOnly; SameSite=Lax; Path=/; Max-Age=${MAX_AGE}; Secure`);
+    expect(c.attrs).toBe(`; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=${MAX_AGE}`);
     const first = await srv.fetch(a.name, "/p.txt", { headers: { "x-forwarded-proto": "https, http" } });
-    expect(spUid(first, "__Host-sp_uid")!.attrs).toEndWith("; Secure");
+    expect(spUid(first, "__Host-sp_uid")!.attrs).toContain("; Secure;");
     const plain = await srv.fetch(a.name, "/p.txt", { headers: { "x-forwarded-proto": "http" } });
     expect(spUid(plain)!.attrs).not.toContain("Secure");
 

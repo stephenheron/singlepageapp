@@ -37,6 +37,7 @@
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
 use base64::Engine;
+use cookie::{Cookie, SameSite};
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use subtle::ConstantTimeEq;
@@ -58,7 +59,7 @@ pub fn cookie_name(https: bool) -> &'static str {
 }
 /// Browsers clamp cookie lifetime to 400 days (RFC 6265bis), so that is the
 /// practical maximum.
-pub const COOKIE_MAX_AGE_SECONDS: u64 = 400 * 24 * 60 * 60;
+pub const COOKIE_MAX_AGE_SECONDS: i64 = 400 * 24 * 60 * 60;
 /// Reserved KV namespace for per-user data.
 pub const USER_KEY_PREFIX: &str = "user:";
 
@@ -91,37 +92,44 @@ pub fn verify(secret: &str, site: &str, cookie_value: &str) -> Option<String> {
     ok.then(|| uuid.to_owned())
 }
 
-/// Every `Cookie` header's pairs, joined with `"; "`.
-fn cookie_header(headers: &HeaderMap) -> Option<String> {
-    let values: Vec<&str> = headers
+/// The value of the one cookie called `name` across `headers` (the values of
+/// every `Cookie` header). `None` for no such cookie or more than one: a
+/// duplicate means another site planted one (see the module docs). Pairs the
+/// `cookie` crate can't parse (no `=`, an empty name) are skipped.
+pub fn read_cookie<'a>(
+    headers: impl IntoIterator<Item = &'a str>,
+    name: &str,
+) -> Option<&'a str> {
+    let mut values = headers
+        .into_iter()
+        .flat_map(Cookie::split_parse)
+        .filter_map(Result::ok)
+        .filter(|c| c.name() == name)
+        // Parsed from a borrowed header, so the raw value is always there.
+        .filter_map(|c| c.value_raw());
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
+}
+
+/// The values of the request's `Cookie` headers (any that aren't visible
+/// ASCII are ignored).
+fn cookie_headers(headers: &HeaderMap) -> impl Iterator<Item = &str> {
+    headers
         .get_all(header::COOKIE)
         .iter()
         .filter_map(|v| v.to_str().ok())
-        .collect();
-    (!values.is_empty()).then(|| values.join("; "))
-}
-
-/// The value (trimmed) of the one `name=value` pair whose trimmed name is
-/// `name`. `None` for no header, no such cookie, or more than one: a
-/// duplicate means another site planted one (see the module docs).
-pub fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
-    let header = header.filter(|h| !h.is_empty())?;
-    let mut values = header.split(';').filter_map(|part| {
-        let (k, v) = part.split_once('=')?;
-        (k.trim() == name).then(|| v.trim())
-    });
-    let value = values.next()?;
-    values.next().is_none().then_some(value)
 }
 
 /// The `Set-Cookie` value for a signed id. On HTTPS
 /// ([`crate::proxy::Client::https`]) it is `__Host-sp_uid` and `Secure`.
 pub fn build_set_cookie(value: &str, https: bool) -> String {
-    let name = cookie_name(https);
-    let secure = if https { "; Secure" } else { "" };
-    format!(
-        "{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE_SECONDS}{secure}"
-    )
+    Cookie::build((cookie_name(https), value))
+        .http_only(true)
+        .same_site(SameSite::Lax)
+        .secure(https)
+        .path("/")
+        .max_age(cookie::time::Duration::seconds(COOKIE_MAX_AGE_SECONDS))
+        .to_string()
 }
 
 /// A random (version 4) UUID, lowercase and hyphenated.
@@ -160,8 +168,7 @@ pub fn resolve_identity(
     site: &str,
     https: bool,
 ) -> Result<Identity, getrandom::Error> {
-    let cookies = cookie_header(headers);
-    if let Some(raw) = read_cookie(cookies.as_deref(), cookie_name(https)).filter(|v| !v.is_empty())
+    if let Some(raw) = read_cookie(cookie_headers(headers), cookie_name(https)).filter(|v| !v.is_empty())
         && let Some(id) = verify(secret, site, raw)
     {
         return Ok(Identity {
@@ -397,6 +404,9 @@ mod tests {
         assert_eq!(read_cookie(Some("a=b=c"), "a"), Some("b=c"));
         assert_eq!(read_cookie(Some(""), "sp_uid"), None);
         assert_eq!(read_cookie(None, "sp_uid"), None);
+        // Across several Cookie headers, a duplicate is still a duplicate.
+        assert_eq!(read_cookie(["a=1", "sp_uid=2"], "sp_uid"), Some("2"));
+        assert_eq!(read_cookie(["sp_uid=1", "sp_uid=2"], "sp_uid"), None);
     }
 
     #[test]
@@ -439,7 +449,7 @@ mod tests {
     fn secure_attribute_and_host_prefix() {
         assert_eq!(
             build_set_cookie("v", true),
-            "__Host-sp_uid=v; HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000; Secure"
+            "__Host-sp_uid=v; HttpOnly; SameSite=Lax; Secure; Path=/; Max-Age=34560000"
         );
         assert_eq!(
             build_set_cookie("v", false),

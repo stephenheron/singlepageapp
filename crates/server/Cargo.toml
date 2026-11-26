@@ -45,6 +45,9 @@ getrandom = "0.4.3"
 base64 = "0.23.1"
 # Identity: the `sp_uid` cookie signature is HMAC-SHA256.
 hmac = "0.13.0"
+# Identity: parsing `Cookie` headers and building the `Set-Cookie` value. No
+# features: signing is our own (bound to the site, see identity.rs).
+cookie = { version = "0.18.3", default-features = false }
 # Custom domains: A/AAAA lookups (following CNAMEs) against the configured
 # nameservers, distinguishing "no records" from a failed lookup (see domains.rs).
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
