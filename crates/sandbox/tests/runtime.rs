@@ -211,7 +211,7 @@ async fn structured_clone_queue_microtask_performance_abort_controller() {
             "perf": "number",
             "heard": "AbortError",
             "aborted": true,
-            "signalStatics": ["function", "function", "undefined"],
+            "signalStatics": ["function", "function", "function"],
             "any": [true, "why"],
             "globals": ["function", "function", "function", "function", "function", "function", "function", "function", "function", "function", "object", "object", "object"],
             "nodeEnv": true,

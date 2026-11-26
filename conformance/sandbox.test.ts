@@ -313,8 +313,7 @@ describe("web APIs", () => {
       perf: "number",
       heard: "AbortError",
       aborted: true,
-      // AbortSignal.abort() (the static) is not provided.
-      signalStatics: ["function", "function", "undefined"],
+      signalStatics: ["function", "function", "function"],
       any: [true, "why"],
       globals: ["function", "function", "function", "function", "function", "function", "function", "function", "function", "function", "object", "object", "object"],
       nodeEnv: true,

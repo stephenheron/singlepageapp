@@ -20,6 +20,6 @@ import "./url.js"; // URL / URLSearchParams (native parser)
 import "./small.js"; // structuredClone, atob/btoa, queueMicrotask
 import "./text.js"; // TextEncoder / TextDecoder (native UTF-8)
 import "./events.js"; // Event / EventTarget
-import "abortcontroller-polyfill/dist/abortcontroller-polyfill-only";
+import "./abort.js"; // AbortController / AbortSignal
 import "./formdata.js";
 import "./fetch.js"; // Headers / Request / Response (whatwg-fetch) + fetch -> host

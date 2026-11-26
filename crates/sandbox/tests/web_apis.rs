@@ -303,3 +303,56 @@ async fn event_target_dispatches_as_the_dom_standard_says() {
         "{logs:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abort_signals_follow_the_dom_standard() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = (f) => { try { return f(); } catch (e) { return e.name; } };
+    const order = [];
+    const c = new AbortController();
+    const s = c.signal;
+    s.onabort = (e) => order.push(["onabort", e.type, this === undefined]);
+    s.addEventListener("abort", (e) => order.push(["listener", e.target === s, s.aborted]));
+    const dep = AbortSignal.any([s]);
+    const dep2 = AbortSignal.any([dep, new AbortController().signal]);
+    dep.addEventListener("abort", () => order.push(["dep", dep.reason]));
+    dep2.addEventListener("abort", () => order.push(["dep2", dep2.reason]));
+    c.abort("why");
+    c.abort("again");
+    const t = AbortSignal.timeout(10);
+    const timedOut = await new Promise((r) => t.addEventListener("abort", () => r([t.reason.name, t.reason instanceof DOMException])));
+    const pre = AbortSignal.abort();
+    const custom = AbortSignal.abort(42);
+    return {
+      order, reason: s.reason, aborted: s.aborted,
+      defaultReason: [pre.reason.name, pre.reason.message, pre.reason.code, pre.aborted],
+      custom: custom.reason,
+      anyAborted: [AbortSignal.any([custom]).aborted, AbortSignal.any([custom]).reason],
+      timedOut,
+      throwIf: [err(() => pre.throwIfAborted()), err(() => new AbortController().signal.throwIfAborted()) ?? "none"],
+      throwCustom: (() => { try { custom.throwIfAborted(); } catch (e) { return e; } })(),
+      errors: [err(() => new AbortSignal()), err(() => AbortSignal.timeout(-1)), err(() => AbortSignal.timeout(Infinity)), err(() => AbortSignal.any([{}])), err(() => AbortSignal.timeout())],
+      kinds: [s instanceof EventTarget, Object.prototype.toString.call(s), Object.prototype.toString.call(c), new AbortController().signal.onabort],
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "order": [["onabort", "abort", true], ["listener", true, true], ["dep", "why"], ["dep2", "why"]],
+            "reason": "why",
+            "aborted": true,
+            "defaultReason": ["AbortError", "This operation was aborted", 20, true],
+            "custom": 42,
+            "anyAborted": [true, 42],
+            "timedOut": ["TimeoutError", true],
+            "throwIf": ["AbortError", "none"],
+            "throwCustom": 42,
+            "errors": ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError"],
+            "kinds": [true, "[object AbortSignal]", "[object AbortController]", null],
+        })
+    );
+}

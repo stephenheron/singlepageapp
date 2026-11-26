@@ -139,10 +139,7 @@ for (const [name, value] of Object.entries({ NONE, CAPTURING_PHASE, AT_TARGET, B
 
 // How addEventListener recognises an AbortSignal and runs a step when one
 // aborts (abort.js provides them).
-let signals = {
-  is: (s) => s !== null && typeof s === "object" && typeof s.aborted === "boolean",
-  onAbort: (s, step) => s.addEventListener("abort", step),
-};
+let signals = { is: () => false, onAbort: () => {} };
 export function useAbortSignals(s) {
   signals = s;
 }
