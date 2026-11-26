@@ -1,11 +1,14 @@
 //! `kv.sqlite`: the site's key/value store and its quota counters. Values
 //! are JSON texts, checked on write and kept byte for byte.
 //!
-//! The `usage` row (total UTF-8 bytes of keys plus values, and the key
-//! count) is maintained by triggers on `kv`, so it changes in the same
-//! transaction as every write and can't drift from the rows. A write is
-//! applied, the new totals are read back, and the transaction is rolled back
-//! if they exceed the quota.
+//! `usage` has one row per pool: `site` (the site's own keys) and `user`
+//! (every visitor's `user:*` keys), each with its total UTF-8 bytes of keys
+//! plus values and its key count. Separate pools mean visitors' saved
+//! data can't crowd out the site's shared data (though browsers can still
+//! create shared keys through `/__kv`). Triggers on `kv`
+//! maintain the rows, so they change in the same transaction as every write
+//! and can't drift from the data. A write is applied, the new totals are read
+//! back, and the transaction is rolled back if they exceed the quota.
 //!
 //! Visibility classes gate client access at the `/__kv` boundary and the event
 //! fan-out; backend callers see everything:
@@ -25,7 +28,7 @@ pub(super) const SCHEMA: Schema = Schema {
     file: "kv.sqlite",
     // "SPkv"
     application_id: 0x5350_6b76,
-    version: 1,
+    version: 2,
     synchronous: "FULL",
     ddl: "CREATE TABLE kv (
               key TEXT PRIMARY KEY,
@@ -34,26 +37,35 @@ pub(super) const SCHEMA: Schema = Schema {
                   CHECK (class IN ('private', 'readonly', 'readwrite')),
               updated_at INTEGER NOT NULL
           ) STRICT;
+          -- One row per pool. Keys from 'user:' up to (not including) 'user;'
+          -- are exactly those starting with 'user:'.
           CREATE TABLE usage (
-              id INTEGER PRIMARY KEY CHECK (id = 1),
+              pool TEXT PRIMARY KEY CHECK (pool IN ('site', 'user')),
               bytes INTEGER NOT NULL,
               keys INTEGER NOT NULL
           ) STRICT;
-          INSERT INTO usage (id, bytes, keys) VALUES (1, 0, 0);
+          INSERT INTO usage (pool, bytes, keys) VALUES ('site', 0, 0), ('user', 0, 0);
           CREATE TRIGGER kv_insert AFTER INSERT ON kv BEGIN
               UPDATE usage SET
                   bytes = bytes + octet_length(NEW.key) + octet_length(NEW.value),
-                  keys = keys + 1;
+                  keys = keys + 1
+              WHERE pool = iif(NEW.key >= 'user:' AND NEW.key < 'user;', 'user', 'site');
           END;
           CREATE TRIGGER kv_update AFTER UPDATE OF key, value ON kv BEGIN
               UPDATE usage SET
-                  bytes = bytes - octet_length(OLD.key) - octet_length(OLD.value)
-                              + octet_length(NEW.key) + octet_length(NEW.value);
+                  bytes = bytes - octet_length(OLD.key) - octet_length(OLD.value),
+                  keys = keys - 1
+              WHERE pool = iif(OLD.key >= 'user:' AND OLD.key < 'user;', 'user', 'site');
+              UPDATE usage SET
+                  bytes = bytes + octet_length(NEW.key) + octet_length(NEW.value),
+                  keys = keys + 1
+              WHERE pool = iif(NEW.key >= 'user:' AND NEW.key < 'user;', 'user', 'site');
           END;
           CREATE TRIGGER kv_delete AFTER DELETE ON kv BEGIN
               UPDATE usage SET
                   bytes = bytes - octet_length(OLD.key) - octet_length(OLD.value),
-                  keys = keys - 1;
+                  keys = keys - 1
+              WHERE pool = iif(OLD.key >= 'user:' AND OLD.key < 'user;', 'user', 'site');
           END;",
 };
 
@@ -230,7 +242,8 @@ impl Storage {
                     )?
                     .query_row(params![key, value, now_ms()], |r| r.get(0))?,
             };
-            check_totals(&tx, quota, is_new)?;
+            check_totals(&tx, quota, key, is_new)?;
+            check_user_bytes(&tx, quota, key)?;
             tx.commit()?;
 
             if class != KvClass::Private {
@@ -296,13 +309,12 @@ impl Storage {
     /// One user's keys (`user:<id>:*`) with the namespace stripped, sorted.
     /// A range scan on the primary key, so it doesn't read other users' rows.
     pub fn kv_user_keys(&self, site: &str, id: &str) -> Result<Vec<String>, StorageError> {
-        let prefix = format!("user:{id}:");
-        // The prefix ends in ':', so its keys sort before the same text ending in ';'.
-        let end = format!("user:{id};");
+        let prefix = format!("{USER_PREFIX}{id}:");
+        let (start, end) = user_range(&prefix);
         self.with_kv_db(site, |conn| {
             let mut stmt =
                 conn.prepare_cached("SELECT key FROM kv WHERE key >= ? AND key < ? ORDER BY key")?;
-            let rows = stmt.query_map([&prefix, &end], |r| r.get::<_, String>(0))?;
+            let rows = stmt.query_map([start, end.as_str()], |r| r.get::<_, String>(0))?;
             rows.map(|k| Ok(k?.split_off(prefix.len()))).collect()
         })
     }
@@ -325,23 +337,60 @@ fn keys(conn: &Connection, sql: &str) -> Result<Vec<String>, StorageError> {
     Ok(rows.collect::<Result<_, _>>()?)
 }
 
-/// After a write (inside its transaction): fail if the site's totals now
-/// exceed a cap. The key cap only stops new keys, so a site already over a
-/// lowered cap can still overwrite.
-fn check_totals(conn: &Connection, q: &KvQuota, is_new: bool) -> Result<(), StorageError> {
+/// After a write (inside its transaction): fail if the pool `key` belongs to
+/// (the site's own keys, or all visitors' `user:*` keys) now exceeds its
+/// caps. The key cap only stops new keys, so a pool already over a lowered
+/// cap can still overwrite.
+fn check_totals(conn: &Connection, q: &KvQuota, key: &str, is_new: bool) -> Result<(), StorageError> {
+    let user = key.starts_with(USER_PREFIX);
+    let (pool, max_bytes, max_keys) = if user {
+        ("user", q.user_pool_bytes, q.user_pool_rows)
+    } else {
+        ("site", q.bytes, q.rows)
+    };
     let (bytes, keys): (i64, i64) = conn
-        .prepare_cached("SELECT bytes, keys FROM usage")?
-        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
-    if bytes.unsigned_abs() > q.bytes {
-        return Err(StorageError::Quota(format!(
-            "site storage limit exceeded ({} bytes)",
-            q.bytes
-        )));
+        .prepare_cached("SELECT bytes, keys FROM usage WHERE pool = ?")?
+        .query_row([pool], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if bytes.unsigned_abs() > max_bytes {
+        return Err(StorageError::Quota(if user {
+            format!("storage limit for all users exceeded ({max_bytes} bytes)")
+        } else {
+            format!("site storage limit exceeded ({max_bytes} bytes)")
+        }));
     }
-    if is_new && keys.unsigned_abs() > q.rows {
+    if is_new && keys.unsigned_abs() > max_keys {
+        return Err(StorageError::Quota(if user {
+            format!("key limit for all users exceeded ({max_keys} keys)")
+        } else {
+            format!("site key limit exceeded ({max_keys} keys)")
+        }));
+    }
+    Ok(())
+}
+
+/// The `[start, end)` key range of one user's namespace: the prefix ends in
+/// `:`, so its keys sort before the same text ending in `;`.
+fn user_range(prefix: &str) -> (&str, String) {
+    (prefix, format!("{};", &prefix[..prefix.len() - 1]))
+}
+
+/// After a write to a per-user key (inside its transaction): fail if that
+/// user's keys and values now exceed the per-user byte cap.
+fn check_user_bytes(conn: &Connection, q: &KvQuota, key: &str) -> Result<(), StorageError> {
+    let Some(prefix) = user_prefix(key) else {
+        return Ok(());
+    };
+    let (start, end) = user_range(prefix);
+    let bytes: i64 = conn
+        .prepare_cached(
+            "SELECT COALESCE(SUM(octet_length(key) + octet_length(value)), 0) \
+             FROM kv WHERE key >= ? AND key < ?",
+        )?
+        .query_row([start, end.as_str()], |r| r.get(0))?;
+    if bytes.unsigned_abs() > q.user_bytes {
         return Err(StorageError::Quota(format!(
-            "site key limit exceeded ({} keys)",
-            q.rows
+            "per-user storage limit exceeded ({} bytes)",
+            q.user_bytes
         )));
     }
     Ok(())
@@ -353,11 +402,10 @@ fn check_user_keys(conn: &Connection, q: &KvQuota, key: &str) -> Result<(), Stor
     let Some(prefix) = user_prefix(key) else {
         return Ok(());
     };
-    // The prefix ends in ':', so its keys sort before the same text ending in ';'.
-    let end = format!("{};", &prefix[..prefix.len() - 1]);
+    let (start, end) = user_range(prefix);
     let n: i64 = conn
         .prepare_cached("SELECT COUNT(*) FROM kv WHERE key >= ? AND key < ?")?
-        .query_row([prefix, end.as_str()], |r| r.get(0))?;
+        .query_row([start, end.as_str()], |r| r.get(0))?;
     if n.unsigned_abs() >= q.user_keys {
         return Err(StorageError::Quota(format!(
             "per-user key limit exceeded ({} keys)",
@@ -370,10 +418,13 @@ fn check_user_keys(conn: &Connection, q: &KvQuota, key: &str) -> Result<(), Stor
 /// The `user:<id>:` prefix of a per-user key (case-sensitive; `<id>` is
 /// non-empty and has no `:`).
 fn user_prefix(key: &str) -> Option<&str> {
-    let rest = key.strip_prefix("user:")?;
+    let rest = key.strip_prefix(USER_PREFIX)?;
     let colon = rest.find(':')?;
-    (colon > 0).then(|| &key[..5 + colon + 1])
+    (colon > 0).then(|| &key[..USER_PREFIX.len() + colon + 1])
 }
+
+/// The visitors' namespace (see [`crate::identity::USER_KEY_PREFIX`]).
+const USER_PREFIX: &str = crate::identity::USER_KEY_PREFIX;
 
 #[cfg(test)]
 mod tests {

@@ -456,20 +456,27 @@ these only need setting to tune the shared-host limits.
 | --- | --- | --- |
 | `SINGLEPAGE_MAX_BODY_BYTES` | `26214400` (25 MB) | Max request body for any route; must clear your largest deploy asset. |
 
-**Per-site storage quota** (enforced on every KV write)
+**Per-site storage quota** (enforced on every KV write). A site's own keys and
+its visitors' keys (`user:*`) are separate pools, so visitors' saved data
+can't crowd out the site's shared data. Browsers can still create shared keys
+through `/__kv`, so the split doesn't stop someone filling the site pool.
+Sizes are UTF-8 bytes of keys plus values.
 
 | Var | Default | Purpose |
 | --- | --- | --- |
-| `SINGLEPAGE_MAX_SITE_KV_BYTES` | `104857600` (100 MB) | Max total KV bytes per site. |
-| `SINGLEPAGE_MAX_SITE_KV_ROWS` | `100000` | Max total KV keys per site. |
+| `SINGLEPAGE_MAX_SITE_KV_BYTES` | `104857600` (100 MB) | Max bytes of the site's own keys (everything outside `user:*`). |
+| `SINGLEPAGE_MAX_SITE_KV_ROWS` | `100000` | Max number of the site's own keys. |
+| `SINGLEPAGE_MAX_USER_POOL_KV_BYTES` | `104857600` (100 MB) | Max bytes of all visitors' keys together. |
+| `SINGLEPAGE_MAX_USER_POOL_KV_ROWS` | `100000` | Max number of all visitors' keys together. |
 | `SINGLEPAGE_MAX_USER_KV_KEYS` | `100` | Max keys per anonymous user (`user:<id>:*`). |
+| `SINGLEPAGE_MAX_USER_KV_BYTES` | `1048576` (1 MB) | Max bytes per anonymous user. |
 
 **Per-client rate limits** (token bucket on the expensive/writable routes)
 
 | Var | Default | Purpose |
 | --- | --- | --- |
-| `SINGLEPAGE_RL_FN_RPS` | `10` | Sustained requests/sec per client for `/__fn/*`. |
-| `SINGLEPAGE_RL_FN_BURST` | `30` | Burst allowance for `/__fn/*`. |
+| `SINGLEPAGE_RL_FN_RPS` | `20` | Sustained requests/sec per client for `/__fn/*`. |
+| `SINGLEPAGE_RL_FN_BURST` | `100` | Burst allowance for `/__fn/*`. |
 | `SINGLEPAGE_RL_WRITE_RPS` | `20` | Sustained requests/sec per client for `/__kv` + `/__me/kv` writes. |
 | `SINGLEPAGE_RL_WRITE_BURST` | `60` | Burst allowance for those writes. |
 
@@ -478,7 +485,7 @@ these only need setting to tune the shared-host limits.
 | Var | Default | Purpose |
 | --- | --- | --- |
 | `SINGLEPAGE_EVENTS_MAX_PER_SITE` | `1000` | Open sockets per site; further handshakes get 503. |
-| `SINGLEPAGE_EVENTS_MAX_PER_IP` | `64` | Open sockets per client address, across all sites; further handshakes get 429. |
+| `SINGLEPAGE_EVENTS_MAX_PER_IP` | `256` | Open sockets per client address, across all sites; further handshakes get 429. |
 
 **Reverse proxies** (who the client is)
 

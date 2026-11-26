@@ -293,6 +293,8 @@ describe("quotas", () => {
         SINGLEPAGE_MAX_SITE_KV_BYTES: "1000",
         SINGLEPAGE_MAX_SITE_KV_ROWS: "4",
         SINGLEPAGE_MAX_USER_KV_KEYS: "2",
+        SINGLEPAGE_MAX_USER_KV_BYTES: "200",
+        SINGLEPAGE_MAX_USER_POOL_KV_ROWS: "3",
       },
     });
   });
@@ -347,6 +349,27 @@ describe("quotas", () => {
     expect(other.status).toBe(200);
   });
 
+  test("per-user bytes under /__me/kv are capped", async () => {
+    const s = await q.createSite("q-user-bytes");
+    const me = await q.fetch(s.name, "/__me");
+    const cookie = me.headers.getSetCookie()[0]!.split(";")[0]!;
+    const mput = (k: string, body: string) => q.fetch(s.name, `/__me/kv/${k}`, { method: "PUT", body, headers: { cookie } });
+    // Stored as "user:<36-char id>:big" (45 bytes) + a 150-byte value = 195.
+    expect((await mput("big", `"${"a".repeat(148)}"`)).status).toBe(200);
+    // Another 46 bytes would make 241.
+    await expectQuota(await mput("x", "1"));
+    expect(await (await q.fetch(s.name, "/__me/kv", { headers: { cookie } })).json()).toEqual(["big"]);
+  });
+
+  test("visitors share their own pool, apart from the site's keys", async () => {
+    const s = await q.createSite("q-user-pool");
+    // Three visitors (cookie-less requests each get a new id) fill the pool of 3 keys.
+    for (let i = 0; i < 3; i++) expect((await q.fetch(s.name, "/__me/kv/k", { method: "PUT", body: "1" })).status).toBe(200);
+    await expectQuota(await q.fetch(s.name, "/__me/kv/k", { method: "PUT", body: "1" }));
+    // The site's own keys are unaffected.
+    expect((await qput(s.name, "a", "1")).status).toBe(200);
+  });
+
   test("server code hitting a quota gets an exception -> 500 with the reason", async () => {
     const s = await q.createSite("q-fn");
     await q.upload(s.name, s.deployKey, "server/fill.js", `export default (req, ctx) => { ctx.kv.set("big", "x".repeat(2000)); };`);
@@ -380,7 +403,7 @@ describe("quotas", () => {
     await qput(s.name, "c", "45");
     const db = new Database(q.sitePath(s.name, "data", "kv.sqlite"), { readonly: true });
     try {
-      expect(db.query("SELECT bytes, keys FROM usage").get()).toEqual({ bytes: 8, keys: 2 });
+      expect(db.query("SELECT bytes, keys FROM usage WHERE pool = 'site'").get()).toEqual({ bytes: 8, keys: 2 });
     } finally {
       db.close();
     }

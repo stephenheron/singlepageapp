@@ -12,7 +12,10 @@ use singlepage_server::storage::{ClientWrite, KvClass, Storage, StorageError};
 const DEFAULT_QUOTA: KvQuota = KvQuota {
     bytes: 5 * 1024 * 1024,
     rows: 10_000,
+    user_pool_bytes: 5 * 1024 * 1024,
+    user_pool_rows: 10_000,
     user_keys: 100,
+    user_bytes: 1024 * 1024,
 };
 
 #[derive(Default)]
@@ -78,13 +81,28 @@ fn pragma(db: &Path, name: &str) -> i64 {
         .expect("pragma")
 }
 
-/// The `usage` row: (bytes, keys).
-fn usage(db: &Path) -> (i64, i64) {
+/// A `usage` pool's row (`site` or `user`): (bytes, keys).
+fn usage(db: &Path, pool: &str) -> (i64, i64) {
     let c = Connection::open(db).expect("open");
-    c.query_row("SELECT bytes, keys FROM usage", [], |r| {
+    c.query_row("SELECT bytes, keys FROM usage WHERE pool = ?", [pool], |r| {
         Ok((r.get(0)?, r.get(1)?))
     })
     .expect("usage")
+}
+
+/// What a pool's `usage` row should be, summed from the rows themselves.
+fn summed(db: &Path, pool: &str) -> (i64, i64) {
+    let c = Connection::open(db).expect("open");
+    let filter = if pool == "user" { "" } else { "NOT" };
+    c.query_row(
+        &format!(
+            "SELECT COALESCE(SUM(octet_length(key) + octet_length(value)), 0), COUNT(*) \
+             FROM kv WHERE {filter} (key >= 'user:' AND key < 'user;')"
+        ),
+        [],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
+    .expect("sum")
 }
 
 #[test]
@@ -97,16 +115,17 @@ fn a_new_site_gets_two_stamped_databases() {
     let (site_db, kv_db) = (site_db(dir.path(), "s"), kv_db(dir.path(), "s"));
     assert_eq!(tables(&site_db), ["logs", "meta"]);
     assert_eq!(tables(&kv_db), ["kv", "usage"]);
-    for (db, id) in [(&site_db, 0x5350_7374), (&kv_db, 0x5350_6b76)] {
+    for (db, id, version) in [(&site_db, 0x5350_7374, 1), (&kv_db, 0x5350_6b76, 2)] {
         assert_eq!(pragma(db, "application_id"), id, "{}", db.display());
-        assert_eq!(pragma(db, "user_version"), 1, "{}", db.display());
+        assert_eq!(pragma(db, "user_version"), version, "{}", db.display());
         let c = Connection::open(db).expect("open");
         let mode: String = c
             .query_row("PRAGMA journal_mode", [], |r| r.get(0))
             .expect("mode");
         assert_eq!(mode, "wal");
     }
-    assert_eq!(usage(&kv_db), (0, 0));
+    assert_eq!(usage(&kv_db, "site"), (0, 0));
+    assert_eq!(usage(&kv_db, "user"), (0, 0));
     // Nothing else appears in data/ (WAL side files aside).
     let mut files: Vec<String> = std::fs::read_dir(dir.path().join("s/data"))
         .expect("ls")
@@ -151,7 +170,7 @@ fn data_lands_in_the_file_that_owns_it() {
         })
         .expect("kv row");
     assert_eq!(row, ("\"v\"".into(), "readonly".into()));
-    assert_eq!(usage(&kv_db(dir.path(), "s")), (4, 1));
+    assert_eq!(usage(&kv_db(dir.path(), "s"), "site"), (4, 1));
 }
 
 #[test]
@@ -171,7 +190,7 @@ fn state_survives_reopening() {
         KvQuota {
             bytes: 1000,
             rows: 3,
-            user_keys: 100,
+            ..KvQuota::UNLIMITED
         },
     );
     assert_eq!(st.kv_keys("p").expect("keys"), ["open", "secret"]);
@@ -221,11 +240,20 @@ fn refuses_files_it_does_not_know() {
     // A newer schema version.
     seed(
         "kv.sqlite",
-        "PRAGMA application_id = 0x53506b76; PRAGMA user_version = 2; CREATE TABLE kv (k);",
+        "PRAGMA application_id = 0x53506b76; PRAGMA user_version = 3; CREATE TABLE kv (k);",
     );
     assert_eq!(
         schema_error(&st),
-        "kv.sqlite: schema version 2; this server reads version 1"
+        "kv.sqlite: schema version 3; this server reads version 2"
+    );
+    // An older one (version 1 had a single usage row, before the pools).
+    seed(
+        "kv.sqlite",
+        "PRAGMA application_id = 0x53506b76; PRAGMA user_version = 1; CREATE TABLE kv (k);",
+    );
+    assert_eq!(
+        schema_error(&st),
+        "kv.sqlite: schema version 1; this server reads version 2"
     );
     // Some other database with tables but no stamp (an old single-file
     // layout copied in, say).
@@ -256,7 +284,7 @@ fn refuses_files_it_does_not_know() {
     // An empty file (a crash before the schema was written) is new.
     seed("kv.sqlite", "");
     assert_eq!(st.kv_get("v", "k").expect("get"), None);
-    assert_eq!(pragma(&data.join("kv.sqlite"), "user_version"), 1);
+    assert_eq!(pragma(&data.join("kv.sqlite"), "user_version"), 2);
 }
 
 #[test]
@@ -268,7 +296,7 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
         KvQuota {
             bytes: 1000,
             rows: 4,
-            user_keys: 2,
+            ..KvQuota::UNLIMITED
         },
     );
     let quota = |r: Result<(), StorageError>| match r {
@@ -294,21 +322,13 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
     // Removing a missing key changes nothing.
     st.kv_remove("q", "nope").expect("rm missing");
     let db = kv_db(dir.path(), "q");
-    assert_eq!(usage(&db), (1000, 2));
+    assert_eq!(usage(&db, "site"), (1000, 2));
     // A refused write changed nothing and announced nothing.
     assert_eq!(st.kv_get("q", "k4").expect("get"), None);
     assert_eq!(st.kv_get("q", "k3").expect("get"), Some(text(508)));
     assert!(!rec.take().iter().any(|e| e.contains("k4")));
     // The counters always equal the rows.
-    let c = Connection::open(&db).expect("open");
-    let (bytes, keys): (i64, i64) = c
-        .query_row(
-            "SELECT SUM(octet_length(key) + octet_length(value)), COUNT(*) FROM kv",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .expect("sum");
-    assert_eq!((bytes, keys), usage(&db));
+    assert_eq!(summed(&db, "site"), usage(&db, "site"));
 
     // Per-user keys: the cap is per user:<id>: prefix; overwrites are fine.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -316,9 +336,8 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
     let (st, _) = storage(
         dir.path(),
         KvQuota {
-            bytes: 1_000_000_000,
-            rows: 1_000_000_000,
             user_keys: 2,
+            ..KvQuota::UNLIMITED
         },
     );
     st.kv_set("u", "user:a:1", "1", Some(KvClass::Private))
@@ -490,4 +509,99 @@ fn close_site_lets_a_recreated_site_start_fresh() {
     assert_eq!(st.kv_get("p", "k").expect("get"), None);
     assert!(st.kv_keys("p").expect("keys").is_empty());
     assert_eq!(st.meta_get("p", "deploy_key_hash").expect("meta"), None);
+}
+
+#[test]
+fn visitors_and_the_site_have_separate_pools() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    site(dir.path(), "p");
+    let (st, _) = storage(
+        dir.path(),
+        KvQuota {
+            bytes: 20,
+            rows: 2,
+            user_pool_bytes: 50,
+            user_pool_rows: 3,
+            ..KvQuota::UNLIMITED
+        },
+    );
+    let quota = |r: Result<(), StorageError>| match r {
+        Err(StorageError::Quota(m)) => m,
+        other => panic!("expected a quota error, got {other:?}"),
+    };
+    // Visitors fill their pool: 3 keys of 12 bytes ("user:a:k" + "1234").
+    for id in ["a", "b", "c"] {
+        st.kv_set("p", &format!("user:{id}:k"), "1234", None)
+            .expect("user key");
+    }
+    assert_eq!(
+        quota(st.kv_set("p", "user:d:k", "1", None)),
+        "key limit for all users exceeded (3 keys)"
+    );
+    assert_eq!(
+        quota(st.kv_set("p", "user:a:k", &"9".repeat(20), None)),
+        "storage limit for all users exceeded (50 bytes)"
+    );
+    // ...and the site can still write its own keys, up to its own caps.
+    st.kv_set("p", "score", "1", None).expect("site key");
+    st.kv_set("p", "name", "\"ab\"", None).expect("site key");
+    assert_eq!(
+        quota(st.kv_set("p", "third", "1", None)),
+        "site key limit exceeded (2 keys)"
+    );
+    assert_eq!(
+        quota(st.kv_set("p", "score", &"9".repeat(20), None)),
+        "site storage limit exceeded (20 bytes)"
+    );
+    // Freeing a user key frees the user pool, not the site's.
+    st.kv_remove("p", "user:c:k").expect("rm");
+    st.kv_set("p", "user:d:k", "1", None).expect("room again");
+    quota(st.kv_set("p", "third", "1", None));
+
+    let db = kv_db(dir.path(), "p");
+    assert_eq!(usage(&db, "site"), (14, 2));
+    assert_eq!(usage(&db, "user"), (33, 3));
+    assert_eq!(summed(&db, "site"), usage(&db, "site"));
+    assert_eq!(summed(&db, "user"), usage(&db, "user"));
+}
+
+#[test]
+fn each_visitor_has_a_byte_cap() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    site(dir.path(), "b");
+    let (st, _) = storage(
+        dir.path(),
+        KvQuota {
+            user_bytes: 30,
+            ..KvQuota::UNLIMITED
+        },
+    );
+    let quota = |r: Result<(), StorageError>| match r {
+        Err(StorageError::Quota(m)) => m,
+        other => panic!("expected a quota error, got {other:?}"),
+    };
+    // "user:a:1" + 10 bytes = 18; a second key of 13 bytes would make 31.
+    st.kv_set("b", "user:a:1", &"1".repeat(10), None)
+        .expect("first");
+    assert_eq!(
+        quota(st.kv_set("b", "user:a:2", "12345", None)),
+        "per-user storage limit exceeded (30 bytes)"
+    );
+    // Growing an existing key counts too; the refused writes changed nothing.
+    quota(st.kv_set("b", "user:a:1", &"1".repeat(23), None));
+    assert_eq!(st.kv_get("b", "user:a:2").expect("get"), None);
+    assert_eq!(
+        st.kv_get("b", "user:a:1").expect("get"),
+        Some("1".repeat(10))
+    );
+    // Exactly at the cap is fine, and other users have their own.
+    st.kv_set("b", "user:a:2", "1234", None)
+        .expect("exactly 30");
+    st.kv_set("b", "user:b:1", &"1".repeat(22), None)
+        .expect("other user");
+    // Keys outside a user namespace aren't counted against anyone.
+    st.kv_set("b", "user:ab:1", &"1".repeat(21), None)
+        .expect("longer id");
+    st.kv_set("b", "site", &"1".repeat(100), None)
+        .expect("site key");
 }

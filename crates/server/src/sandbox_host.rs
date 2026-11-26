@@ -132,11 +132,7 @@ mod tests {
     }
 
     fn quota() -> KvQuota {
-        KvQuota {
-            bytes: 1_000_000_000,
-            rows: 1_000_000_000,
-            user_keys: 1_000_000_000,
-        }
+        KvQuota::UNLIMITED
     }
 
     #[test]
@@ -161,9 +157,8 @@ mod tests {
     #[test]
     fn invalid_class_and_quota_errors() {
         let (_dir, h, _) = host(KvQuota {
-            bytes: 1_000_000_000,
             rows: 1,
-            user_keys: 1_000_000_000,
+            ..KvQuota::UNLIMITED
         });
         let e = h
             .kv_set("s", "a", "1", Some("secret"))

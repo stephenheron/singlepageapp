@@ -25,15 +25,36 @@ pub const DEFAULT_MAX_BODY_BYTES: u64 = 25 * 1024 * 1024;
 /// Fixed per-value cap for browser-writable KV (`MAX_KV_VALUE_BYTES`); not env-tunable.
 pub const MAX_KV_VALUE_BYTES: u64 = 256 * 1024;
 
-/// Per-site KV storage quota.
+/// Per-site KV storage quota. Sizes are UTF-8 bytes of keys plus values.
+///
+/// A site's own keys and its visitors' keys (`user:*`) are separate pools,
+/// so visitors' saved data can't crowd out the site's shared data.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvQuota {
-    /// Total UTF-8 bytes of keys plus values.
+    /// Bytes of the site's own keys (everything outside `user:*`).
     pub bytes: u64,
-    /// Total number of keys.
+    /// Number of the site's own keys.
     pub rows: u64,
+    /// Bytes of all visitors' keys (`user:*`) together.
+    pub user_pool_bytes: u64,
+    /// Number of all visitors' keys together.
+    pub user_pool_rows: u64,
     /// Keys per anonymous user (`user:<id>:*`).
     pub user_keys: u64,
+    /// Bytes per anonymous user.
+    pub user_bytes: u64,
+}
+
+impl KvQuota {
+    /// No effective limit (for tests).
+    pub const UNLIMITED: KvQuota = KvQuota {
+        bytes: u64::MAX,
+        rows: u64::MAX,
+        user_pool_bytes: u64::MAX,
+        user_pool_rows: u64::MAX,
+        user_keys: u64::MAX,
+        user_bytes: u64::MAX,
+    };
 }
 
 /// A token bucket's refill rate (tokens per second) and size.
@@ -208,12 +229,15 @@ impl Config {
         let kv_quota = KvQuota {
             bytes: env.count("SINGLEPAGE_MAX_SITE_KV_BYTES", 100 * 1024 * 1024)?,
             rows: env.count("SINGLEPAGE_MAX_SITE_KV_ROWS", 100_000)?,
+            user_pool_bytes: env.count("SINGLEPAGE_MAX_USER_POOL_KV_BYTES", 100 * 1024 * 1024)?,
+            user_pool_rows: env.count("SINGLEPAGE_MAX_USER_POOL_KV_ROWS", 100_000)?,
             user_keys: env.count("SINGLEPAGE_MAX_USER_KV_KEYS", 100)?,
+            user_bytes: env.count("SINGLEPAGE_MAX_USER_KV_BYTES", 1024 * 1024)?,
         };
         let rate_limits = RateLimits {
             r#fn: RateLimit {
-                rps: env.rate("SINGLEPAGE_RL_FN_RPS", 10.0)?,
-                burst: env.burst("SINGLEPAGE_RL_FN_BURST", 30)?,
+                rps: env.rate("SINGLEPAGE_RL_FN_RPS", 20.0)?,
+                burst: env.burst("SINGLEPAGE_RL_FN_BURST", 100)?,
             },
             write: RateLimit {
                 rps: env.rate("SINGLEPAGE_RL_WRITE_RPS", 20.0)?,
@@ -400,14 +424,17 @@ mod tests {
             KvQuota {
                 bytes: 104857600,
                 rows: 100000,
-                user_keys: 100
+                user_pool_bytes: 104857600,
+                user_pool_rows: 100000,
+                user_keys: 100,
+                user_bytes: 1048576,
             }
         );
         assert_eq!(
             c.rate_limits.r#fn,
             RateLimit {
-                rps: 10.0,
-                burst: 30
+                rps: 20.0,
+                burst: 100
             }
         );
         assert_eq!(
@@ -421,7 +448,7 @@ mod tests {
             c.event_limits,
             EventLimits {
                 per_site: 1000,
-                per_ip: 64
+                per_ip: 256
             }
         );
     }
@@ -452,7 +479,10 @@ mod tests {
             ("SINGLEPAGE_MAX_BODY_BYTES", "1000"),
             ("SINGLEPAGE_MAX_SITE_KV_BYTES", "0"),
             ("SINGLEPAGE_MAX_SITE_KV_ROWS", "7"),
+            ("SINGLEPAGE_MAX_USER_POOL_KV_BYTES", "11"),
+            ("SINGLEPAGE_MAX_USER_POOL_KV_ROWS", "12"),
             ("SINGLEPAGE_MAX_USER_KV_KEYS", "3"),
+            ("SINGLEPAGE_MAX_USER_KV_BYTES", "13"),
             ("SINGLEPAGE_RL_FN_RPS", "0.5"),
             ("SINGLEPAGE_RL_FN_BURST", "1"),
         ])
@@ -466,7 +496,10 @@ mod tests {
             KvQuota {
                 bytes: 0,
                 rows: 7,
-                user_keys: 3
+                user_pool_bytes: 11,
+                user_pool_rows: 12,
+                user_keys: 3,
+                user_bytes: 13,
             }
         );
         assert_eq!(

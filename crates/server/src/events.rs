@@ -114,7 +114,7 @@ impl Default for EventLimits {
     fn default() -> Self {
         EventLimits {
             per_site: 1000,
-            per_ip: 64,
+            per_ip: 256,
         }
     }
 }

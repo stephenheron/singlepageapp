@@ -7,7 +7,7 @@ owner. The code is `crates/server/src/storage/` (`mod.rs` opens files,
 | File | Tables | Owner | Reached by |
 | --- | --- | --- | --- |
 | `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` (last 1000 lines) | Platform | The management API, the domain index, the apex page, log appends |
-| `kv.sqlite` | `kv` (key, value, class, `updated_at`), `usage` (quota counters) | Site, through the platform | `/__kv`, `/__me/kv`, `ctx.kv` |
+| `kv.sqlite` | `kv` (key, value, class, `updated_at`), `usage` (quota counters, one row per pool) | Site, through the platform | `/__kv`, `/__me/kv`, `ctx.kv` |
 | `app.sqlite` (not built yet) | Whatever the site creates | Site | `ctx.sql` |
 
 `data/` is outside every upload path and is never served, so no client can
@@ -63,7 +63,8 @@ No operation spans the two files. Every write is one statement or one
 transaction inside a single file:
 
 - **KV write.** One `IMMEDIATE` transaction in `kv.sqlite`: the per-user key
-  check, the upsert, then reading back `usage` and rolling back if a cap is
+  check, the upsert, then reading back the key's `usage` pool (and, for a
+  `user:<id>:` key, summing that user's rows) and rolling back if a cap is
   exceeded. Triggers on `kv` update `usage` in the same transaction, so the
   counters always equal the rows, whatever statement changed them.
 - **KV delete.** One `DELETE ... RETURNING class` (its trigger adjusts
@@ -81,9 +82,16 @@ transaction inside a single file:
 
 ## Quotas and disk use
 
-The KV quota (`SINGLEPAGE_MAX_SITE_KV_BYTES`, `..._ROWS`,
-`..._USER_KEYS`) counts logical data: UTF-8 bytes of keys plus values, and
-keys. It does not count file size, which also includes indexes, free pages
+The KV quota counts logical data: UTF-8 bytes of keys plus values, and
+keys. It has two pools, each with a byte and a key cap: the site's own keys
+(`SINGLEPAGE_MAX_SITE_KV_BYTES`, `..._ROWS`) and all visitors' `user:*` keys
+together (`SINGLEPAGE_MAX_USER_POOL_KV_BYTES`, `..._ROWS`). `usage` has a row
+for each (`site`, `user`), so visitors' saved data can't crowd out the site's
+shared data. (Browsers can still create shared keys through `/__kv`, so the
+split doesn't stop someone filling the site pool.) Each visitor is also capped on its own
+(`SINGLEPAGE_MAX_USER_KV_KEYS`, `SINGLEPAGE_MAX_USER_KV_BYTES`), counted
+from that user's rows at write time. Identities are free to mint, so these
+caps bound how much one id can hold, not how much one person can. It does not count file size, which also includes indexes, free pages
 and the WAL. `logs` is bounded by row count (1000), not bytes. Neither file
 has a hard size cap; `app.sqlite` will (below).
 
