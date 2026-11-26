@@ -482,6 +482,30 @@ async fn console_output_is_logged_with_the_call_source() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_call_writes_at_most_500_log_lines() {
+    let env = Env::new();
+    env.write(
+        "server/spam.js",
+        r#"export default () => { for (let i = 0; i < 600; i++) console.log("line " + i); return 1; };"#,
+    );
+    for _ in 0..2 {
+        assert_eq!(
+            env.run("server/spam.js", json!({}), 5000).await,
+            RunResult::Ok("1".into())
+        );
+    }
+    // The limit is per call: the second call (same context) logs again.
+    let logs = env.host.logs();
+    assert_eq!(logs.len(), 2 * 501);
+    for call in logs.chunks(501) {
+        assert_eq!(call[0].message, "line 0");
+        assert_eq!(call[499].message, "line 499");
+        assert_eq!(call[500].level, "warn");
+        assert!(call[500].message.starts_with("log limit reached"), "{}", call[500].message);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn module_imports_across_roots_and_rejections() {
     let env = Env::new();
     env.write(

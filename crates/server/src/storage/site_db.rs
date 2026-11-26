@@ -15,6 +15,10 @@ pub const DEPLOY_KEY_META: &str = "deploy_key_hash";
 
 /// Keep the most recent N log rows per site.
 const LOG_RETENTION: i64 = 1000;
+/// Longest stored log message, in bytes. Longer messages are cut (at a char
+/// boundary) and marked, so the log window is bounded in bytes as well as
+/// rows: at most [`LOG_RETENTION`] x this per site.
+pub const MAX_LOG_MESSAGE_BYTES: usize = 8 * 1024;
 
 /// Log appends are frequent and expendable, so the connection runs at
 /// `NORMAL` (a power loss can drop the last few lines, never corrupt the
@@ -75,6 +79,8 @@ impl Storage {
         level: &str,
         message: &str,
     ) -> Result<(), StorageError> {
+        let message = truncate_log_message(message);
+        let message = message.as_ref();
         self.with_site_db(site, |conn| {
             let ts = now_ms();
             let tx = conn.transaction()?;
@@ -100,6 +106,25 @@ impl Storage {
     }
 }
 
+/// `message`, or its first [`MAX_LOG_MESSAGE_BYTES`] (rounded down to a char
+/// boundary) followed by a note of how much was cut.
+fn truncate_log_message(message: &str) -> std::borrow::Cow<'_, str> {
+    if message.len() <= MAX_LOG_MESSAGE_BYTES {
+        return message.into();
+    }
+    // (`str::floor_char_boundary` is newer than the crate's MSRV.)
+    let cut = (0..=MAX_LOG_MESSAGE_BYTES)
+        .rev()
+        .find(|&i| message.is_char_boundary(i))
+        .unwrap_or(0);
+    format!(
+        "{}… [truncated {} bytes]",
+        &message[..cut],
+        message.len() - cut
+    )
+    .into()
+}
+
 fn meta_get(conn: &Connection, key: &str) -> Result<Option<String>, StorageError> {
     Ok(conn
         .prepare_cached("SELECT value FROM meta WHERE key = ?")?
@@ -121,4 +146,24 @@ fn durable_meta_set(conn: &Connection, key: &str, value: &str) -> Result<(), Sto
     conn.pragma_update(None, "synchronous", SCHEMA.synchronous)?;
     written?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn long_log_messages_are_cut_at_a_char_boundary() {
+        assert_eq!(truncate_log_message("short"), "short");
+        let exact = "x".repeat(MAX_LOG_MESSAGE_BYTES);
+        assert_eq!(truncate_log_message(&exact), exact);
+
+        // A 3-byte char straddling the limit is dropped whole.
+        let long = format!("{}€tail", "x".repeat(MAX_LOG_MESSAGE_BYTES - 1));
+        let cut = truncate_log_message(&long);
+        assert_eq!(
+            cut,
+            format!("{}… [truncated 7 bytes]", "x".repeat(MAX_LOG_MESSAGE_BYTES - 1))
+        );
+    }
 }

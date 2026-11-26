@@ -355,6 +355,12 @@ struct Pending {
     ready: VecDeque<(OpId, &'static str)>,
 }
 
+/// Log lines one call may write. Each line is a SQLite commit and a frame to
+/// every `/__events` socket on the site, so a logging loop is cut off here:
+/// the call goes on, one warning says the limit was hit, and its further lines
+/// are dropped. (Message length is capped by the host's log storage.)
+const MAX_LOG_LINES_PER_CALL: usize = 500;
+
 /// The worker's side of the host functions.
 struct WorkerHost {
     site: String,
@@ -364,6 +370,8 @@ struct WorkerHost {
     tx: Sender<Msg>,
     rt: RefCell<Option<Handle>>,
     source: RefCell<String>,
+    /// Log lines this call has written ([`MAX_LOG_LINES_PER_CALL`]).
+    logged: Cell<usize>,
     run_deadline: Cell<Instant>,
     next_op: Cell<OpId>,
     pending: RefCell<Pending>,
@@ -381,6 +389,7 @@ impl WorkerHost {
             tx,
             rt: RefCell::new(None),
             source: RefCell::new(String::new()),
+            logged: Cell::new(0),
             run_deadline: Cell::new(Instant::now()),
             next_op: Cell::new(1),
             pending: RefCell::new(Pending::default()),
@@ -392,6 +401,7 @@ impl WorkerHost {
     fn begin_call(&self, deadline: Instant, source: &str, rt: Option<Handle>) {
         self.run_deadline.set(deadline);
         *self.source.borrow_mut() = source.to_owned();
+        self.logged.set(0);
         if rt.is_some() {
             *self.rt.borrow_mut() = rt;
         }
@@ -494,8 +504,22 @@ impl HostCalls for WorkerHost {
     }
 
     fn log(&self, level: &str, message: &str) {
-        self.host
-            .append_log(&self.site, &self.source.borrow(), level, message);
+        let n = self.logged.get();
+        if n > MAX_LOG_LINES_PER_CALL {
+            return;
+        }
+        self.logged.set(n + 1);
+        let source = self.source.borrow();
+        if n == MAX_LOG_LINES_PER_CALL {
+            self.host.append_log(
+                &self.site,
+                &source,
+                "warn",
+                &format!("log limit reached ({MAX_LOG_LINES_PER_CALL} lines per call); further lines from this call are dropped"),
+            );
+        } else {
+            self.host.append_log(&self.site, &source, level, message);
+        }
     }
 
     fn start_fetch(&self, req: FetchRequest) -> OpId {
