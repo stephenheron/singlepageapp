@@ -1,7 +1,7 @@
 // The browser-facing KV store (/__kv): CRUD, value cap, visibility classes, quotas.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { Database } from "bun:sqlite";
-import { startServer, perTarget, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, type TestServer, type CreatedSite } from "./harness.ts";
 
 const JSON_CT = "application/json";
 const MAX = 256 * 1024;
@@ -107,12 +107,10 @@ describe("CRUD", () => {
     }
   });
 
-  test("malformed percent-encoding in the key: Bun 500, Rust 400", async () => {
-    // QUIRK: decodeURIComponent throws in Bun's router. Rust answers the
-    // client's mistake with a 400 (deliberate fix).
+  test("malformed percent-encoding in the key is 400", async () => {
     const r = await srv.raw(s.name, "GET", "/__kv/%E0%A4%A");
-    expect(r.status).toBe(perTarget({ bun: 500, rust: 400 }));
-    expect(r.text).toBe(perTarget({ bun: "Something went wrong!", rust: '{"error":"malformed key encoding"}' }));
+    expect(r.status).toBe(400);
+    expect(r.text).toBe('{"error":"malformed key encoding"}');
   });
 
   test("the user:* namespace is hidden from /__kv for every method", async () => {

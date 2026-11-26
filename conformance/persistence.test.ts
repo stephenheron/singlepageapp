@@ -7,7 +7,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Database } from "bun:sqlite";
 import { randomUUID } from "node:crypto";
-import { startServer, derivedAuthSecret, signUid, sha256Hex, ADMIN_TOKEN, CookieJar, TARGET } from "./harness.ts";
+import { startServer, derivedAuthSecret, signUid, sha256Hex, ADMIN_TOKEN, CookieJar } from "./harness.ts";
 
 const dirs: string[] = [];
 afterAll(() => {
@@ -141,10 +141,9 @@ describe("pre-existing sites directories", () => {
     }
   });
 
-  test("listing sites on the apex page: Bun creates each site's database", async () => {
-    // QUIRK: Bun's apex page reads deployed_at through ensureDb, which creates
-    // data/db.sqlite in every directory it lists. The Rust server only reads
-    // databases that exist (deliberate fix); the mtime fallback still dates the card.
+  test("listing sites on the apex page creates no database", async () => {
+    // The apex page only reads databases that exist; the mtime fallback still
+    // dates the card.
     const dir = freshDir();
     mkdirSync(join(dir, "plain", "public"), { recursive: true });
     writeFileSync(join(dir, "plain", "public", "index.html"), "<title>Plain</title>");
@@ -153,7 +152,7 @@ describe("pre-existing sites directories", () => {
       const html = await (await srv.fetch(null, "/")).text();
       expect(html).toContain(`<span class="title">Plain</span>`);
       expect(html).toMatch(/Deployed just now/);
-      expect(existsSync(join(dir, "plain", "data", "db.sqlite"))).toBe(TARGET === "bun");
+      expect(existsSync(join(dir, "plain", "data", "db.sqlite"))).toBe(false);
     } finally {
       await srv.stop();
     }

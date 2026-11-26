@@ -3,7 +3,7 @@
 // The 60 s per-request deadline is not tunable, so tests that need it only run
 // with CONFORMANCE_SLOW=1.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
-import { startServer, SLOW, TARGET, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, SLOW, type TestServer, type CreatedSite } from "./harness.ts";
 
 let srv: TestServer;
 let s: CreatedSite;
@@ -62,7 +62,7 @@ describe("stack (1 MB)", () => {
 describe("contexts per handler (8)", () => {
   test("at most 8 calls to one handler run at once; the rest wait and still succeed", async () => {
     // Each call reports when it ran. (Not read-modify-write bookkeeping in KV:
-    // on Rust the contexts run on parallel threads, so that would race.) A
+    // the contexts run on parallel threads, so that would race.) A
     // waiting call starts on a context only after the call before it there has
     // returned, so with half-open [t0, t1) intervals the count is exact.
     await up(
@@ -119,9 +119,6 @@ describe.skipIf(!SLOW)("60 s deadline [CONFORMANCE_SLOW]", () => {
       expect(await r.json()).toEqual({ error: "interrupted" });
       expect(took).toBeGreaterThanOrEqual(59_000);
       expect(took).toBeLessThan(70_000);
-      // QUIRK (not asserted): on Bun the loop blocks the whole server's event loop
-      // for the full 60 s, so every site's requests stall meanwhile. Rust should not
-      // reproduce that.
       // The handler still works afterwards.
       expect(await (await srv.fn(s.name, "/spin?ok=1")).json()).toBe("ok");
     },
@@ -129,13 +126,8 @@ describe.skipIf(!SLOW)("60 s deadline [CONFORMANCE_SLOW]", () => {
   );
 
   test(
-    "a handler awaiting forever: Bun drops the connection at ~10 s, Rust answers 504 at 60 s",
+    "a handler awaiting forever answers 504 deadline exceeded at 60 s",
     async () => {
-      // QUIRK(BUG) on Bun: the intended behaviour is a 504 { error: "deadline exceeded" }
-      // after 60 s, but Bun.serve's default idleTimeout (10 s) closes the socket
-      // first, so the client gets no response at all. Any /__fn call that waits on
-      // I/O (fetch, timers) for more than ~10 s fails this way. Rust answers the
-      // intended 504 (deliberate fix).
       await up("server/forever.js", `export default () => new Promise(() => {});`);
       const t0 = Date.now();
       const outcome = await srv
@@ -143,15 +135,9 @@ describe.skipIf(!SLOW)("60 s deadline [CONFORMANCE_SLOW]", () => {
         .then((r) => `status ${r.status} ${r.text}`)
         .catch((e: Error) => `dropped: ${e.message}`);
       const took = Date.now() - t0;
-      if (TARGET === "bun") {
-        expect(outcome).toStartWith("dropped:");
-        expect(took).toBeGreaterThan(5_000);
-        expect(took).toBeLessThan(20_000);
-      } else {
-        expect(outcome).toBe('status 504 {"error":"deadline exceeded"}');
-        expect(took).toBeGreaterThanOrEqual(59_000);
-        expect(took).toBeLessThan(70_000);
-      }
+      expect(outcome).toBe('status 504 {"error":"deadline exceeded"}');
+      expect(took).toBeGreaterThanOrEqual(59_000);
+      expect(took).toBeLessThan(70_000);
     },
     90_000,
   );

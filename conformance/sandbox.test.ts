@@ -5,7 +5,7 @@
 // fetch reaches a local target server through SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { createHash, createHmac } from "node:crypto";
-import { startServer, NETWORK, perTarget, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, NETWORK, type TestServer, type CreatedSite } from "./harness.ts";
 
 const FIVE_MB = 5 * 1024 * 1024;
 
@@ -561,15 +561,11 @@ describe("fetch", () => {
     expect(v).toEqual(hosts.map(([, h]) => `fetch failed: host not allowed (${h})`));
   });
 
-  test("IPv4-mapped IPv6 loopback is blocked (on Bun only because it fails to resolve)", async () => {
-    // QUIRK on Bun: URL parsing turns [::ffff:127.0.0.1] into [::ffff:7f00:1], which
-    // the literal check (dotted form only) misses; the DNS lookup of the bracketed
-    // literal then fails. Still blocked, by accident. Rust checks the mapped
-    // IPv4 address itself (deliberate fix).
+  test("IPv4-mapped IPv6 loopback is blocked", async () => {
+    // URL parsing turns [::ffff:127.0.0.1] into [::ffff:7f00:1]; the guard checks
+    // the mapped IPv4 address itself.
     const v = await run(`try { await fetch("http://[::ffff:127.0.0.1]/"); return "allowed"; } catch (e) { return e.message; }`);
-    expect(v).toBe(
-      perTarget({ bun: "fetch failed: host did not resolve ([::ffff:7f00:1])", rust: "fetch failed: host not allowed ([::ffff:7f00:1])" }),
-    );
+    expect(v).toBe("fetch failed: host not allowed ([::ffff:7f00:1])");
   });
 
   // Needs real DNS: a public name with a loopback A record (DNS rebinding).
@@ -588,13 +584,11 @@ describe("fetch", () => {
   });
 
   // Needs real DNS for the names that aren't blocked outright.
-  test.skipIf(!NETWORK)("hostnames merely starting with fc/fd: Bun blocks them, Rust resolves them [CONFORMANCE_NETWORK]", async () => {
-    // QUIRK(BUG) on Bun: the IPv6 unique-local check (fc00::/7) is a string prefix
-    // test, so it also matches names like fdexample.invalid. Rust only blocks addresses.
+  test.skipIf(!NETWORK)("hostnames merely starting with fc/fd are resolved, not blocked [CONFORMANCE_NETWORK]", async () => {
+    // The IPv6 unique-local check (fc00::/7) applies to addresses, not to names
+    // like fdexample.invalid.
     const v = await run(`try { await fetch("http://fdexample.invalid/"); return "allowed"; } catch (e) { return e.message; }`);
-    expect(v).toBe(
-      perTarget({ bun: "fetch failed: host not allowed (fdexample.invalid)", rust: "fetch failed: host did not resolve (fdexample.invalid)" }),
-    );
+    expect(v).toBe("fetch failed: host did not resolve (fdexample.invalid)");
   });
 
   test("non-http(s) protocols are rejected", async () => {

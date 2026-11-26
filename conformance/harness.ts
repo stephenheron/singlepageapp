@@ -1,15 +1,10 @@
 /**
  * Black-box conformance harness.
  *
- * Starts a server process (CONFORMANCE_SERVER_CMD, default `bun src/index.ts`,
- * run from the repo root) on a free port with a fresh temp sites directory, and
- * talks to it ONLY over HTTP and WebSocket. Nothing here imports `src/`: the
- * same suite runs against the Rust server.
- *
- * CONFORMANCE_TARGET (`bun`, the default, or `rust`) names the server under
- * test. The few places where the Rust server deliberately differs from Bun
- * (bug fixes, and wire details nobody depends on) assert per target with
- * `perTarget`, each with a comment saying why; everything else is shared.
+ * Starts a server process (CONFORMANCE_SERVER_CMD, default the release Rust
+ * server `./target/release/singlepage-server`, run from the repo root) on a
+ * free port with a fresh temp sites directory, and talks to it ONLY over HTTP
+ * and WebSocket. The suite is the server's specification.
  *
  * Sites are addressed as `<site>.localhost:<port>` by connecting to 127.0.0.1 and
  * setting the Host header (Bun's fetch and WebSocket client both send a custom
@@ -25,23 +20,7 @@ import type { Subprocess } from "bun";
 
 export const REPO_ROOT = resolve(import.meta.dir, "..");
 
-/** The server implementation under test. */
-export type Target = "bun" | "rust";
-export const TARGET: Target = (() => {
-  const t = process.env.CONFORMANCE_TARGET ?? "bun";
-  if (t !== "bun" && t !== "rust") throw new Error(`CONFORMANCE_TARGET must be "bun" or "rust", got ${JSON.stringify(t)}`);
-  return t;
-})();
-
-/**
- * The expectation for the current target. Only for deliberate differences;
- * every call site comments why the Rust server differs.
- */
-export function perTarget<T>(cases: { bun: T; rust: T }): T {
-  return cases[TARGET];
-}
-
-export const DEFAULT_CMD = perTarget({ bun: "bun src/index.ts", rust: "./target/release/singlepage-server" });
+export const DEFAULT_CMD = "./target/release/singlepage-server";
 export const ADMIN_TOKEN = "conformance-admin-token";
 
 /** Opt-in suites: tests needing the full 60 s deadline, or real DNS. */
@@ -404,17 +383,10 @@ export class TestServer {
         SINGLEPAGE_RL_FN_BURST: "100000",
         SINGLEPAGE_RL_WRITE_RPS: "100000",
         SINGLEPAGE_RL_WRITE_BURST: "100000",
-        // What the Dockerfile runs. Among other things it makes Bun answer an
-        // unhandled exception with a short text/plain 500, not its HTML error
-        // page. (The Rust server ignores it.)
-        NODE_ENV: "production",
         ...(this.opts.env ?? {}),
       };
       // Don't leak the test runner's own suite-control vars into the server.
       delete env.CONFORMANCE_SERVER_CMD;
-      delete env.CONFORMANCE_TARGET;
-      // Bun auto-loads a .env from the cwd; the repo has none today, but a
-      // developer's local .env must not change server behaviour under test.
       this.proc = Bun.spawn(["sh", "-c", `exec ${cmd}`], {
         cwd: REPO_ROOT,
         env,

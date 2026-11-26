@@ -1,9 +1,0 @@
-{
-  "exit": 1,
-  "stdout": "",
-  "stderr": "Usage:\n  singlepage domain list\n  singlepage domain add <domain> [--primary | --no-primary]\n  singlepage domain verify <domain>\n  singlepage domain primary <domain>     (or --none to clear)\n  singlepage domain remove <domain>\n",
-  "files": {
-    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\"}"
-  },
-  "requests": []
-}

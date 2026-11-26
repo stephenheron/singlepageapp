@@ -6,7 +6,6 @@ import {
   derivedAuthSecret,
   signUid,
   CookieJar,
-  perTarget,
   type TestServer,
   type CreatedSite,
 } from "./harness.ts";
@@ -240,12 +239,10 @@ describe("/__me/kv", () => {
     expect(await big.json()).toEqual({ error: "value too large" });
   });
 
-  test("malformed percent-encoding in the key: Bun 500, Rust 400", async () => {
-    // QUIRK: decodeURIComponent throws in Bun's handleMe. Rust answers the
-    // client's mistake with a 400, as for /__kv (deliberate fix).
+  test("malformed percent-encoding in the key is 400, as for /__kv", async () => {
     const r = await srv.raw(a.name, "GET", "/__me/kv/%E0%A4%A");
-    expect(r.status).toBe(perTarget({ bun: 500, rust: 400 }));
-    expect(r.text).toBe(perTarget({ bun: "Something went wrong!", rust: '{"error":"malformed key encoding"}' }));
+    expect(r.status).toBe(400);
+    expect(r.text).toBe('{"error":"malformed key encoding"}');
   });
 
   test("unknown sites: 404 Unknown site, still with a cookie", async () => {

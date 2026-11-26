@@ -2,7 +2,7 @@
 // errors, ctx.env / ctx.kv, logging, module imports, reloads, concurrency.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { Database } from "bun:sqlite";
-import { startServer, perTarget, TARGET, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, type TestServer, type CreatedSite } from "./harness.ts";
 
 let srv: TestServer;
 let s: CreatedSite;
@@ -67,25 +67,19 @@ describe("path mapping", () => {
     expect(await r.text()).toBe("Not found"); // a static miss
   });
 
-  test("encoded traversal out of the site: Bun 500 'path not allowed', Rust 404", async () => {
+  test("encoded traversal out of the site is 404", async () => {
+    // Any /__fn path normalising outside server/ is simply not a function.
     const r = await call("/..%2f..%2fescape");
-    if (TARGET === "bun") {
-      // QUIRK: not a 404; the sandbox's path guard error surfaces as a 500.
-      await expectError(r, 500, "path not allowed");
-    } else {
-      // Rust: any /__fn path normalising outside server/ is simply not a function.
-      expect(r.status).toBe(404);
-      expect(await r.text()).toBe("Not found");
-    }
+    expect(r.status).toBe(404);
+    expect(await r.text()).toBe("Not found");
   });
 
-  test("encoded traversal inside the site: Bun runs other site files as functions, Rust 404", async () => {
-    // QUIRK(BUG) on Bun: /__fn/..%2fcron%2fjob runs cron/job.js (and could run
-    // public/*.js). Rust confines /__fn to server/ (deliberate fix).
+  test("encoded traversal to another site directory is 404", async () => {
+    // /__fn is confined to server/: cron/job.js is not reachable as a function.
     await up("cron/job.js", `export default () => "cron/job.js via fn";`);
     const r = await call("/..%2fcron%2fjob");
-    expect(r.status).toBe(perTarget({ bun: 200, rust: 404 }));
-    expect(await r.text()).toBe(perTarget({ bun: '"cron/job.js via fn"', rust: "Not found" }));
+    expect(r.status).toBe(404);
+    expect(await r.text()).toBe("Not found");
   });
 
   test("traversal that stays inside server/ runs the normalised file", async () => {
@@ -95,17 +89,17 @@ describe("path mapping", () => {
     expect(await r.json()).toBe("server/hello.js");
   });
 
-  test("malformed percent-encoding: Bun 500, Rust 400", async () => {
-    // Bun: decodeURIComponent throws -> its error page. Rust: a client error (as /__kv and /api do).
+  test("malformed percent-encoding is 400", async () => {
+    // A client error, as on /__kv and /api.
     const r = await srv.raw(s.name, "GET", "/__fn/%E0%A4%A");
-    expect(r.status).toBe(perTarget({ bun: 500, rust: 400 }));
-    expect(r.text).toBe(perTarget({ bun: "Something went wrong!", rust: '{"error":"malformed percent-encoding in path"}' }));
+    expect(r.status).toBe(400);
+    expect(r.text).toBe('{"error":"malformed percent-encoding in path"}');
   });
 
-  test("an encoded NUL: Bun 500, Rust 404", async () => {
-    // Bun's file lookup throws on the NUL; Rust never maps it to a file.
+  test("an encoded NUL is 404", async () => {
+    // Never mapped to a file.
     const r = await srv.raw(s.name, "GET", "/__fn/hello%00");
-    expect(r.status).toBe(perTarget({ bun: 500, rust: 404 }));
+    expect(r.status).toBe(404);
   });
 
   test("an unknown site is a 404 'Unknown site' (with an identity cookie)", async () => {
@@ -333,10 +327,10 @@ describe("return shapes", () => {
     }
   });
 
-  test("status 101: Bun sends it, Rust answers 500", async () => {
-    // Bun emits a bare "101 Switching protocols" that switches nothing; Rust refuses it.
+  test("status 101 is refused with 500", async () => {
+    // A 101 that switches nothing is not a valid function response.
     await up("server/st/101.js", `export default () => ({ status: 101, body: "" });`);
-    expect((await srv.raw(s.name, "GET", "/__fn/st/101")).status).toBe(perTarget({ bun: 101, rust: 500 }));
+    expect((await srv.raw(s.name, "GET", "/__fn/st/101")).status).toBe(500);
   });
 
   test("descriptor header values go through String(); names and values are validated", async () => {
@@ -411,11 +405,10 @@ describe("errors", () => {
     expect((await call("/err/throw")).status).toBe(500);
   });
 
-  test("a thrown error mentioning 'interrupt': Bun 504, Rust 500", async () => {
-    // Bun classifies any error message matching /interrupt/i as a timeout; Rust
-    // only reports a timeout when the sandbox actually stopped the handler.
+  test("a thrown error mentioning 'interrupt' is a 500, not a timeout", async () => {
+    // A timeout is reported only when the sandbox actually stopped the handler.
     await up("server/err/fake-interrupt.js", `export default () => { throw new Error("interrupted"); };`);
-    await expectError(await call("/err/fake-interrupt"), perTarget({ bun: 504, rust: 500 }), "interrupted");
+    await expectError(await call("/err/fake-interrupt"), 500, "interrupted");
   });
 
   test("an error in one handler doesn't affect another", async () => {
@@ -615,10 +608,9 @@ describe("reloads", () => {
 });
 
 describe("concurrency", () => {
-  test.skipIf(TARGET !== "rust")("a spinning handler doesn't delay /up or another site's function [rust]", async () => {
-    // On Bun a CPU-bound handler blocks the whole event loop until its 60 s
-    // deadline. Rust runs each context on its own thread. Own server, so the
-    // spinning context dies with it.
+  test("a spinning handler doesn't delay /up or another site's function", async () => {
+    // Each context runs on its own thread. Own server, so the spinning context
+    // dies with it.
     const own = await startServer();
     try {
       const a = await own.createSite("spin-a");

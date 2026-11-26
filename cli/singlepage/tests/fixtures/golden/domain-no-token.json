@@ -1,9 +1,0 @@
-{
-  "exit": 1,
-  "stdout": "",
-  "stderr": "An admin token is required to manage domains. Set SINGLEPAGE_APP_TOKEN and retry.\n",
-  "files": {
-    "singlepage.json": "{\"endpoint\":\"http://127.0.0.1:PORT\",\"site\":\"ds\"}"
-  },
-  "requests": []
-}

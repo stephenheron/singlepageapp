@@ -18,7 +18,7 @@ afterAll(() => srv?.stop());
 const get = (path: string, init?: RequestInit & { headers?: Record<string, string> }) => srv.fetch(site.name, path, init);
 
 describe("content types", () => {
-  // What Bun infers from the extension today. Rust must map the same table.
+  // The server's extension table (copied from Bun's; see the QUIRKs).
   const table: Array<[string, string, string | null]> = [
     // [file, content-type, content-disposition]
     ["a.css", "text/css;charset=utf-8", null],

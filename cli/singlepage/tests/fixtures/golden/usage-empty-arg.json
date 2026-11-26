@@ -1,7 +1,0 @@
-{
-  "exit": 0,
-  "stdout": "Usage: singlepage <init|watch|rotate-key|regen-docs|delete|domain>\n",
-  "stderr": "",
-  "files": {},
-  "requests": []
-}

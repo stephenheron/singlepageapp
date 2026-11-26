@@ -1,18 +1,16 @@
 // Custom domains: API validation, add/list/verify/primary/remove, conflicts,
-// pending status, and (with real DNS, CONFORMANCE_NETWORK=1) activation,
-// routing and canonical redirects.
+// pending status, activation, routing and canonical redirects.
 //
-// Offline, every attached domain stays `pending`: activation needs the domain's
-// A/AAAA records to resolve to SINGLEPAGE_PUBLIC_IPS, and the Bun server
-// resolves with real DNS (there is no resolver override). Names under
-// `.invalid` never resolve, so they stay pending deterministically. The Rust
-// server takes a static test map (see the end of this file), so its
-// activation tests run offline.
+// Activation needs the domain's A/AAAA records to resolve to
+// SINGLEPAGE_PUBLIC_IPS. Without a test DNS map, lookups use real DNS: names
+// under `.invalid` never resolve, so they stay pending deterministically, and
+// the CONFORMANCE_NETWORK=1 block uses real public names. The static-DNS
+// blocks at the end of this file run activation offline.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startServer, NETWORK, TARGET, uniq, pollUntil, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, NETWORK, uniq, pollUntil, type TestServer, type CreatedSite } from "./harness.ts";
 
 const SERVER_IP = "203.0.113.10";
 const DNS_TIMEOUT = 30_000; // the add/verify calls do a real (failing) DNS lookup
@@ -440,11 +438,10 @@ describe.skipIf(!NETWORK)("activation and canonical redirects [CONFORMANCE_NETWO
   });
 });
 
-// --- Static DNS (Rust only) -----------------------------------------------------
-// The Rust server reads SINGLEPAGE_UNSAFE_TEST_DNS (`host=ip,ip;host=ip`, a
+// --- Static DNS -----------------------------------------------------------------
+// The server reads SINGLEPAGE_UNSAFE_TEST_DNS (`host=ip,ip;host=ip`, a
 // test-support map consulted before real DNS) and SINGLEPAGE_DOMAIN_SWEEP_MS,
-// so activation, routing and redirects run offline. The Bun server has no
-// resolver override (it keeps the CONFORMANCE_NETWORK path above).
+// so activation, routing and redirects run offline.
 
 const OURS_V4 = "203.0.113.10";
 const OURS_V6 = "2001:db8::10";
@@ -454,7 +451,7 @@ const testDns = (entries: Record<string, string[]>) =>
     .map(([h, ips]) => `${h}=${ips.join(",")}`)
     .join(";");
 
-describe.skipIf(TARGET !== "rust")("activation and canonical redirects [static DNS]", () => {
+describe("activation and canonical redirects [static DNS]", () => {
   let net: TestServer;
   let s: CreatedSite;
   const primary = `${uniq("p")}.example.com`;
@@ -579,7 +576,7 @@ describe.skipIf(TARGET !== "rust")("activation and canonical redirects [static D
   });
 });
 
-describe.skipIf(TARGET !== "rust")("re-checks across restarts [static DNS]", () => {
+describe("re-checks across restarts [static DNS]", () => {
   test(
     "an active domain is never demoted; the sweep activates a pending one",
     async () => {

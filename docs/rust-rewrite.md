@@ -60,7 +60,7 @@ crates/sandbox/       # QuickJS sandbox (rquickjs), used by the server
 cli/Cargo.toml        # separate CLI workspace (own Cargo.lock and target/)
 cli/singlepage/       # the CLI (package singlepage-cli, binary: singlepage)
 cli/bundler/          # Rolldown bundler for the CLI (singlepage-bundler)
-conformance/          # black-box HTTP suite (bun test), runs against either server
+conformance/          # black-box HTTP suite (bun test), runs against the Rust server
 src/                  # the Bun server + CLI, deleted at the end (CLI moves or stays)
 ```
 
@@ -82,16 +82,15 @@ cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the 
 
 ## Phases
 
-1. **Black-box conformance suite** (`conformance/`). Spawns a server from
-   `CONFORMANCE_SERVER_CMD` and tests it over HTTP/WebSocket only. Proven against
-   the Bun server first; it is the definition of parity. Run it with
-   `bun run test:conformance` (add `CONFORMANCE_SERVER_CMD=...` for another
-   server, `CONFORMANCE_SLOW=1` for the 60 s deadline tests,
-   `CONFORMANCE_NETWORK=1` for tests needing real DNS). `// QUIRK:` comments
-   mark pinned behaviour that may be a Bun accident or a bug. Where the Rust
-   server deliberately differs, tests assert per `CONFORMANCE_TARGET` (`bun`,
-   the default, or `rust`); `bun run test:conformance:rust` builds the release
-   binary and runs the suite against it.
+1. **Black-box conformance suite** (`conformance/`). Spawns a server and tests
+   it over HTTP/WebSocket only. It was proven against the Bun server first and
+   defined parity; it now targets only the Rust server and is its
+   specification. `bun run test:conformance` builds the release binary and runs
+   the suite against `./target/release/singlepage-server` (override with
+   `CONFORMANCE_SERVER_CMD=...`; add `CONFORMANCE_SLOW=1` for the 60 s deadline
+   tests, `CONFORMANCE_NETWORK=1` for tests needing real DNS). `// QUIRK:`
+   comments mark behaviour copied from Bun that `docs/rust-cleanup.md` stage 1
+   replaces; each test is rewritten as its item lands.
 2. **Skeleton.** Workspace, config, host routing, `/up`, static serving with HTML
    injection, apex page, inject script.
 3. **Storage.** KV with classes, quota counters, logs, meta, `/__kv`, body limits.
@@ -105,7 +104,7 @@ cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the 
 7. **Cron and server functions.** `/__fn` (`crates/server/src/functions.rs`),
    the sandbox host over storage (`sandbox_host.rs`) and cron on the `croner`
    crate (`cron.rs`, local time like the Bun server). Deliberate differences
-   are documented in those modules and pinned with `perTarget` in the suite.
+   are documented in those modules and pinned in the suite.
 8. **Cutover.** `Dockerfile.rust` (needs no Bun or npm; point Kamal's
    `builder.dockerfile` at it); run against a copy of the production volume;
    deploy. Rollback is redeploying the Bun image (data format unchanged).
@@ -118,15 +117,14 @@ cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the 
     byte-compatible" no longer bind, and that plan makes the port idiomatic
     before cutover.
 
-## Test-support env vars (both servers)
+## Test-support env vars
 
 - `SINGLEPAGE_SITES_DIR` — override the sites directory (default unchanged).
 - `SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS` — comma-separated `host:port` list the
   sandbox fetch SSRF guard lets through, so the suite can fetch from a local
   server. Never set in production.
 
-Rust server only (the Bun server ignores them; its domain tests use real DNS
-under `CONFORMANCE_NETWORK=1`):
+Rust server only (the Bun server ignores them):
 
 - `SINGLEPAGE_UNSAFE_TEST_DNS` — static `host=ip,ip;host=ip` map the
   custom-domain DNS check consults before real DNS (`host=` resolves to no

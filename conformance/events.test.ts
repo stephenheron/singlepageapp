@@ -6,7 +6,7 @@
 // awaited request we use a barrier (a later frame we know must arrive) and check
 // what came before it.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
-import { startServer, CookieJar, TARGET, type TestServer, type CreatedSite, type Frame } from "./harness.ts";
+import { startServer, CookieJar, type TestServer, type CreatedSite, type Frame } from "./harness.ts";
 
 let srv: TestServer;
 beforeAll(async () => {
@@ -59,30 +59,19 @@ describe("live reload (change frames)", () => {
     ws.close();
   });
 
-  // Both quirks below come from Bun accepting un-normalised upload paths. The
-  // Rust server rejects such paths with 400 (deliberate fix, see api.test.ts
+  // Un-normalised upload paths are rejected with 400 (see api.test.ts
   // "uploads"), so there is nothing to announce.
-  test("a leading-slash upload path sends no change frame", async () => {
-    if (TARGET === "rust") {
-      expect((await srv.putFile(s.name, s.deployKey, "/public/slashed.css", "x")).status).toBe(400);
-      return;
-    }
-    // QUIRK: the reload check uses the raw path, so "/public/x" never notifies.
+  test("a leading-slash upload path is refused and sends no change frame", async () => {
     const ws = await srv.events(s.name);
-    await srv.upload(s.name, s.deployKey, "/public/slashed.css", "x");
+    expect((await srv.putFile(s.name, s.deployKey, "/public/slashed.css", "x")).status).toBe(400);
     expect(await ws.barrier(s.deployKey)).toEqual([]);
     ws.close();
   });
 
-  test("a dot-segment upload path reports the raw path", async () => {
-    if (TARGET === "rust") {
-      expect((await srv.putFile(s.name, s.deployKey, "public/a/../dotted.css", "x")).status).toBe(400);
-      return;
-    }
-    // QUIRK: "public/a/../b.css" is written to public/b.css but announced as "/a/../b.css".
+  test("a dot-segment upload path is refused and sends no change frame", async () => {
     const ws = await srv.events(s.name);
-    await srv.upload(s.name, s.deployKey, "public/a/../dotted.css", "x");
-    expect((await ws.next((x) => x.type === "change")).data).toBe("/a/../dotted.css");
+    expect((await srv.putFile(s.name, s.deployKey, "public/a/../dotted.css", "x")).status).toBe(400);
+    expect(await ws.barrier(s.deployKey)).toEqual([]);
     ws.close();
   });
 

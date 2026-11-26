@@ -1,6 +1,6 @@
 // Host routing, /up, the apex page, unknown hosts/sites, and the TLS ask gate.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
-import { startServer, perTarget, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, type TestServer, type CreatedSite } from "./harness.ts";
 
 let srv: TestServer;
 beforeAll(async () => {
@@ -134,17 +134,14 @@ describe("host routing", () => {
     ws.close();
   });
 
-  test("a multi-label subdomain: Bun treats it as a (nonexistent) site name", async () => {
-    // QUIRK: Bun's siteFromHost accepts "a.b" as a label; it just never
-    // exists (and ".." + base resolves to site ".", the sites dir itself). Rust
-    // only takes slug-shaped labels as site names (deliberate fix), so these
-    // hosts are not ours at all.
+  test("a multi-label or non-slug subdomain is an unknown host", async () => {
+    // Only slug-shaped labels are site names, so these hosts are not ours at all.
     for (const host of [`a.${site.name}.localhost:${srv.port}`, `A_B.localhost:${srv.port}`]) {
       const r = await srv.fetch(null, "/", { headers: { host } });
       expect(r.status).toBe(404);
-      expect(await r.text()).toBe(perTarget({ bun: "Not found", rust: "Unknown host" }));
+      expect(await r.text()).toBe("Unknown host");
       const k = await srv.fetch(null, "/__kv", { headers: { host } });
-      expect(await k.text()).toBe(perTarget({ bun: "Unknown site", rust: "Unknown host" }));
+      expect(await k.text()).toBe("Unknown host");
     }
   });
 
@@ -159,7 +156,7 @@ describe("host routing", () => {
     // QUIRK: Bun can't build req.url without a host and throws before routing.
     const r = await srv.raw(null, "GET", "/", { headers: { Host: "" } });
     expect(r.status).toBe(500);
-    // Bun's production error response (NODE_ENV=production, as deployed).
+    // Bun's production error response, reproduced.
     expect(r.text).toBe("Something went wrong!");
     expect(r.headers["content-type"]).toBe("text/plain");
   });
@@ -207,13 +204,12 @@ describe("/internal/allow_domain", () => {
     }
   });
 
-  test("a dotted label: Bun allows '..<base>' (site '.', the sites dir itself)", async () => {
-    // QUIRK(BUG): Bun resolves "..localhost" to site ".", whose directory (the
-    // sites dir) exists, so it would ask for a certificate. Rust only takes
-    // slug-shaped labels as site names (deliberate fix).
+  test("a dotted label ('..<base>') is an unknown host", async () => {
+    // Only slug-shaped labels are site names, so "..localhost" never maps to
+    // the sites dir itself.
     const r = await ask("?domain=..localhost");
-    expect(r.status).toBe(perTarget({ bun: 200, rust: 404 }));
-    expect(await r.text()).toBe(perTarget({ bun: "ok", rust: "unknown host" }));
+    expect(r.status).toBe(404);
+    expect(await r.text()).toBe("unknown host");
   });
 
   test("answers on any Host header", async () => {

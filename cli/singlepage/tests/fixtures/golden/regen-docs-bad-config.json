@@ -1,9 +1,0 @@
-{
-  "exit": 1,
-  "stdout": "",
-  "stderr": "singlepage.json is missing \"endpoint\" or \"site\". Run `singlepage init`.\n",
-  "files": {
-    "singlepage.json": "{\"endpoint\":\"x\",\"site\":\"\"}"
-  },
-  "requests": []
-}

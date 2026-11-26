@@ -3,7 +3,7 @@ import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { existsSync, mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
 import { Database } from "bun:sqlite";
-import { startServer, sha256Hex, uniq, perTarget, TARGET, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, sha256Hex, uniq, type TestServer, type CreatedSite } from "./harness.ts";
 
 let srv: TestServer;
 beforeAll(async () => {
@@ -213,18 +213,12 @@ describe("uploads", () => {
     expect(await (await srv.fetch(s.name, "/v.txt")).text()).toBe("two");
   });
 
-  test("a leading slash: Bun strips it for the write but echoes it back", async () => {
-    // Rust validates the path as given instead of stripping and resolving it
-    // (deliberate fix, see "data/ is writable" below), so a leading slash is a
-    // 400. The CLI never sends one.
+  test("a leading slash is 400 path not allowed", async () => {
+    // The path is validated as given, not stripped and resolved. The CLI never
+    // sends one.
     const r = await srv.putFile(s.name, s.deployKey, "/public/lead.txt", "lead");
-    if (TARGET === "bun") {
-      await expectJson(r, 200, { ok: true, path: "/public/lead.txt" });
-      expect(await (await srv.fetch(s.name, "/lead.txt")).text()).toBe("lead");
-    } else {
-      await expectJson(r, 400, { error: "path not allowed" });
-      expect((await srv.fetch(s.name, "/lead.txt")).status).toBe(404);
-    }
+    await expectJson(r, 400, { error: "path not allowed" });
+    expect((await srv.fetch(s.name, "/lead.txt")).status).toBe(404);
   });
 
   test("a missing path is 400", async () => {
@@ -254,46 +248,29 @@ describe("uploads", () => {
     }
   });
 
-  test("dot segments: Bun accepts those that stay inside the site", async () => {
-    // Bun: public/../server/x.js passes the prefix check and lands in server/.
-    // Rust rejects every "." / ".." segment (deliberate fix, see below).
+  test("dot segments are 400, even ones that stay inside the site", async () => {
+    // Every "." / ".." segment is rejected, so public/../server/x.js can't move
+    // a file between directories.
     const r = await srv.putFile(s.name, s.deployKey, "public/../server/moved.js", "export default () => 'moved';");
-    if (TARGET === "bun") {
-      await expectJson(r, 200, { ok: true, path: "public/../server/moved.js" });
-    } else {
-      await expectJson(r, 400, { error: "path not allowed" });
-    }
-    expect(existsSync(srv.sitePath(s.name, "server", "moved.js"))).toBe(TARGET === "bun");
+    await expectJson(r, 400, { error: "path not allowed" });
+    expect(existsSync(srv.sitePath(s.name, "server", "moved.js"))).toBe(false);
   });
 
-  test("QUIRK(SECURITY): Bun checks the allow-list before normalising, so data/ is writable", async () => {
-    // QUIRK: "public/../data/x" passes the "public/" prefix check, then resolves
-    // to <site>/data/x, inside the site root. A deploy-key holder can therefore
-    // write (or clobber) files in data/, including db.sqlite. A bug: the Rust
-    // server validates the path before using it and rejects this with 400.
+  test("data/ is not writable through a dot segment", async () => {
+    // The path is validated before it is used, so "public/../data/x" can't
+    // reach data/ (and db.sqlite).
     const r = await srv.putFile(s.name, s.deployKey, "public/../data/evil.txt", "x");
-    if (TARGET === "bun") {
-      await expectJson(r, 200, { ok: true, path: "public/../data/evil.txt" });
-    } else {
-      await expectJson(r, 400, { error: "path not allowed" });
-    }
-    expect(existsSync(srv.sitePath(s.name, "data", "evil.txt"))).toBe(TARGET === "bun");
+    await expectJson(r, 400, { error: "path not allowed" });
+    expect(existsSync(srv.sitePath(s.name, "data", "evil.txt"))).toBe(false);
   });
 
-  test("writing to a directory path: Bun 500, Rust 400", async () => {
-    // QUIRK: "public/" passes Bun's allow-list but is a directory; Bun.write
-    // throws. Rust answers the client error as one (deliberate fix): a trailing
-    // slash fails validation, an existing directory is "path is a directory".
+  test("writing to a directory path is 400", async () => {
+    // A trailing slash fails validation; an existing directory is "path is a directory".
     await srv.upload(s.name, s.deployKey, "public/adir/f.txt", "f");
     const slash = await srv.putFile(s.name, s.deployKey, "public/", "x");
     const dir = await srv.putFile(s.name, s.deployKey, "public/adir", "x");
-    if (TARGET === "bun") {
-      expect(slash.status).toBe(500);
-      expect(dir.status).toBe(500);
-    } else {
-      await expectJson(slash, 400, { error: "path not allowed" });
-      await expectJson(dir, 400, { error: "path is a directory" });
-    }
+    await expectJson(slash, 400, { error: "path not allowed" });
+    await expectJson(dir, 400, { error: "path is a directory" });
     expect(readFileSync(srv.sitePath(s.name, "public", "adir", "f.txt"), "utf8")).toBe("f");
   });
 
@@ -337,19 +314,12 @@ describe("file deletes", () => {
     expect(existsSync(srv.sitePath(s.name, "data", "db.sqlite"))).toBe(true);
   });
 
-  test("deleting a directory path: Bun 500, Rust 400", async () => {
-    // QUIRK: rm without recursive on a directory throws in Bun. Rust answers
-    // the client error as one (deliberate fix).
+  test("deleting a directory path is 400", async () => {
     await srv.upload(s.name, s.deployKey, "public/keep/f.txt", "f");
     const slash = await srv.deleteFile(s.name, s.deployKey, "public/");
     const dir = await srv.deleteFile(s.name, s.deployKey, "public/keep");
-    if (TARGET === "bun") {
-      expect(slash.status).toBe(500);
-      expect(dir.status).toBe(500);
-    } else {
-      await expectJson(slash, 400, { error: "path not allowed" });
-      await expectJson(dir, 400, { error: "path is a directory" });
-    }
+    await expectJson(slash, 400, { error: "path not allowed" });
+    await expectJson(dir, 400, { error: "path is a directory" });
     expect(existsSync(srv.sitePath(s.name, "public", "keep", "f.txt"))).toBe(true);
   });
 
@@ -362,50 +332,38 @@ describe("file deletes", () => {
 });
 
 describe("site names in API paths", () => {
-  test("QUIRK(SECURITY): Bun's deploy-key and files routes take ..%2F<dir>, outside the sites dir", async () => {
-    // QUIRK: only deletion and the domain routes slug-check the name in Bun, so
-    // an admin can mint a deploy key for any directory next to the sites dir
-    // (creating data/db.sqlite in it), and that key then uploads files there.
-    // Rust slug-checks the name on every /api/sites/<name>/... route; a name
-    // that isn't a slug is no site (404) (deliberate fix).
+  test("deploy-key and files routes refuse ..%2F<dir>, outside the sites dir", async () => {
+    // The name is slug-checked on every /api/sites/<name>/... route; a name
+    // that isn't a slug is no site (404), so nothing is created next to the
+    // sites dir.
     const outside = mkdtempSync(join(dirname(srv.sitesDir), "sp-outside-"));
     try {
       const name = `..%2F${basename(outside)}`;
       const r = await srv.api("POST", `/api/sites/${name}/deploy-key`, { token: srv.token });
-      expect(r.status).toBe(perTarget({ bun: 200, rust: 404 }));
-      expect(existsSync(join(outside, "data", "db.sqlite"))).toBe(TARGET === "bun");
-      if (TARGET === "bun") {
-        const { deployKey } = await r.json();
-        expect((await srv.putFile(name, deployKey, "public/escaped.txt", "x")).status).toBe(200);
-        expect(existsSync(join(outside, "public", "escaped.txt"))).toBe(true);
-      } else {
-        await expectJson(r, 404, { error: "unknown site" });
-        await expectJson(await srv.putFile(name, "sp_whatever", "public/escaped.txt", "x"), 404, { error: "unknown site" });
-        await expectJson(await srv.deleteFile(name, "sp_whatever", "public/escaped.txt"), 404, { error: "unknown site" });
-        expect(readdirSync(outside)).toEqual([]);
-      }
+      await expectJson(r, 404, { error: "unknown site" });
+      expect(existsSync(join(outside, "data", "db.sqlite"))).toBe(false);
+      await expectJson(await srv.putFile(name, "sp_whatever", "public/escaped.txt", "x"), 404, { error: "unknown site" });
+      await expectJson(await srv.deleteFile(name, "sp_whatever", "public/escaped.txt"), 404, { error: "unknown site" });
+      expect(readdirSync(outside)).toEqual([]);
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
   });
 
-  test("a non-slug name is no site on every route (Bun: only some routes check)", async () => {
+  test("a non-slug name is no site on every route", async () => {
     const s = await srv.createSite("names");
-    // An encoded slash that resolves back to a real site. In Bun the rotation
-    // goes through (replacing the real site's key, so the old key is then
-    // refused); in Rust neither route knows such a site (deliberate fix).
+    // An encoded slash that resolves back to a real site: neither route knows
+    // such a site.
     const alias = `x%2F..%2F${s.name}`;
     const rot = await srv.api("POST", `/api/sites/${alias}/deploy-key`, { token: srv.token });
-    expect(rot.status).toBe(perTarget({ bun: 200, rust: 404 }));
+    expect(rot.status).toBe(404);
     const up = await srv.putFile(alias, s.deployKey, "public/alias.txt", "x");
-    expect(up.status).toBe(perTarget({ bun: 401, rust: 404 }));
+    expect(up.status).toBe(404);
     await expectJson(await srv.deleteSite(alias), 400, { error: "invalid site name" });
     await expectJson(await srv.api("GET", `/api/sites/${alias}/domains`, { token: srv.token }), 400, { error: "invalid site name" });
   });
 
-  test("malformed percent-encoding in a path segment: Bun 500, Rust 400", async () => {
-    // QUIRK: decodeURIComponent throws in Bun's handlers. Rust answers the
-    // client's mistake with a 400 (deliberate fix).
+  test("malformed percent-encoding in a path segment is 400", async () => {
     const s = await srv.createSite("pct");
     const auth = { Authorization: `Bearer ${srv.token}` };
     for (const [method, target, headers] of [
@@ -416,8 +374,8 @@ describe("site names in API paths", () => {
       ["DELETE", `/api/sites/${s.name}/domains/%E0%A4%A`, auth],
     ] as const) {
       const r = await srv.raw(null, method, target, { headers, body: method === "PUT" ? "x" : undefined });
-      expect(r.status).toBe(perTarget({ bun: 500, rust: 400 }));
-      expect(r.text).toBe(perTarget({ bun: "Something went wrong!", rust: '{"error":"malformed percent-encoding in path"}' }));
+      expect(r.status).toBe(400);
+      expect(r.text).toBe('{"error":"malformed percent-encoding in path"}');
     }
   });
 });
