@@ -355,14 +355,14 @@ fn usage_domain_without_subcommand() {
 fn init_fresh() {
     snap!(
         cli(&["init"])
-            .dir("golden-site")
+            .dir("my-site")
             .stdin("http://localhost:PORT//\n")
             .admin()
             .route(Route::new(
                 "POST",
                 "/api/sites",
                 201,
-                site_created("golden-site", "dk-1")
+                site_created("my-site", "dk-1")
             ))
     );
 }
@@ -371,7 +371,7 @@ fn init_fresh() {
 fn init_existing_project() {
     snap!(
         cli(&["init"])
-            .dir("golden-two")
+            .dir("existing")
             .stdin("\n")
             .env("SINGLEPAGE_APP_TOKEN", "env-admin")
             .file(".gitignore", "node_modules\n.env")
@@ -382,7 +382,7 @@ fn init_existing_project() {
             )
             .file(
                 "singlepage.json",
-                r#"{"endpoint":"http://localhost:PORT","site":"golden-two","url":"http://golden-two.localhost:3000/","cron":{"x":"* * * * *"}}"#
+                r#"{"endpoint":"http://localhost:PORT","site":"existing","url":"http://existing.localhost:3000/","cron":{"x":"* * * * *"}}"#
             )
             .file(
                 ".singlepage.credentials.json",
@@ -393,7 +393,7 @@ fn init_existing_project() {
                 "POST",
                 "/api/sites",
                 201,
-                site_created("golden-two", "dk-2")
+                site_created("existing", "dk-2")
             ))
     );
 }

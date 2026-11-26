@@ -38,23 +38,34 @@ Now create and deploy a site with the `singlepage` CLI. Build it once, then work
 from your project directory:
 
 ```bash
-bun run build:cli          # produces ./singlepage (or run `bun src/cli.ts`)
+cargo build --release --manifest-path cli/Cargo.toml   # produces cli/target/release/singlepage
 
 mkdir my-site && cd my-site
-SINGLEPAGE_APP_TOKEN=dev-secret singlepage init   # creates the site, scaffolds dirs
+SINGLEPAGE_APP_TOKEN=dev-secret singlepage init --endpoint http://localhost:3000
 singlepage watch                              # uploads + live-syncs on change
 ```
 
-`init` calls the server, creates the site, scaffolds the dirs, and writes:
+`init` calls the server, creates the site (named after the directory), scaffolds
+the dirs, and writes:
 
-- **`singlepage.json`** — endpoint, site name, and the `cron` map. Synced to the
-  server; carries no secrets.
+- **`singlepage.json`** — endpoint, site name, site URL, and the `cron` map.
+  Synced to the server; carries no secrets.
 - **`.singlepage.credentials.json`** — the admin token and this site's **deploy
-  key**, gitignored and never synced.
+  key**, gitignored (owner-only permissions) and never synced.
 - **An agent guide** — a frontend-focused guide for AI coding agents, installed as
   both a Claude skill (`.claude/skills/singlepage/SKILL.md`) and a vendor-neutral
-  `AGENTS.md` block at the project root. Re-running `init` refreshes them (the
-  `AGENTS.md` block is updated in place, leaving any other content untouched).
+  `AGENTS.md` block at the project root (the block is updated in place, leaving
+  any other content untouched).
+
+Without `--endpoint`, `init` asks for it (default `http://localhost:3000`). The
+endpoint must be a host name, not an IP address: sites are served on its
+subdomains (`<site>.<host>`), so use `http://localhost:3000` rather than
+`http://127.0.0.1:3000` for a local server.
+
+Running `init` again in a project that already has a site doesn't create
+another one or touch `singlepage.json`; it only refreshes the agent guide. A
+`singlepage.json` written by hand before the first `init` (say, with a `cron`
+map) keeps its keys; `init` adds the endpoint, site and URL.
 
 Then open the URL `init` printed (e.g. `http://my-site.localhost:3000/`). Edit
 files under `public/`, `server/`, or `cron/` and `watch` deploys them; open pages
@@ -64,16 +75,25 @@ live-reload (CSS hot-swaps without a full reload).
 
 | Command | What it does |
 | --- | --- |
-| `singlepage init` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). |
-| `singlepage watch` | Initial upload, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). |
-| `singlepage rotate-key` | Issue a new deploy key for the site; the old one stops working. Also how a pre-deploy-key site gets its first key. |
+| `singlepage init [--endpoint URL]` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). In an existing project: refresh the agent guide only. |
+| `singlepage watch` | Upload the project, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
+| `singlepage rotate-key` | Issue a new deploy key for the site and save it to the credentials file; the old one stops working. Also how a checkout without the credentials file gets a key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
-| `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, cron schedules, and custom domains. Local files stay; run `init` again for a fresh site. |
+| `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, cron schedules, and custom domains. Local files stay (the deploy key is removed from the credentials file); run `init` again for a fresh site. |
 | `singlepage domain add <domain>` | Attach a custom domain (admin token). Prints the DNS record to create, then waits ~1 min for it to resolve here. `--primary` / `--no-primary` override the default (the first domain becomes primary). |
 | `singlepage domain list` | Show the site's custom domains with status (`pending` / `active`) and the last DNS check. |
 | `singlepage domain verify <domain>` | Re-check a pending domain's DNS now (the server also re-checks every 10 minutes). |
 | `singlepage domain primary <domain>` | Make a domain the canonical host (`--none` clears it, stopping redirects). |
 | `singlepage domain remove <domain>` | Detach a domain; it stops routing and its cert isn't renewed. |
+
+`singlepage --help` lists the commands and `singlepage <command> --help`
+describes one. Admin commands take the admin token from the credentials file,
+else from `SINGLEPAGE_APP_TOKEN` in the environment; `watch` takes the deploy
+key from the credentials file, else `SINGLEPAGE_DEPLOY_KEY`. Only `init` saves
+the admin token; `rotate-key` and `delete` change nothing but the deploy key.
+The CLI never reads its tokens from `.env` (that file holds the site's own
+secrets). Errors go to stderr; the exit code is 0 on success, 1 when a command
+fails and 2 for a usage error.
 
 ## Architecture
 
@@ -135,7 +155,8 @@ export default (req, ctx) => ctx.json({ hello: req.query.name ?? "world" });
 #### npm packages, shared code and TypeScript (CLI bundling)
 
 `singlepage watch` bundles every `server/` and `cron/` entry file (`.js`, `.mjs`,
-`.ts`, `.tsx`, …) with `Bun.build` before uploading it (`bundle.ts`). The bundle
+`.ts`, `.tsx`, …) before uploading it, with [Rolldown](https://rolldown.rs)
+embedded in the CLI (`cli/bundler`). The bundle
 is a single self-contained ES module uploaded at the entry's path with a `.js`
 extension (`server/hello.ts` → `server/hello.js`), so on the server nothing
 changes: the sandbox's module loader just never has an import to follow. That
@@ -147,7 +168,7 @@ means server code can:
 - import shared code from anywhere in the project (`../shared/format.ts`);
 - be written in TypeScript.
 
-Pure-JS Node built-ins Bun can polyfill (`buffer`, `path`, `events`, `util`,
+Pure-JS Node built-ins with browser polyfills (`buffer`, `path`, `events`, `util`,
 `url`, …) work, and the global `Buffer` is provided when the code uses it.
 `node:crypto` is replaced with a small host-backed shim (`bundle-shims.ts`):
 `createHash`, `createHmac`, `randomBytes`, `randomUUID`, `randomInt`,
@@ -254,7 +275,8 @@ code as a read-only object `ctx.env` (`ctx.env.OPENAI_API_KEY`). Values are
 re-read per run, so an edited/re-synced `.env` takes effect on the next call
 without a restart. Keep only **site** secrets here; `SINGLEPAGE_*` operator
 tokens must not go in `.env` (the CLI refuses to sync a `.env` containing them,
-since it would leak them into site-readable `ctx.env`). Implemented in `env.ts`.
+since it would leak them into site-readable `ctx.env`, and also one that isn't
+valid dotenv syntax). Implemented in `env.ts`.
 
 ### Client (`/__inject.js`)
 
@@ -311,7 +333,7 @@ guarded against traversal.
 
 | Var | Default | Purpose |
 | --- | --- | --- |
-| `SINGLEPAGE_APP_TOKEN` | — (required) | Admin token (server + CLI). |
+| `SINGLEPAGE_APP_TOKEN` | — (required) | Admin token (server; the CLI's fallback when the credentials file has none). |
 | `SINGLEPAGE_DEPLOY_KEY` | — | Fallback deploy key for the CLI (the credentials file wins). |
 | `PORT` | `3000` | Listen port. |
 | `BASE_DOMAIN` | `localhost` | Apex domain; sites are `<site>.<BASE_DOMAIN>`. |
@@ -366,7 +388,8 @@ Bun auto-loads `.env`, so these can live in a local `.env` file.
 | --- | --- |
 | `bun start` | Run the server (`src/index.ts`). |
 | `bun dev` | Run the server with auto-restart on file changes (`bun --watch`). |
-| `bun run build:cli` | Compile the `singlepage` CLI to a standalone binary. |
+| `bun run build:cli:rust` | Build the `singlepage` CLI (`cli/target/release/singlepage`). |
+| `bun run test:cli:rust` | Build the release server, then run the CLI's tests (unit, snapshot and end-to-end). |
 | `bun test` | Run the test suite. |
 
 ### Deploying (self-hosting)
