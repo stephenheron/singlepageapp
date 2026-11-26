@@ -119,6 +119,12 @@ describe("CRUD", () => {
     expect(await (await kv(s.name, null)).json()).not.toContain("user:someone:k");
   });
 
+  test("the user: prefix is case-sensitive", async () => {
+    expect((await put(s.name, "USER:someone:k", '"shared"')).status).toBe(200);
+    expect(await (await kv(s.name, "USER:someone:k")).text()).toBe('"shared"');
+    expect(await (await kv(s.name, null)).json()).toContain("USER:someone:k");
+  });
+
   test("values persist in data/db.sqlite (kv table schema)", async () => {
     await put(s.name, "disk", '{"on":"disk"}');
     const db = new Database(srv.sitePath(s.name, "data", "db.sqlite"), { readonly: true });

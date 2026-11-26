@@ -359,13 +359,13 @@ impl Storage {
         self.with(site, |conn| keys(conn, "SELECT key FROM kv ORDER BY key"))
     }
 
-    /// `kvVisibleKeys`: client-visible keys (no private, no `user:*`), sorted.
-    /// (`NOT LIKE` is ASCII-case-insensitive, so `USER:x` is unlisted too.)
+    /// Client-visible keys (no private, no `user:*`), sorted.
     pub fn kv_visible_keys(&self, site: &str) -> Result<Vec<String>, KvError> {
         self.with(site, |conn| {
             keys(
                 conn,
-                "SELECT key FROM kv WHERE class != 'private' AND key NOT LIKE 'user:%' ORDER BY key",
+                // Keys starting with "user:" sort from "user:" up to "user;".
+                "SELECT key FROM kv WHERE class != 'private' AND NOT (key >= 'user:' AND key < 'user;') ORDER BY key",
             )
         })
     }
@@ -552,10 +552,11 @@ fn enforce_quota(
     }
     // Per-user cap on the reserved user:<id>:* namespace (only new keys grow it).
     if is_new && let Some(prefix) = user_prefix(key) {
-        let pattern = format!("{}%", escape_like(prefix));
+        // The prefix ends in ':', so its keys sort before the same text ending in ';'.
+        let end = format!("{};", &prefix[..prefix.len() - 1]);
         let n: i64 = conn
-            .prepare_cached("SELECT COUNT(*) AS n FROM kv WHERE key LIKE ? ESCAPE '\\'")?
-            .query_row([pattern], |r| r.get(0))?;
+            .prepare_cached("SELECT COUNT(*) FROM kv WHERE key >= ? AND key < ?")?
+            .query_row([prefix, end.as_str()], |r| r.get(0))?;
         if n.unsigned_abs() >= q.user_keys {
             return Err(KvError::Quota(format!(
                 "per-user key limit exceeded ({} keys)",
@@ -566,23 +567,12 @@ fn enforce_quota(
     Ok((proj_bytes, proj_rows))
 }
 
-/// `/^(user:[^:]+:)/`: the `user:<id>:` prefix of a per-user key.
+/// The `user:<id>:` prefix of a per-user key (case-sensitive; `<id>` is
+/// non-empty and has no `:`).
 fn user_prefix(key: &str) -> Option<&str> {
     let rest = key.strip_prefix("user:")?;
     let colon = rest.find(':')?;
     (colon > 0).then(|| &key[..5 + colon + 1])
-}
-
-/// Escape LIKE metacharacters (`%`, `_`, and the `\` escape itself).
-fn escape_like(s: &str) -> String {
-    let mut out = String::with_capacity(s.len());
-    for c in s.chars() {
-        if matches!(c, '%' | '_' | '\\') {
-            out.push('\\');
-        }
-        out.push(c);
-    }
-    out
 }
 
 #[cfg(test)]
@@ -596,7 +586,7 @@ mod tests {
         assert_eq!(user_prefix("user::k"), None);
         assert_eq!(user_prefix("user:abc"), None);
         assert_eq!(user_prefix("users:abc:k"), None);
-        assert_eq!(escape_like("user:a%_\\b:"), "user:a\\%\\_\\\\b:");
+        assert_eq!(user_prefix("USER:abc:k"), None);
     }
 
     #[test]

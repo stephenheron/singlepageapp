@@ -309,9 +309,11 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
     );
     st.kv_set("u", "user:a:1", "2", None).expect("overwrite");
     st.kv_set("u", "user:b:1", "1", None).expect("other user");
-    // LIKE metacharacters in the id are escaped: "user:%:" counts only itself.
+    // Ids are matched exactly: "user:%:" and "USER:a:" count only themselves.
     st.kv_set("u", "user:%:1", "1", None).expect("%");
     st.kv_set("u", "user:%:2", "1", None).expect("% again");
+    st.kv_set("u", "USER:a:3", "1", None).expect("other case");
+    st.kv_set("u", "user:ab:1", "1", None).expect("longer id");
 }
 
 #[test]
@@ -360,8 +362,8 @@ fn classes_events_and_visibility() {
     st.kv_set("c", "j", " {\"b\": 1.50} ", None).expect("json");
     assert_eq!(st.kv_get("c", "j").expect("get").as_deref(), Some(" {\"b\": 1.50} "));
     st.kv_remove("c", "j").expect("rm");
-    // NOT LIKE is case-insensitive, so USER:* is unlisted too (as in the TS).
-    assert_eq!(st.kv_visible_keys("c").expect("keys"), ["config"]);
+    // The user: prefix is case-sensitive: USER:u:k is an ordinary key.
+    assert_eq!(st.kv_visible_keys("c").expect("keys"), ["USER:u:k", "config"]);
     assert_eq!(
         st.kv_keys("c").expect("keys"),
         ["USER:u:k", "config", "secret", "user:u:k"]
