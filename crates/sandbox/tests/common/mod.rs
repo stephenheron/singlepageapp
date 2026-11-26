@@ -1,6 +1,6 @@
 //! Shared test support: a sandbox over a temp sites dir with the in-memory host,
 //! and a small local HTTP/1.1 target server for fetch tests (the same routes as
-//! the target servers in src/sandbox-runtime.test.ts and conformance/sandbox.test.ts).
+//! the target server in conformance/sandbox.test.ts).
 #![allow(dead_code, clippy::unwrap_used)]
 
 use std::path::PathBuf;
@@ -89,7 +89,7 @@ impl Env {
     }
 
     /// Write `body` as the inside of an async handler `(req, ctx)` with `origin`
-    /// in scope, run it, and return its value (src/sandbox-runtime.test.ts's `run`).
+    /// in scope, run it, and return its value.
     pub async fn js(&self, origin: &str, body: &str) -> Value {
         self.js_deadline(origin, body, 5000).await
     }

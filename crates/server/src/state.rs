@@ -5,8 +5,8 @@
 //! cache ([`EnvCache`]), the `/__events` subscribers ([`EventHub`], which is
 //! also storage's change listener), the token buckets ([`RateLimiter`]), the
 //! sandbox's context pools ([`Sandbox`]) and the cron [`Scheduler`]. The hook
-//! methods at the bottom are what the management API calls where the TS calls
-//! into events.ts / sandbox.ts / cron.ts / domains.ts.
+//! methods at the bottom are what the management API calls when files change
+//! or a site is deleted.
 
 use std::path::PathBuf;
 use std::sync::{Arc, Weak};
@@ -57,8 +57,8 @@ impl AppState {
         let env = EnvCache::new(config.sites_dir.clone());
         let domains = DomainIndex::new(&config.base_domain, config.public_ips.clone(), resolver);
         domains.load(&storage, &config.sites_dir);
-        // Sandbox limits are the Bun sandbox's (SandboxConfig's defaults),
-        // except the global context cap, which is sized to the host.
+        // Sandbox limits are SandboxConfig's defaults, except the global
+        // context cap, which is sized to the host.
         let sandbox_config = SandboxConfig {
             unsafe_test_fetch_hosts: config.unsafe_test_fetch_hosts.clone(),
             max_contexts_total: config.max_contexts.value,
@@ -121,7 +121,7 @@ impl AppState {
         &self.inner.cron
     }
 
-    /// `startCron`: schedule every site found on disk (server boot).
+    /// Schedule every site found on disk (server boot).
     pub fn start_cron(&self) {
         self.inner.cron.start_all(
             &self.inner.config.sites_dir,
@@ -138,19 +138,16 @@ impl AppState {
         sites::site_dir(&self.inner.config.sites_dir, key)
     }
 
-    // --- Hooks for later phases ------------------------------------------------
-    // Called by the management API exactly where `src/api.ts` calls into
-    // events.ts / sandbox.ts / cron.ts / domains.ts. No-ops until those
-    // subsystems exist; each phase replaces the body of its own hooks.
+    // --- Hooks the management API calls --------------------------------------
 
-    /// `notifyReloadForPath`: a file under `public/` was written or deleted;
+    /// A file under `public/` was written or deleted;
     /// send `{"type":"change","data":browser_path}` to every socket of the
     /// site. `browser_path` is `/` + the path below `public/`.
     pub fn hook_reload(&self, site: &str, browser_path: &str) {
         self.inner.events.reload(site, browser_path);
     }
 
-    /// `closeSiteSockets`: the site is being deleted; close each of its
+    /// The site is being deleted; close each of its
     /// sockets with code 4000, reason `site deleted`.
     pub fn hook_close_site_sockets(&self, site: &str) {
         self.inner.events.close_site(site);
@@ -164,12 +161,12 @@ impl AppState {
         self.inner.sandbox.invalidate(site, rel);
     }
 
-    /// `invalidateSite`: drop every cached context of the site.
+    /// Drop every cached context of the site.
     pub fn hook_sandbox_invalidate_site(&self, site: &str) {
         self.inner.sandbox.invalidate_site(site);
     }
 
-    /// `rescheduleSite`: `singlepage.json` changed (written or deleted);
+    /// `singlepage.json` changed (written or deleted);
     /// re-read its cron config and reschedule the site's jobs. Called within
     /// the Tokio runtime.
     pub fn hook_cron_reschedule(&self, site: &str) {
@@ -179,7 +176,7 @@ impl AppState {
             .reschedule(site, &config, &self.inner.cron_runner);
     }
 
-    /// `stopSite`: stop the site's cron jobs (site deletion).
+    /// Stop the site's cron jobs (site deletion).
     pub fn hook_cron_stop(&self, site: &str) {
         self.inner.cron.stop_site(site);
     }

@@ -96,7 +96,7 @@ pub struct Config {
     pub max_contexts: ContextCap,
 }
 
-/// Default pending-domain sweep interval (`SWEEP_MS` in `domains.ts`).
+/// Default pending-domain sweep interval.
 pub const DEFAULT_DOMAIN_SWEEP: Duration = Duration::from_secs(10 * 60);
 
 /// `authSecret()`: an explicit secret wins (so it can rotate independently of

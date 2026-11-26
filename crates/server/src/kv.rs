@@ -1,17 +1,18 @@
-//! Per-site SQLite storage (`src/kv.ts`): the `kv`, `logs` and `meta` tables in
+//! Per-site SQLite storage: the `kv`, `logs` and `meta` tables in
 //! `sites/<site>/data/db.sqlite`, one cached connection per site.
 //!
 //! [`Storage`] is the one entry point for every consumer: the `/__kv` route
 //! ([`crate::kv_route`]), the management API (deploy-key hashes, `deployed_at`),
-//! the identity module (`/__me/kv`, phase 4) and the sandbox host functions
-//! (`ctx.kv`, logs; phase 6). All methods are synchronous and short (one
-//! indexed statement or one small transaction); async callers run them on the
-//! blocking pool. Values are opaque text: callers store JSON.
+//! the identity module (`/__me/kv`) and the sandbox host functions
+//! (`ctx.kv`, logs). All methods are synchronous and short (one indexed
+//! statement or one small transaction); async callers run them on the
+//! blocking pool. Values are JSON texts, checked on write and kept byte for
+//! byte.
 //!
-//! On-disk compatibility with databases written by the Bun server is exact:
-//! same DDL text, same lazy `class` column migration, same `kv_bytes` /
-//! `kv_rows` counters seeded once and maintained in the same transaction as
-//! each write, same numeric formatting of the counters.
+//! The `kv_bytes` / `kv_rows` quota counters live in `meta` and are
+//! maintained in the same transaction as each write. A database whose `kv`
+//! table predates visibility classes, or whose `meta` has no counters, is
+//! migrated when opened (the column added, the counters seeded from the rows).
 //!
 //! Visibility classes gate client access at the `/__kv` boundary and the event
 //! fan-out; backend callers see everything:
@@ -45,8 +46,7 @@ const ROWS_COUNTER: &str = "kv_rows";
 /// Keep the most recent N log rows per site.
 const LOG_RETENTION: i64 = 1000;
 
-// The DDL, byte for byte as `ensureDb` issues it: `sqlite_master.sql` keeps the
-// statement text, so a database created by either server reads the same.
+// The schema.
 const CREATE_KV: &str = "CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL, class TEXT NOT NULL DEFAULT 'readwrite');";
 const ADD_CLASS: &str = "ALTER TABLE kv ADD COLUMN class TEXT NOT NULL DEFAULT 'readwrite';";
 const CREATE_LOGS: &str = "CREATE TABLE IF NOT EXISTS logs (id INTEGER PRIMARY KEY AUTOINCREMENT, ts INTEGER NOT NULL, source TEXT NOT NULL, level TEXT NOT NULL, message TEXT NOT NULL);";
@@ -70,7 +70,7 @@ impl KvClass {
         }
     }
 
-    /// Validate a class name from user code (`kvSetClass`): anything but the
+    /// Validate a class name from user code (`ctx.kv.setClass`): anything but the
     /// three names, including `""`, is `invalid kv class: <name>`.
     pub fn parse(name: &str) -> Result<KvClass, KvError> {
         match name {
@@ -81,8 +81,8 @@ impl KvClass {
         }
     }
 
-    /// `kvSet`'s optional class argument: absent or `""` means "keep the
-    /// existing class" (the TS tests `cls &&`), anything else must be valid.
+    /// An optional class argument: absent or `""` means "keep the existing
+    /// class", anything else must be valid.
     pub fn parse_optional(name: Option<&str>) -> Result<Option<KvClass>, KvError> {
         match name {
             None | Some("") => Ok(None),
@@ -90,8 +90,8 @@ impl KvClass {
         }
     }
 
-    /// A stored `class` column. The TS casts it unchecked, so an unknown value
-    /// is neither private nor readonly: it behaves as readwrite.
+    /// A stored `class` column; an unknown value (only possible in a
+    /// hand-edited database) behaves as readwrite.
     fn from_column(s: &str) -> KvClass {
         KvClass::parse(s).unwrap_or(KvClass::Readwrite)
     }
@@ -99,7 +99,7 @@ impl KvClass {
 
 #[derive(Debug)]
 pub enum KvError {
-    /// A write would exceed a per-site quota (`KvQuotaError`); the message is
+    /// A write would exceed a per-site quota; the message is
     /// what server code sees, e.g. `site storage limit exceeded (1000 bytes)`.
     Quota(String),
     /// `invalid kv class: <name>`.
@@ -162,7 +162,7 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// `Date.now()`.
+/// Milliseconds since the Unix epoch.
 pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -187,13 +187,11 @@ impl Storage {
             .join("db.sqlite")
     }
 
-    /// `ensureDb`: the site's cached connection, opening (and creating /
+    /// The site's cached connection, opening (and creating /
     /// migrating) the database on first use.
     ///
-    /// Unlike the TS, which `mkdir -p`s `<site>/data`, only `data/` is created:
-    /// the site directory must already exist. Every caller checks that first
-    /// anyway, and it stops a request racing a site deletion from resurrecting
-    /// the directory.
+    /// Only `data/` is created: the site directory must already exist, so a
+    /// request racing a site deletion can't resurrect the directory.
     fn db(&self, site: &str) -> Result<Db, KvError> {
         let mut dbs = lock(&self.inner.dbs);
         if let Some(db) = dbs.get(site) {
@@ -222,7 +220,7 @@ impl Storage {
         self.db(site).map(|_| ())
     }
 
-    /// `closeDb`: close and forget the site's connection (site deletion), so the
+    /// Close and forget the site's connection (site deletion), so the
     /// files can be removed and a recreated site of the same name starts fresh.
     pub fn close_db(&self, site: &str) {
         let db = lock(&self.inner.dbs).remove(site);
@@ -233,14 +231,14 @@ impl Storage {
 
     // --- meta (backend-only) -------------------------------------------------
 
-    /// `metaGet`: backend-only value for `key`.
+    /// Backend-only value for `key`.
     pub fn meta_get(&self, site: &str, key: &str) -> Result<Option<String>, KvError> {
         self.with(site, |conn| meta_get(conn, key))
     }
 
     /// `metaGet`, but without creating a database for a site that has none:
     /// `None` when `data/db.sqlite` doesn't exist. Used by read-only views
-    /// (the apex page), which the TS lets create a database in every site dir.
+    /// (the apex page), so listing sites never creates databases.
     pub fn meta_get_if_exists(&self, site: &str, key: &str) -> Result<Option<String>, KvError> {
         let cached = lock(&self.inner.dbs).contains_key(site);
         if !cached && !self.db_path(site).is_file() {
@@ -249,19 +247,19 @@ impl Storage {
         self.meta_get(site, key)
     }
 
-    /// `metaSet`: store a backend-only value (never broadcast).
+    /// Store a backend-only value (never broadcast).
     pub fn meta_set(&self, site: &str, key: &str, value: &str) -> Result<(), KvError> {
         self.with(site, |conn| meta_set(conn, key, value))
     }
 
     // --- kv ------------------------------------------------------------------
 
-    /// `kvClass`: the key's class; `Readwrite` if the key doesn't exist.
+    /// The key's class; `Readwrite` if the key doesn't exist.
     pub fn kv_class(&self, site: &str, key: &str) -> Result<KvClass, KvError> {
         self.with(site, |conn| class_of(conn, key))
     }
 
-    /// `kvGet`: the stored text, or `None`.
+    /// The stored text, or `None`.
     pub fn kv_get(&self, site: &str, key: &str) -> Result<Option<String>, KvError> {
         self.with(site, |conn| {
             Ok(conn
@@ -322,7 +320,7 @@ impl Storage {
         })
     }
 
-    /// `kvSetClass`: reclassify an existing key (no-op if absent, no event).
+    /// Reclassify an existing key (no-op if absent, no event).
     pub fn kv_set_class(&self, site: &str, key: &str, cls: KvClass) -> Result<(), KvError> {
         self.with(site, |conn| {
             conn.prepare_cached("UPDATE kv SET class = ? WHERE key = ?")?
@@ -353,7 +351,7 @@ impl Storage {
         })
     }
 
-    /// `kvKeys`: every key, sorted (binary collation). Includes private keys:
+    /// Every key, sorted (binary collation). Includes private keys:
     /// backend use only.
     pub fn kv_keys(&self, site: &str) -> Result<Vec<String>, KvError> {
         self.with(site, |conn| keys(conn, "SELECT key FROM kv ORDER BY key"))
@@ -372,7 +370,7 @@ impl Storage {
 
     // --- logs ----------------------------------------------------------------
 
-    /// `appendLog`: persist a line from server/cron code, trim the table to the
+    /// Persist a line from server/cron code, trim the table to the
     /// retention window, and notify subscribers.
     pub fn append_log(
         &self,
@@ -403,7 +401,7 @@ impl Storage {
     }
 }
 
-/// Open (creating if needed) and migrate one database: the body of `ensureDb`.
+/// Open (creating if needed) and migrate one database.
 fn open_db(path: &Path) -> Result<Connection, KvError> {
     if let Some(data_dir) = path.parent() {
         match std::fs::create_dir(data_dir) {
@@ -522,7 +520,7 @@ fn text_of(v: ValueRef<'_>) -> String {
     }
 }
 
-/// `enforceQuota`: fail if writing (key, value) would push the site past a cap,
+/// Fail if writing (key, value) would push the site past a cap,
 /// else the projected byte / row totals to persist.
 fn enforce_quota(
     conn: &Connection,

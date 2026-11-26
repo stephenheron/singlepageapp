@@ -1,4 +1,4 @@
-//! Sandbox limits and knobs. Defaults are the Bun sandbox's constants.
+//! Sandbox limits and knobs.
 
 use std::future::Future;
 use std::io;
@@ -46,10 +46,8 @@ impl DnsResolver for SystemDns {
 pub struct SandboxConfig {
     /// QuickJS heap limit per context (64 MB).
     pub memory_limit: usize,
-    /// QuickJS stack limit per context. src/sandbox.ts set 1 MB, which in its
-    /// WASM QuickJS allowed ~4000 nested JS calls; native quickjs-ng (release
-    /// build) uses ~1 KB of C stack per call (~980 calls in 1 MB, short of the
-    /// pinned "f(1000) works"), so the default is 4 MB: about the same depth.
+    /// QuickJS stack limit per context. quickjs-ng (release build) uses ~1 KB
+    /// of C stack per JS call, so the 4 MB default allows ~4000 nested calls.
     /// Debug builds compile QuickJS at -O0 and get ~1/9 of that depth.
     pub max_stack: usize,
     /// Native stack of each context's worker thread. Must comfortably exceed

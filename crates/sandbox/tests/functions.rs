@@ -155,7 +155,7 @@ async fn thrown_errors_report_their_message() {
             "export default 42;",
             "server/err/not-fn.js must `export default` a function",
         ),
-        // Values the Bun sandbox stringified (probed with src/sandbox.ts's runModule).
+        // Thrown values without a message are stringified.
         (
             "obj",
             "export default () => { throw { a: 1 }; };",
@@ -172,7 +172,7 @@ async fn thrown_errors_report_their_message() {
         (
             "fn",
             "export default () => () => 1;",
-            "JSON Parse error: Unexpected identifier \"undefined\"",
+            "the handler returned a value JSON can't represent (a function or a symbol)",
         ),
         ("bad-input", "export default () => 1;", ""),
     ];
@@ -618,7 +618,7 @@ async fn a_cpu_bound_loop_is_interrupted_and_the_handler_recovers() {
 
     // try/catch can't swallow the interrupt, and a loop after an await is stopped
     // too. That loop runs as a promise job, whose interrupt leaves the call
-    // pending, so (as on Bun) it reports "deadline exceeded".
+    // pending, so it reports "deadline exceeded".
     env.write("server/spin2.js", "export default async () => { await null; try { for (;;) {} } catch (e) { return 'caught'; } };");
     assert_eq!(
         env.run("server/spin2.js", json!({}), 200).await,

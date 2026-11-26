@@ -1,7 +1,7 @@
 //! The context pool: up to `max_contexts_per_handler` contexts per (site, file),
 //! `max_contexts_total` overall, each a worker thread (see worker.rs).
 //!
-//! Lifecycle rules (each exists because of a real bug in the Bun version):
+//! Lifecycle rules:
 //! - A context runs one call at a time: it is dispatched only from the idle
 //!   list, and leaves it when dispatched.
 //! - It rejoins the idle list only when its worker says so, which it does only

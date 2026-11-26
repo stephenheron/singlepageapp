@@ -1,5 +1,5 @@
 //! The sandbox that runs untrusted site code (server functions and cron jobs)
-//! in QuickJS: the Rust port of src/sandbox.ts.
+//! in QuickJS.
 //!
 //! The public surface is [`Sandbox`] (`run_module`, `invalidate`,
 //! `invalidate_site`, `pool_snapshot`), the [`SandboxHost`] trait the server
@@ -59,7 +59,7 @@ impl RunOptions {
 pub enum RunResult {
     /// The JSON text of the handler's return value (`undefined` -> `null`).
     Ok(String),
-    /// The handler (or loading it) failed; the message as the Bun sandbox gave it.
+    /// The handler (or loading it) failed, with the error's message.
     Error(String),
     /// Out of time: "interrupted" (CPU-bound code was stopped) or "deadline
     /// exceeded" (still awaiting at the deadline). The server answers 504.
@@ -69,7 +69,7 @@ pub enum RunResult {
 }
 
 impl RunResult {
-    /// The `error` text src/sandbox.ts reported, if this is not `Ok`.
+    /// The error text, if this is not `Ok`.
     pub fn error_message(&self) -> Option<&str> {
         match self {
             RunResult::Ok(_) => None,

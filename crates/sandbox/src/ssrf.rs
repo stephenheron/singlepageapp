@@ -1,16 +1,13 @@
 //! The SSRF guard for sandbox `fetch`: which destinations are off limits.
 //!
-//! Same rules as src/sandbox.ts's `isBlockedHost` / `blockedHostReason`
-//! (loopback, "this network", RFC 1918, link-local incl. cloud metadata, IPv6
-//! loopback / unspecified / link-local / ULA, `localhost` names), but checked
-//! on parsed [`IpAddr`]s rather than strings, so every spelling of an address is
+//! Blocked: loopback, "this network", RFC 1918, link-local incl. cloud
+//! metadata, IPv6 loopback / unspecified / link-local / ULA, and `localhost`
+//! names. Addresses are checked as parsed [`IpAddr`]s, so every spelling is
 //! caught: IPv4-mapped IPv6 in hex form (`::ffff:7f00:1`, which is what URL
 //! parsing produces from `[::ffff:127.0.0.1]`) and the deprecated
 //! IPv4-compatible form (`::7f00:1`) both evaluate the embedded IPv4 address.
-//!
-//! One deliberate change: Bun's string check also blocked any *hostname*
-//! starting with `fc` or `fd` (meant for IPv6 ULA literals), so e.g.
-//! `fdic.gov` was refused. Here the ULA rule only applies to IPv6 addresses.
+//! The ULA rule applies to IPv6 addresses only, so a hostname such as
+//! `fdic.gov` is not refused.
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 
@@ -65,8 +62,8 @@ pub fn is_blocked_host(hostname: &str) -> bool {
     if let Ok(ip) = addr.parse::<IpAddr>() {
         return is_blocked_ip(ip);
     }
-    // Dotted quads std rejects but Bun's regex accepted ("127.000.0.1", "10.0.0.999"):
-    // judged on the first two numbers, as before.
+    // Dotted quads that aren't valid addresses ("127.000.0.1", "10.0.0.999")
+    // are judged on their first two numbers, in case a resolver accepts them.
     let parts: Vec<&str> = h.split('.').collect();
     if parts.len() == 4
         && parts
@@ -85,7 +82,7 @@ pub fn is_blocked_host(hostname: &str) -> bool {
     false
 }
 
-/// `blockedHostReason`: rejects blocked literals up front, then rejects the name
+/// Rejects blocked literals up front, then rejects the name
 /// if it did not resolve or if ANY resolved address is blocked (a public name
 /// with a private A record, i.e. DNS rebinding). `resolved` is the outcome of
 /// resolving `hostname`; it is only consulted for names that pass the literal

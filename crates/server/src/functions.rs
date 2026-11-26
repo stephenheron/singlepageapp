@@ -23,7 +23,7 @@ use crate::static_files::decode_text;
 /// Wall-clock budget per request (`SERVER_DEADLINE_MS`): allows slow outbound fetches.
 pub const SERVER_DEADLINE: Duration = Duration::from_secs(60);
 
-/// `handleServer`: run the site's handler for this `/__fn` request. `user_id`
+/// Run the site's handler for this `/__fn` request. `user_id`
 /// is the verified visitor id (`ctx.user.id`); the `fn` rate limit has already
 /// been applied.
 pub async fn handle_fn(
@@ -88,10 +88,10 @@ fn not_found() -> Res {
     http::error(StatusCode::NOT_FOUND, "not found")
 }
 
-/// The body as `req.text()` gives it (UTF-8, BOM dropped, invalid sequences
-/// replaced); never read for GET and HEAD. A body over the global cap (only
-/// possible when chunked: a declared length over it was refused up front) or
-/// one that fails mid-read is `""`, as the TS's `catch` makes it.
+/// The body as text (UTF-8, BOM dropped, invalid sequences replaced); never
+/// read for GET and HEAD. A body over the global cap (only possible when
+/// chunked: a declared length over it was refused up front) or one that fails
+/// mid-read is `""`.
 async fn read_text_body(method: &Method, body: Body, cap: u64) -> String {
     if method == Method::GET || method == Method::HEAD {
         return String::new();

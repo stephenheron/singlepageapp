@@ -183,8 +183,8 @@ enum Wait {
 
 impl Worker<'_> {
     fn serve(&mut self, mut job: Job) {
-        // Build the context. Bun had no time limit here (a module whose top level
-        // spins hung forever); this one is bounded by the first call's budget.
+        // Build the context, bounded by the first call's budget (a module whose
+        // top level never finishes can't hang the worker).
         self.interrupt.set_limit(Instant::now() + job.deadline);
         self.host
             .begin_call(Instant::now() + job.deadline, &job.source, job.rt.clone());

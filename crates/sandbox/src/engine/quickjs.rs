@@ -29,10 +29,10 @@ use crate::text;
 
 pub(crate) struct QuickJs;
 
-/// The intrinsics of the Bun sandbox's QuickJS build. quickjs-ng's
-/// `JS_NewContext` also adds native `performance`, `atob`/`btoa` and
-/// `DOMException`, which would pre-empt the runtime's polyfills; leaving them
-/// out keeps the same objects (and behaviour) as before.
+/// The engine intrinsics each context gets. quickjs-ng's `JS_NewContext` also
+/// adds native `performance`, `atob`/`btoa` and `DOMException`, which would
+/// pre-empt the runtime's own; they are left out so there is one
+/// implementation of each.
 type Intrinsics = (
     rquickjs::context::intrinsic::Date,
     rquickjs::context::intrinsic::Eval,
@@ -455,8 +455,8 @@ fn arg_number<'js>(_ctx: &Ctx<'js>, args: &Rest<Value<'js>>, i: usize) -> rquick
     }
 }
 
-/// What src/sandbox.ts reported for a thrown/rejected value: its `message` if it
-/// has one, else `String(value)`.
+/// The message for a thrown/rejected value: its `message` if it has one
+/// (with the location for a `SyntaxError`), else `String(value)`.
 fn value_message<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> String {
     if let Some(obj) = v.as_object()
         && let Ok(m) = obj.get::<_, Value>("message")
@@ -558,9 +558,8 @@ impl<'js> Session for QjsSession<'js> {
             None => return CallStatus::Pending,
             Some(Ok(v)) => match v.as_string().map(|s| s.to_string()) {
                 Some(Ok(s)) => Ok(s),
-                // JSON.stringify gave undefined (e.g. a function was returned);
-                // src/sandbox.ts then failed in JSON.parse("undefined").
-                _ => Err("JSON Parse error: Unexpected identifier \"undefined\"".to_owned()),
+                // JSON.stringify gave undefined: a function or symbol was returned.
+                _ => Err("the handler returned a value JSON can't represent (a function or a symbol)".to_owned()),
             },
             Some(Err(e)) => Err(self.error_message(e)),
         };

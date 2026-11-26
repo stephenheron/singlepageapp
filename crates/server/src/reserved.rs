@@ -5,8 +5,8 @@
 /// `/__fn` (`FN_PREFIX`).
 pub const FN_PREFIX: &str = "/__fn";
 
-/// Which reserved route family a path belongs to, using the TS prefix rules
-/// (`/__kvx` is not `/__kv`; `/__me/...` is `/__me`).
+/// Which reserved route family a path belongs to: the prefix followed by the
+/// end of the path or a `/` (`/__kvx` is not `/__kv`; `/__me/...` is `/__me`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Reserved {
     Me,

@@ -1,4 +1,4 @@
-// src/sandbox-runtime/small.js for the Rust sandbox (bundled in its place; see
+// src/sandbox-runtime/small.js with native parts (bundled in its place; see
 // tools/build-runtime.ts): the same APIs, but atob/btoa are native instead of
 // the `base-64` package, whose string-building loops are slow in QuickJS.
 // Behaviour is the package's: the same accepted input and the same

@@ -1,4 +1,4 @@
-//! The per-site event stream, `/__events` (`src/events.ts`): one WebSocket per
+//! The per-site event stream, `/__events`: one WebSocket per
 //! page carrying JSON frames `{type, data}`:
 //!
 //! - `change`: live reload, `data` is the browser path of an uploaded or
@@ -49,15 +49,14 @@ use tokio::sync::{mpsc, oneshot};
 pub enum KvChange<'a> {
     /// `value` is the stored text, exactly as written.
     Set { key: &'a str, value: &'a str },
-    /// Sent for every client-visible delete, including of keys that didn't exist
-    /// (as the Bun server does).
+    /// Sent when a client-visible key is removed.
     Delete { key: &'a str },
 }
 
-/// One persisted log line (`appendLog`).
+/// One persisted log line.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LogEntry {
-    /// Epoch milliseconds, as stored in `logs.ts`.
+    /// Epoch milliseconds, as stored in `logs.ts` (the column).
     pub ts: i64,
     pub source: String,
     pub level: String,
@@ -67,8 +66,8 @@ pub struct LogEntry {
 /// Receiver for storage change notifications.
 ///
 /// Called after the write has committed, while the site's database lock is
-/// still held, so notifications for one site arrive in commit order (the Bun
-/// server is single-threaded and gets this for free). Implementations must
+/// still held, so notifications for one site arrive in commit order.
+/// Implementations must
 /// therefore be quick and non-blocking (e.g. push onto per-socket channels) and
 /// must not call back into [`crate::kv::Storage`] for the same site.
 pub trait StorageEvents: Send + Sync {
@@ -145,8 +144,8 @@ pub fn matches(patterns: &[String], key: &str) -> bool {
     })
 }
 
-/// `onSubMessage`: the new pattern set if `raw` is a valid sub message, else
-/// `None` (ignored). Duplicates collapse, as in a JS `Set`.
+/// The new pattern set if `raw` is a valid sub message, else
+/// `None` (ignored). Duplicate patterns are kept once.
 pub fn parse_sub(raw: &str) -> Option<Vec<String>> {
     let msg: serde_json::Value = serde_json::from_str(raw).ok()?;
     let obj = msg.as_object()?;

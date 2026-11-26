@@ -31,7 +31,7 @@ impl ServerHost {
 }
 
 /// A storage failure as user code sees it: the thrown `Error`'s message.
-/// Quota errors keep their kind (the sandbox reports them as `KvQuotaError`).
+/// Quota errors keep their kind (the sandbox reports them as quota errors).
 fn host_error(e: KvError) -> HostError {
     match e {
         KvError::Quota(msg) => HostError::quota(msg),
@@ -145,7 +145,7 @@ mod tests {
         h.kv_set("s", "a", "1", None).expect("set");
         h.kv_set("s", "p", "\"secret\"", Some("private"))
             .expect("set private");
-        // "" from JS keeps the existing class.
+        // An empty class keeps the existing one.
         h.kv_set("s", "p", "\"again\"", Some(""))
             .expect("keep class");
         assert_eq!(h.kv_get("s", "a").expect("get"), Some("1".to_owned()));

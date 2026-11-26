@@ -1,12 +1,10 @@
 // Builds the sandbox's web-platform runtime (src/sandbox-runtime/index.js and its
-// npm polyfills) into one IIFE script, as src/sandbox.ts's buildRuntime() does at
-// Bun server startup, and writes it to the checked-in artifact the Rust crate
-// embeds with include_str!.
+// npm polyfills) into one IIFE script with Bun.build, and writes it to the
+// checked-in artifact the sandbox crate embeds with include_str!.
 //
-// One difference: modules with a Rust-sandbox version in crates/sandbox/runtime/
-// are bundled in place of the shared ones (src/ stays as the live Bun server
-// needs it). They move the byte work of TextEncoder/TextDecoder, atob/btoa and
-// the base64 host crossing to native code; see each file's header.
+// Modules in crates/sandbox/runtime/ are bundled in place of the src/ ones of
+// the same name. They move the byte work of TextEncoder/TextDecoder, atob/btoa
+// and the base64 host crossing to native code; see each file's header.
 //
 //   bun crates/sandbox/tools/build-runtime.ts          # regenerate the artifact
 //   bun crates/sandbox/tools/build-runtime.ts --check  # exit 1 if it is stale

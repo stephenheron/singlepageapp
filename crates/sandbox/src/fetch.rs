@@ -1,5 +1,4 @@
-//! Host side of the VM's `fetch` (sandbox-runtime/fetch.js): JSON in, JSON out,
-//! the same contract as src/sandbox.ts's `hostFetch`.
+//! Host side of the VM's `fetch` (sandbox-runtime/fetch.js): JSON in, JSON out.
 //!
 //! SSRF: every hop's destination is checked (redirects are followed here, never
 //! by the client). A hostname is resolved once per hop, every address is

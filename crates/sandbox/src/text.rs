@@ -1,8 +1,8 @@
 //! Native halves of the Rust runtime's `TextEncoder` / `TextDecoder` and
 //! `atob` / `btoa` (crates/sandbox/runtime/text.js and small.js). The JS
 //! classes keep the web API (labels, options, streaming state, error types);
-//! the byte work happens here, because the pure-JS polyfills the Bun sandbox
-//! uses are O(n²) in QuickJS (encoding 1 MB took minutes).
+//! the byte work happens here, because pure-JS polyfills are O(n²) in
+//! QuickJS (encoding 1 MB took minutes).
 //!
 //! The engine exposes these as `__host_utf8_*`, `__host_atob` and `__host_btoa`.
 //! Unlike the other `__host_*` functions they are not part of the sandbox
@@ -35,7 +35,7 @@ pub(crate) fn utf8_decode(bytes: &[u8], fatal: bool, strip_bom: bool) -> Option<
     }
 }
 
-/// `encodeInto`: the longest prefix of `s` whose UTF-8 fits in `cap` bytes
+/// The longest prefix of `s` whose UTF-8 fits in `cap` bytes
 /// without splitting a character, and how many UTF-16 code units it covers.
 pub(crate) fn encode_into_prefix(s: &str, cap: usize) -> (&str, usize) {
     if s.len() <= cap {
@@ -54,7 +54,7 @@ pub(crate) fn encode_into_prefix(s: &str, cap: usize) -> (&str, usize) {
     (&s[..end], units)
 }
 
-/// `atob` exactly as the `base-64` package the Bun sandbox uses: drop
+/// `atob` (the HTML standard's forgiving-base64 decode): drop
 /// `[\t\n\f\r ]`, strip one or two trailing `=` when the length is a multiple
 /// of 4, then reject a length of 4n+1 or anything outside `[+/0-9A-Za-z]`.
 /// Leftover bits of a partial final group are ignored. The result is a binary

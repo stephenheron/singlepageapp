@@ -575,7 +575,7 @@ async fn apex_listing() {
     assert!(page.contains(r#"<span class="sub">other.localhost</span>"#));
     assert!(!page.contains("stray-file"));
     assert!(page.contains("Deployed just now"));
-    // Listing sites never creates their databases (the TS creates one per site).
+    // Listing sites never creates their databases.
     assert!(!s.sites.path().join("demo/data").exists());
     assert!(!s.sites.path().join("other/data").exists());
     // Any path on the apex host is the listing.

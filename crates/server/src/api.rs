@@ -180,7 +180,7 @@ fn bearer(headers: &HeaderMap) -> Option<&str> {
     (scheme.eq_ignore_ascii_case("bearer") && !token.is_empty()).then_some(token)
 }
 
-/// `secretEquals`: constant-time over the UTF-8 bytes (false on length mismatch).
+/// Constant-time over the UTF-8 bytes (false on length mismatch).
 pub fn secret_equals(a: &str, b: &str) -> bool {
     a.len() == b.len() && bool::from(a.as_bytes().ct_eq(b.as_bytes()))
 }
@@ -189,7 +189,7 @@ fn is_admin(state: &AppState, headers: &HeaderMap) -> bool {
     bearer(headers).is_some_and(|t| secret_equals(t, &state.config().app_token))
 }
 
-/// `hashKey`: hex SHA-256, what is stored instead of the key.
+/// Hex SHA-256, what is stored instead of the key.
 pub fn hash_key(raw: &str) -> String {
     Sha256::digest(raw.as_bytes())
         .iter()
@@ -197,7 +197,7 @@ pub fn hash_key(raw: &str) -> String {
         .collect()
 }
 
-/// `generateDeployKey`: `sp_` + 32 random bytes, base64url without padding.
+/// `sp_` + 32 random bytes, base64url without padding.
 pub fn generate_deploy_key() -> Result<String, KvError> {
     let mut bytes = [0u8; 32];
     getrandom::fill(&mut bytes).map_err(|e| KvError::Io(io::Error::other(e.to_string())))?;
@@ -207,14 +207,14 @@ pub fn generate_deploy_key() -> Result<String, KvError> {
     ))
 }
 
-/// `setSiteDeployKey`: issue a key, store only its hash, return the raw key.
+/// Issue a key, store only its hash, return the raw key.
 fn set_site_deploy_key(storage: &Storage, site: &str) -> Result<String, KvError> {
     let raw = generate_deploy_key()?;
     storage.meta_set(site, kv::DEPLOY_KEY_META, &hash_key(&raw))?;
     Ok(raw)
 }
 
-/// `verifyDeployKey`: a site with no stored hash accepts no key.
+/// A site with no stored hash accepts no key.
 fn verify_deploy_key(storage: &Storage, site: &str, token: &str) -> Result<bool, KvError> {
     Ok(match storage.meta_get(site, kv::DEPLOY_KEY_META)? {
         Some(stored) if !stored.is_empty() => secret_equals(&hash_key(token), &stored),
@@ -251,7 +251,7 @@ fn lifecycle_lock() -> &'static Mutex<()> {
     LOCK.get_or_init(|| Mutex::new(()))
 }
 
-/// `uniqueSiteName`: `base`, else `base-1`, `base-2`, ... among the
+/// `base`, else `base-1`, `base-2`, ... among the
 /// directories in the sites dir (a stray file of that name doesn't count).
 fn unique_site_name(sites_dir: &Path, base: &str) -> String {
     let existing: std::collections::HashSet<String> = std::fs::read_dir(sites_dir)
@@ -878,7 +878,7 @@ mod tests {
                 verify: false
             })
         );
-        // The TS regex's greedy `(?:/([^/]+))?` takes `verify` as the domain.
+        // One segment after `domains/` is always a domain, even "verify".
         assert_eq!(
             m(Method::POST, "/api/sites/demo/domains/verify"),
             Some(ApiRoute::Domains {
@@ -912,7 +912,7 @@ mod tests {
 
     #[test]
     fn slugs() {
-        // Each pair measured against the Bun server's POST /api/sites.
+        // Lower-cased; runs of anything but a-z and 0-9 become one `-`.
         for (input, slug) in [
             ("My Cool Site!", "my-cool-site"),
             ("  --Hello__World--  ", "hello-world"),

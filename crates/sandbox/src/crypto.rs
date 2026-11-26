@@ -1,6 +1,6 @@
 //! Host halves of the runtime's crypto bridges (sandbox-runtime/host-bridges.js
 //! and the CLI's node:crypto shim): `__host_crypto`, `__host_random`,
-//! `__host_uuid`. JSON shapes are byte-compatible with src/sandbox.ts.
+//! `__host_uuid`, which take and return JSON text.
 
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;

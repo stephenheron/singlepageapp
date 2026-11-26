@@ -1,13 +1,13 @@
-// TextEncoder / TextDecoder for the Rust sandbox, bundled in place of
-// src/sandbox-runtime/text.js (see tools/build-runtime.ts).
+// TextEncoder / TextDecoder, bundled in place of src/sandbox-runtime/text.js
+// (see tools/build-runtime.ts).
 //
-// The Bun sandbox's polyfill (text-encoding-utf-8) is O(n²) in QuickJS: 256 KB
+// The pure-JS polyfill (text-encoding-utf-8) is O(n²) in QuickJS: 256 KB
 // took seconds and 2 MB ran out of heap. Here the classes are thin wrappers and
 // the UTF-8 work is native (src/text.rs): strings go to the host as-is (made
 // well-formed first, as the standard's USVString conversion does), bytes go as
 // base64 from the engine's native Uint8Array.prototype.toBase64.
 //
-// Kept from the polyfill (both servers agree): the fatal error is
+// Kept from the polyfill: the fatal error is
 // TypeError("Decoder error"); option bags that aren't objects throw
 // TypeError("Could not convert argument to dictionary"). Otherwise this
 // follows the Encoding Standard: every UTF-8 label, RangeError for others,

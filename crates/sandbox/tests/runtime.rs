@@ -1,8 +1,6 @@
-//! Port of src/sandbox-runtime.test.ts and the sandbox-level scenarios of
-//! conformance/sandbox.test.ts: the web-platform runtime, the raw `__host_*`
-//! functions deployed bundles call, and the SSRF-guarded fetch, against a local
-//! target server. Where the conformance version of a scenario is a superset of
-//! the src/ one, the test asserts both.
+//! The sandbox-level scenarios of conformance/sandbox.test.ts: the
+//! web-platform runtime, the raw `__host_*` functions bundles call, and the
+//! SSRF-guarded fetch, against a local target server.
 #![allow(clippy::unwrap_used)]
 
 mod common;
@@ -355,18 +353,17 @@ async fn the_global_object_matches_the_bun_sandbox() {
     let v = t
         .run("return Object.getOwnPropertyNames(globalThis).sort();")
         .await;
-    // The Bun sandbox's list (quickjs-emscripten 0.32 + runtime + prelude), plus
-    // the driver's per-call globals (a test module, not a /__fn file, adds none).
-    let mut bun: Vec<&str> = "AbortController AbortSignal AggregateError Array ArrayBuffer BigInt BigInt64Array BigUint64Array Boolean CryptoKey DOMException DataView Date Error EvalError Event EventTarget FinalizationRegistry Float16Array Float32Array Float64Array FormData Function Headers Infinity Int16Array Int32Array Int8Array InternalError Iterator JSON Map Math NaN Number Object Promise Proxy RangeError ReferenceError Reflect RegExp Request Response Set SharedArrayBuffer String Symbol SyntaxError TextDecoder TextEncoder TypeError URIError URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet __core-js_shared__ __ctx __env __handler __host_clear_sleep __host_crypto __host_fetch __host_kv_get __host_kv_keys __host_kv_remove __host_kv_set __host_kv_set_class __host_log __host_random __host_sleep __host_uuid __input __makeUser __user atob btoa clearInterval clearTimeout console crypto decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval fetch global globalThis isFinite isNaN parseFloat parseInt performance process queueMicrotask self setInterval setTimeout structuredClone undefined unescape".split(' ').collect();
-    // quickjs-ng additionally has these standard built-ins.
-    bun.extend([
+    // The engine's built-ins, the runtime and the prelude, plus the driver's
+    // per-call globals (a test module, not a /__fn file, adds none).
+    let mut globals: Vec<&str> = "AbortController AbortSignal AggregateError Array ArrayBuffer BigInt BigInt64Array BigUint64Array Boolean CryptoKey DOMException DataView Date Error EvalError Event EventTarget FinalizationRegistry Float16Array Float32Array Float64Array FormData Function Headers Infinity Int16Array Int32Array Int8Array InternalError Iterator JSON Map Math NaN Number Object Promise Proxy RangeError ReferenceError Reflect RegExp Request Response Set SharedArrayBuffer String Symbol SyntaxError TextDecoder TextEncoder TypeError URIError URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet __core-js_shared__ __ctx __env __handler __host_clear_sleep __host_crypto __host_fetch __host_kv_get __host_kv_keys __host_kv_remove __host_kv_set __host_kv_set_class __host_log __host_random __host_sleep __host_uuid __input __makeUser __user atob btoa clearInterval clearTimeout console crypto decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval fetch global globalThis isFinite isNaN parseFloat parseInt performance process queueMicrotask self setInterval setTimeout structuredClone undefined unescape".split(' ').collect();
+    globals.extend([
         "AsyncDisposableStack",
         "Atomics",
         "DisposableStack",
         "SuppressedError",
     ]);
-    bun.sort();
-    assert_eq!(v, json!(bun));
+    globals.sort();
+    assert_eq!(v, json!(globals));
 }
 
 // --- __host_* functions --------------------------------------------------------------
@@ -763,8 +760,7 @@ async fn fetch_the_ssrf_guard_blocks_loopback_private_link_local_and_metadata_ho
         ("http://[fd00::1]/", "[fd00::1]"),
         ("http://0x7f000001/", "127.0.0.1"),
         ("http://2130706433/", "127.0.0.1"),
-        // Was "host did not resolve" by accident on Bun (QUIRK in the conformance
-        // suite); now blocked by the address check itself.
+        // IPv4-mapped IPv6: blocked by the address check itself.
         ("http://[::ffff:127.0.0.1]/", "[::ffff:7f00:1]"),
         ("http://[::ffff:a9fe:a9fe]/", "[::ffff:a9fe:a9fe]"),
     ];

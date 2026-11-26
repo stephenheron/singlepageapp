@@ -10,8 +10,8 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-/// A host call that failed. Surfaces in JS as a thrown `Error` with exactly
-/// `message` (e.g. `ctx.kv.set` over quota throws, as `kvSet` throwing does today).
+/// A host call that failed. Surfaces in site code as a thrown `Error` with
+/// exactly `message` (e.g. `ctx.kv.set` over quota throws).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HostError {
     pub kind: HostErrorKind,
@@ -20,7 +20,7 @@ pub struct HostError {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HostErrorKind {
-    /// A write would exceed a per-site storage quota (`KvQuotaError`).
+    /// A write would exceed a per-site storage quota.
     Quota,
     /// Anything else (an invalid kv class, a storage failure).
     Other,
@@ -49,15 +49,14 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
-/// What the sandbox needs from the server. Mirrors the kv.ts / env.ts /
-/// config.ts functions src/sandbox.ts imports.
+/// What the sandbox needs from the server: storage, logs and `.env`.
 pub trait SandboxHost: Send + Sync + 'static {
     /// `sites/<site>`: the root every script and module import must stay inside.
     fn site_dir(&self, site: &str) -> PathBuf;
-    /// `kvGet`: the stored JSON text, or `None`.
+    /// The stored JSON text, or `None`.
     fn kv_get(&self, site: &str, key: &str) -> Result<Option<String>, HostError>;
-    /// `kvSet`: `class` is `None` for "keep the existing class" (an empty string
-    /// from JS). Validates the class and enforces quotas.
+    /// `class` is `None` for "keep the existing class" (no class given in
+    /// site code). Validates the class and enforces quotas.
     fn kv_set(
         &self,
         site: &str,
@@ -69,11 +68,11 @@ pub trait SandboxHost: Send + Sync + 'static {
     fn kv_set_class(&self, site: &str, key: &str, class: &str) -> Result<(), HostError>;
     /// `kvRemove`.
     fn kv_remove(&self, site: &str, key: &str) -> Result<(), HostError>;
-    /// `kvKeys`: every key, sorted.
+    /// Every key, sorted.
     fn kv_keys(&self, site: &str) -> Result<Vec<String>, HostError>;
     /// `appendLog`. Infallible from the sandbox's point of view.
     fn append_log(&self, site: &str, source: &str, level: &str, message: &str);
-    /// `readSiteEnv`: the parsed `.env`, in file order (empty if absent).
+    /// The parsed `.env` (empty if absent).
     fn read_env(&self, site: &str) -> Vec<(String, String)>;
 }
 

@@ -1,7 +1,8 @@
 //! The native TextEncoder / TextDecoder / atob / btoa (runtime/text.js,
 //! runtime/small.js, src/text.rs) and the byte paths that use them: fixed
-//! cases, large inputs, and a generated corpus compared with Bun's native
-//! TextEncoder/TextDecoder.
+//! cases, large inputs, and a generated corpus compared with a reference
+//! implementation of the Encoding Standard (Bun's native TextEncoder /
+//! TextDecoder, when `bun` is installed).
 #![allow(clippy::unwrap_used)]
 
 mod common;

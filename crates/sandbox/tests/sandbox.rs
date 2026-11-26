@@ -1,4 +1,4 @@
-//! Port of src/sandbox.test.ts: the SSRF guard, running handlers, module
+//! The SSRF guard, running handlers, module
 //! loading and reloads, ctx.user / ctx.env / ctx.kv, disposal and pool rules.
 #![allow(clippy::unwrap_used)]
 

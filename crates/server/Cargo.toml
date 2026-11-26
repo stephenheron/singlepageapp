@@ -1,7 +1,7 @@
 [package]
 name = "singlepage-server"
 version = "0.1.0"
-description = "single-page multi-tenant web host (Rust port of src/index.ts)"
+description = "single-page multi-tenant web host"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -16,15 +16,14 @@ name = "singlepage-server"
 path = "src/main.rs"
 
 [dependencies]
-# HTTP server. http1 only: Bun.serve speaks HTTP/1.1 and Caddy/kamal-proxy
-# terminate TLS + h2 in front of us.
+# HTTP server. http1 only: Caddy/kamal-proxy terminate TLS + h2 in front of us.
 # `ws`: the `/__events` WebSocket.
 axum = { version = "0.8.9", default-features = false, features = ["http1", "tokio", "ws"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "fs", "io-util", "signal", "sync", "time"] }
 # Streams file bodies (static assets can be large: video, wasm) without buffering.
 tokio-util = { version = "0.7", features = ["io"] }
-# WHATWG URL parsing: the Bun server routes on `new URL(req.url)`, so pathname
-# normalisation, host validation and query decoding must match the spec parser.
+# Request URLs: path normalisation (dot segments), host validation and query
+# decoding.
 url = "2.5.9"
 # Timestamps: the apex page's deploy times and cron schedules, all in UTC, so
 # no time zone database or system zone lookup is built in.
@@ -32,8 +31,7 @@ jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 # Per-site SQLite databases (`data/db.sqlite`), SQLite compiled in so the
 # image doesn't depend on the system library's version or build options.
 rusqlite = { version = "0.43.0", features = ["bundled"] }
-# API bodies and responses. Responses are derive(Serialize) structs so field
-# order matches the TS object literals.
+# API bodies and responses (derive(Serialize) structs, fields in a fixed order).
 serde = { version = "1.0.229", features = ["derive"] }
 # raw_value: a function's JSON result is passed through without re-serialising.
 serde_json = { version = "1.0.154", features = ["raw_value"] }

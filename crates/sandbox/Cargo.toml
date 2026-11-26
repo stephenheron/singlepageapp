@@ -1,7 +1,7 @@
 [package]
 name = "singlepage-sandbox"
 version = "0.1.0"
-description = "QuickJS sandbox for single-page server functions and cron jobs (Rust port of src/sandbox.ts)"
+description = "QuickJS sandbox for single-page server functions and cron jobs"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -12,7 +12,7 @@ publish.workspace = true
 # `parallel`: every runtime lives and dies on one worker thread.
 rquickjs = { version = "0.14.0", default-features = false, features = ["std", "loader"] }
 # Host fetch. No system-proxy (a proxy would bypass the SSRF pinning); rustls via
-# the platform verifier; the same content-codings Bun's fetch decodes.
+# the platform verifier; the content-codings browsers' fetch decodes.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "http2", "gzip", "brotli", "deflate", "zstd"] }
 tokio = { version = "1.54.1", features = ["rt", "sync", "time", "net"] }
 # For the raw HTTP reason phrase (statusText) reqwest stores in response extensions.

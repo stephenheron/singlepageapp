@@ -48,7 +48,7 @@ pub struct LastCheck {
     pub error: Option<String>,
 }
 
-/// One attached domain (`DomainRecord`); fields in the TS order.
+/// One attached domain, as stored in the site's meta table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DomainRecord {
     pub domain: String,
@@ -113,7 +113,7 @@ fn is_label(l: &str) -> bool {
         && !l.ends_with('-')
 }
 
-/// `normalizeDomain`: canonicalise a user-supplied domain (`input` is already
+/// Canonicalise a user-supplied domain (`input` is already
 /// `String(input ?? "")`), or the error message. Accepts a bare hostname,
 /// case- and trailing-dot-insensitive; rejects schemes, ports, paths, IPs,
 /// single labels, numeric TLDs, and anything under `BASE_DOMAIN` or
@@ -170,12 +170,12 @@ pub trait Resolve: Send + Sync {
     fn lookup<'a>(&'a self, hostname: &'a str) -> DnsFuture<'a>;
 }
 
-/// Real DNS, like `resolve4` + `resolve6` (c-ares) in the TS: the configured
+/// Real DNS (A and AAAA): the configured
 /// nameservers (`/etc/resolv.conf`), queried directly (no hosts file, no search
 /// domains), CNAME chains followed, and no answer caching, so a fresh `verify`
 /// sees fresh records. NXDOMAIN and NODATA are "no records" (`[]`); SERVFAIL,
-/// REFUSED, timeouts etc. fail the lookup, and as with `Promise.all` either
-/// family failing fails the whole lookup, even if the other answered.
+/// REFUSED, timeouts etc. fail the lookup, and either family failing fails
+/// the whole lookup, even if the other answered.
 ///
 /// Why hickory rather than the system resolver (`getaddrinfo`): getaddrinfo
 /// consults `/etc/hosts`, applies search domains, and reports SERVFAIL and
@@ -298,7 +298,7 @@ fn read_records(storage: &Storage, site: &str) -> Result<Vec<DomainRecord>, KvEr
     Ok(parse_records(site, &raw))
 }
 
-/// `readRecords`: a JSON array of records; anything else is no records. A
+/// A JSON array of records; anything else is no records. A
 /// record that doesn't have the expected shape is skipped (and reported).
 pub fn parse_records(site: &str, raw: &str) -> Vec<DomainRecord> {
     if raw.is_empty() {
@@ -383,14 +383,14 @@ impl DomainIndex {
         }
     }
 
-    /// `siteForDomain`: the site served at `hostname` (lowercase, no port, no
+    /// The site served at `hostname` (lowercase, no port, no
     /// trailing dot) via an ACTIVE custom domain.
     pub fn site_for_domain(&self, hostname: &str) -> Option<String> {
         let routes = self.routes.read().unwrap_or_else(|e| e.into_inner());
         routes.active.get(hostname).cloned()
     }
 
-    /// `primaryDomain`: the site's active primary domain, its canonical host.
+    /// The site's active primary domain, its canonical host.
     pub fn primary_domain(&self, site: &str) -> Option<String> {
         let routes = self.routes.read().unwrap_or_else(|e| e.into_inner());
         routes.primary.get(site).cloned()
@@ -401,7 +401,7 @@ impl DomainIndex {
         read_records(storage, site)
     }
 
-    /// `addDomain`: attach as pending. Primary when `primary` is true, or by
+    /// Attach as pending. Primary when `primary` is true, or by
     /// default when the site has no primary yet; re-adding an attached domain
     /// keeps its record and only applies `primary`.
     pub fn add(
@@ -447,7 +447,7 @@ impl DomainIndex {
         Ok(records[idx].clone())
     }
 
-    /// `removeDomain`: false if the site didn't have it.
+    /// False if the site didn't have it.
     pub fn remove(&self, storage: &Storage, site: &str, domain: &str) -> Result<bool, KvError> {
         let mut owners = self.owners();
         let records = read_records(storage, site)?;
@@ -465,7 +465,7 @@ impl DomainIndex {
         Ok(true)
     }
 
-    /// `setPrimary`: make `domain` the primary, or clear it with `None`.
+    /// Make `domain` the primary, or clear it with `None`.
     pub fn set_primary(
         &self,
         storage: &Storage,
@@ -487,14 +487,14 @@ impl DomainIndex {
         Ok(records)
     }
 
-    /// `forgetSite`: a deleted site's domains stop routing and passing the TLS
+    /// A deleted site's domains stop routing and passing the TLS
     /// gate (its meta table goes with its directory).
     pub fn forget_site(&self, site: &str) {
         self.owners().retain(|_, s| s != site);
         self.refresh_routes(site, &[]);
     }
 
-    /// `serverIps`: `SINGLEPAGE_PUBLIC_IPS`, else what `BASE_DOMAIN` resolves to.
+    /// `SINGLEPAGE_PUBLIC_IPS`, else what `BASE_DOMAIN` resolves to.
     async fn server_ips(&self) -> DnsResult {
         if !self.public_ips.is_empty() {
             return Ok(self.public_ips.clone());
@@ -610,7 +610,7 @@ async fn blocking<T: Send + 'static>(
     }
 }
 
-/// `verifyDomain`: re-check DNS and persist the outcome.
+/// Re-check DNS and persist the outcome.
 pub async fn verify_domain(
     state: &AppState,
     site: &str,
@@ -662,7 +662,7 @@ pub async fn set_primary(
     .await
 }
 
-/// `sweepPending`: re-check every pending domain once, one at a time.
+/// Re-check every pending domain once, one at a time.
 pub async fn sweep_pending(state: &AppState) {
     for (domain, site) in state.domains().attached() {
         let (s, d) = (site.clone(), domain.clone());
@@ -688,7 +688,7 @@ pub async fn sweep_pending(state: &AppState) {
     }
 }
 
-/// `startDomainSweep`: re-check pending domains every
+/// Re-check pending domains every
 /// [`crate::Config::domain_sweep`] (first run one interval after start). Runs
 /// until the returned task is aborted.
 pub fn start_sweep(state: AppState) -> tokio::task::JoinHandle<()> {
@@ -811,16 +811,16 @@ mod tests {
         );
     }
 
-    // `JSON.stringify(records)` as the Bun server stores it (a pending record
-    // with a failed check and an active primary), byte for byte.
-    const BUN_RECORDS: &str = r#"[{"domain":"a.example.invalid","status":"pending","primary":false,"addedAt":1764000000000,"verifiedAt":null,"lastCheck":{"at":1764000000123,"ips":[],"error":"no A/AAAA records yet"}},{"domain":"shop.example.com","status":"active","primary":true,"addedAt":1764000000001,"verifiedAt":1764000000500,"lastCheck":{"at":1764000000500,"ips":["203.0.113.10"],"error":null}},{"domain":"new.example.com","status":"pending","primary":false,"addedAt":1764000000002,"verifiedAt":null,"lastCheck":null}]"#;
+    // Stored records (a pending record with a failed check and an active
+    // primary), which must round-trip byte for byte.
+    const RECORDS: &str = r#"[{"domain":"a.example.invalid","status":"pending","primary":false,"addedAt":1764000000000,"verifiedAt":null,"lastCheck":{"at":1764000000123,"ips":[],"error":"no A/AAAA records yet"}},{"domain":"shop.example.com","status":"active","primary":true,"addedAt":1764000000001,"verifiedAt":1764000000500,"lastCheck":{"at":1764000000500,"ips":["203.0.113.10"],"error":null}},{"domain":"new.example.com","status":"pending","primary":false,"addedAt":1764000000002,"verifiedAt":null,"lastCheck":null}]"#;
 
     #[test]
-    fn bun_records_round_trip() {
-        let records = parse_records("s", BUN_RECORDS);
+    fn records_round_trip() {
+        let records = parse_records("s", RECORDS);
         assert_eq!(records.len(), 3);
         assert_eq!(records[1].status, DomainStatus::Active);
-        assert_eq!(serde_json::to_string(&records).expect("json"), BUN_RECORDS);
+        assert_eq!(serde_json::to_string(&records).expect("json"), RECORDS);
         assert!(parse_records("s", "").is_empty());
         assert!(parse_records("s", "{}").is_empty());
         assert!(parse_records("s", "nope").is_empty());

@@ -1,10 +1,10 @@
-//! The browser-facing KV store, `/__kv` (`handleKv` in `src/kv.ts`), and the
+//! The browser-facing KV store, `/__kv`, and the
 //! size-limited body reader it shares with `/__me/kv`.
 //!
 //! ```text
 //! GET    /__kv          -> ["key", ...]   (private and user:* keys excluded)
 //! GET    /__kv/<key>    -> stored value    (404 "null" if absent or private)
-//! PUT    /__kv/<key>    -> store the body  (403 if read-only, 413 over 256 KB, 507 over quota)
+//! PUT    /__kv/<key>    -> store the body  (400 if not JSON, 403 if read-only, 413 over 256 KB, 507 over quota)
 //! DELETE /__kv/<key>    -> remove the key  (403 if read-only)
 //! ```
 
@@ -73,7 +73,7 @@ fn too_large() -> Res {
     )
 }
 
-/// `readLimitedBody`: the body as text (`req.text()`: UTF-8, BOM dropped,
+/// The body as text (UTF-8, BOM dropped,
 /// invalid sequences replaced), or a `413 {"error":"value too large"}` when the
 /// declared Content-Length or the decoded text's UTF-8 length exceeds `limit`.
 ///

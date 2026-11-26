@@ -15,7 +15,7 @@
 //! GET    /__me            -> { id }
 //! GET    /__me/kv         -> ["key", ...]   (namespace stripped)
 //! GET    /__me/kv/<key>   -> stored value (404 "null" if absent)
-//! PUT    /__me/kv/<key>   -> store the body (413 over 256 KB, 507 over quota)
+//! PUT    /__me/kv/<key>   -> store the body (400 if not JSON, 413 over 256 KB, 507 over quota)
 //! DELETE /__me/kv/<key>   -> remove the key
 //! ```
 //!

@@ -1,4 +1,4 @@
-// src/sandbox-runtime/host-bridges.js for the Rust sandbox (bundled in place of
+// src/sandbox-runtime/host-bridges.js with a native base64 crossing (bundled in place of
 // every `./host-bridges.js` import; see tools/build-runtime.ts). It runs the
 // shared module unchanged and replaces only the base64 crossing it exports to
 // fetch.js: the shared helpers build a binary string a byte at a time, which

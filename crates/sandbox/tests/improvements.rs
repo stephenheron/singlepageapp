@@ -1,4 +1,4 @@
-//! The deliberate improvements over the Bun sandbox: real concurrency, a
+//! Isolation and robustness: real concurrency, a
 //! wall-clock deadline for async waits, SSRF address pinning, the `/__fn` path
 //! helper, the global context cap, and robust teardown under stress.
 #![allow(clippy::unwrap_used)]
@@ -19,7 +19,7 @@ use singlepage_sandbox::{DnsResolver, FnPathError, RunOptions, RunResult, fn_rel
 
 // --- 1. concurrency ----------------------------------------------------------------
 
-/// On Bun a CPU-bound handler froze the whole server. Here it occupies only its
+/// A CPU-bound handler occupies only its
 /// own context's thread: the caller's (single-threaded!) runtime keeps ticking,
 /// and other handlers and sites answer meanwhile.
 #[tokio::test(flavor = "current_thread")]
@@ -149,7 +149,7 @@ async fn awaiting_a_slow_fetch_times_out_at_the_deadline() {
 }
 
 /// Detached work that outlives deadline + grace is abandoned and its context
-/// retired (Bun kept it parked for up to the 55 s fetch timeout).
+/// retired rather than parked until the fetch timeout.
 #[tokio::test(flavor = "multi_thread")]
 async fn detached_work_past_the_grace_retires_the_context() {
     let target = Target::start().await;
@@ -171,7 +171,7 @@ async fn detached_work_past_the_grace_retires_the_context() {
     );
 }
 
-/// A module whose top level never finishes is bounded too (Bun hung forever).
+/// A module whose top level never finishes is bounded too.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_spinning_module_top_level_is_interrupted() {
     let env = Env::new();
@@ -323,7 +323,7 @@ fn address_checks_cover_every_spelling() {
         "172.15.0.1",
         "192.169.0.1",
         "fec0::1",
-        // Names were blocked by Bun's string prefix check ("fc"/"fd"); not any more.
+        // Hostnames starting with "fc"/"fd" are names, not ULA addresses.
         "fdic.gov",
         "fcbarcelona.com",
     ];

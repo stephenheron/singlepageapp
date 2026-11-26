@@ -25,7 +25,7 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
-/// `resolveScript`: the absolute path of a site-relative script (leading slashes
+/// The absolute path of a site-relative script (leading slashes
 /// ignored), or `None` if it resolves outside the site root.
 pub(crate) fn resolve_script(root: &Path, relpath: &str) -> Option<PathBuf> {
     if relpath.contains('\0') {
@@ -55,7 +55,7 @@ fn dirname(p: &str) -> &str {
 
 /// The module normaliser: `requested` imported from module `base` (both
 /// site-relative names) -> the site-relative name of the imported module, or the
-/// exact error message src/sandbox.ts throws.
+/// error message the import fails with.
 pub(crate) fn resolve_import(root: &Path, base: &str, requested: &str) -> Result<String, String> {
     if requested.starts_with('/') || !(requested.starts_with("./") || requested.starts_with("../"))
     {
@@ -73,8 +73,7 @@ pub(crate) fn resolve_import(root: &Path, base: &str, requested: &str) -> Result
 /// Why [`fn_relpath`] refused a path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FnPathError {
-    /// Not valid percent-encoding / UTF-8 (`decodeURIComponent` throws; the Bun
-    /// server answered with its 500 error page).
+    /// Not valid percent-encoding / UTF-8. Answer 400.
     Malformed,
     /// Normalises outside `server/` (e.g. `/__fn/..%2fcron%2fjob`). Answer 404.
     OutsideServerDir,
@@ -85,9 +84,8 @@ pub enum FnPathError {
 /// `/__fn/a/b` -> `server/a/b.js`, `/__fn/a/` -> `server/a/index.js`, with the
 /// rest percent-decoded before mapping (so `/__fn/a%2Fb` -> `server/a/b.js`).
 ///
-/// Unlike src/server.ts's `relpathFor`, the result is lexically normalised and
-/// must stay inside `server/`: encoded traversal such as `/__fn/..%2fcron%2fjob`
-/// (which today runs `cron/job.js` over HTTP) is rejected.
+/// The result is lexically normalised and must stay inside `server/`: encoded
+/// traversal such as `/__fn/..%2fcron%2fjob` is rejected.
 pub fn fn_relpath(pathname: &str) -> Result<String, FnPathError> {
     let rest = if pathname == "/__fn" {
         ""
@@ -120,7 +118,7 @@ pub fn fn_relpath(pathname: &str) -> Result<String, FnPathError> {
     Ok(parts.join("/"))
 }
 
-/// `decodeURIComponent`: `None` on a bad escape or invalid UTF-8.
+/// Percent-decode; `None` on a bad escape or invalid UTF-8.
 fn percent_decode(s: &str) -> Option<String> {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
