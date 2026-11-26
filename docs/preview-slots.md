@@ -1,6 +1,6 @@
 # Plan: preview slots and releases (preview → promote → live, with history)
 
-Status: in progress. Scope is the server (`crates/server`, `crates/sandbox`)
+Status: server side done (rollout steps 1–5); CLI and docs to do. Scope is the server (`crates/server`, `crates/sandbox`)
 and the `singlepage` CLI (`cli/singlepage`).
 
 ## Problem
@@ -147,17 +147,18 @@ small and immutable:
   so it's one filesystem.
 - **History is append-only.** Rolling back to `v4` while on `v7` writes `v8`
   with `source: "rollback", restoredFrom: 4`. Rolling back again goes to `v7`.
-- **IDs are per-site integers**, `max + 1` under the site's release lock.
-  Manifests are written to a temp file and renamed.
+- **IDs are per-site integers**, `max + 1`. Manifests are written to a temp
+  file and renamed.
 - **Baseline.** The first promote on a site with no releases first snapshots
   live as `v1` (`source: "baseline"`), so it can be rolled back too.
-- **`current_release`** in meta is for display; nothing resolves files
-  through it.
+- **The current release is the newest one.** Promote, rollback and snapshot
+  all append, so no pointer is stored.
 
 #### Promote and rollback
 
-1. Take the site's release lock (409 if another promote or rollback holds it)
-   and the lifecycle lock shared, so the site can't be deleted meanwhile.
+1. Take the lifecycle lock exclusively (as site deletion does), so no upload
+   changes a slot while it is hashed, linked or swapped. Uploads to every
+   site wait for the length of a promote; on a host this size that is fine.
 2. Baseline if needed, then snapshot the source (preview code for promote; an
    existing manifest for rollback) and write the next manifest.
 3. Materialise the manifest into `sites/<name>/.next/`.
@@ -165,7 +166,7 @@ small and immutable:
    live, then remove `.old/` and `.next/`. The window where live is mixed is
    milliseconds.
 5. Invalidate the site's sandbox pools, reschedule cron, broadcast a reload of
-   `/`, and set `deployed_at` and `current_release`.
+   `/`, and set `deployed_at`.
 6. Prune to 10 manifests and sweep unreferenced objects.
 
 #### Hard-link hazard

@@ -85,6 +85,9 @@ pub struct Config {
     /// `SINGLEPAGE_MAX_BODY_BYTES`: host-memory backstop for every request body.
     pub max_body_bytes: u64,
     pub kv_quota: KvQuota,
+    /// `SINGLEPAGE_RELEASE_STORAGE_BYTES` (default 200 MiB): the most a site's
+    /// release archive (`.releases/objects/`) may hold.
+    pub release_storage_bytes: u64,
     pub rate_limits: RateLimits,
     /// HMAC key for the `sp_uid` identity cookie (`authSecret()`):
     /// `SINGLEPAGE_AUTH_SECRET` when set and non-empty, otherwise the hex
@@ -234,6 +237,8 @@ impl Config {
             user_keys: env.count("SINGLEPAGE_MAX_USER_KV_KEYS", 100)?,
             user_bytes: env.count("SINGLEPAGE_MAX_USER_KV_BYTES", 1024 * 1024)?,
         };
+        let release_storage_bytes =
+            env.count("SINGLEPAGE_RELEASE_STORAGE_BYTES", 200 * 1024 * 1024)?;
         let rate_limits = RateLimits {
             r#fn: RateLimit {
                 rps: env.rate("SINGLEPAGE_RL_FN_RPS", 20.0)?,
@@ -319,6 +324,7 @@ impl Config {
             sites_dir,
             max_body_bytes,
             kv_quota,
+            release_storage_bytes,
             rate_limits,
             auth_secret,
             public_ips,

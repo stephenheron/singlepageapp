@@ -36,6 +36,7 @@ use crate::domains::{self, DomainError};
 use crate::http::{self, Res};
 use crate::storage::{self, StorageError, Storage};
 use crate::kv_route::{blocking, read_body_capped};
+use crate::releases;
 use crate::sites;
 use crate::state::AppState;
 use crate::static_files::decode_text;
@@ -62,6 +63,20 @@ pub enum ApiRoute {
     /// `DELETE /api/sites/<name>/preview`, `POST …/preview/reset`,
     /// `POST …/preview/link`
     Preview { name: String, action: PreviewAction },
+    /// `POST …/promote`, `POST …/rollback`, `GET|POST …/releases`,
+    /// `GET …/releases/<id>`
+    Releases { name: String, action: ReleaseAction },
+}
+
+/// What a [`ApiRoute::Releases`] request does.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReleaseAction {
+    Promote,
+    Rollback,
+    List,
+    Snapshot,
+    /// One release; the id is still percent-encoded.
+    Get(String),
 }
 
 /// What a [`ApiRoute::Preview`] request does.
@@ -117,6 +132,26 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
             name,
             action: PreviewAction::Link,
         }),
+        ["promote"] if method == Method::POST => Some(ApiRoute::Releases {
+            name,
+            action: ReleaseAction::Promote,
+        }),
+        ["rollback"] if method == Method::POST => Some(ApiRoute::Releases {
+            name,
+            action: ReleaseAction::Rollback,
+        }),
+        ["releases"] if method == Method::GET => Some(ApiRoute::Releases {
+            name,
+            action: ReleaseAction::List,
+        }),
+        ["releases"] if method == Method::POST => Some(ApiRoute::Releases {
+            name,
+            action: ReleaseAction::Snapshot,
+        }),
+        ["releases", id] if method == Method::GET => Some(ApiRoute::Releases {
+            name,
+            action: ReleaseAction::Get((*id).to_owned()),
+        }),
         _ => None,
     }
 }
@@ -137,6 +172,9 @@ pub async fn handle_api(
         Some(ApiRoute::Files { name }) => files(state, method, url, headers, body, &name).await,
         Some(ApiRoute::Preview { name, action }) => {
             preview_route(state, headers, https, body, &name, action).await
+        }
+        Some(ApiRoute::Releases { name, action }) => {
+            release_route(state, headers, body, &name, action).await
         }
         Some(ApiRoute::Domains {
             name,
@@ -1103,6 +1141,220 @@ async fn preview_route(
     }
 }
 
+
+// --- releases --------------------------------------------------------------------
+
+/// Why a release request failed.
+enum ReleaseFail {
+    NoSite,
+    Release(releases::ReleaseError),
+    Storage(StorageError),
+}
+
+impl From<releases::ReleaseError> for ReleaseFail {
+    fn from(e: releases::ReleaseError) -> Self {
+        ReleaseFail::Release(e)
+    }
+}
+
+impl From<io::Error> for ReleaseFail {
+    fn from(e: io::Error) -> Self {
+        ReleaseFail::Release(releases::ReleaseError::Io(e))
+    }
+}
+
+impl From<StorageError> for ReleaseFail {
+    fn from(e: StorageError) -> Self {
+        ReleaseFail::Storage(e)
+    }
+}
+
+fn release_error(e: &releases::ReleaseError) -> Res {
+    use releases::ReleaseError as E;
+    match e {
+        E::NoPreview | E::NothingBefore => error(StatusCode::CONFLICT, &e.to_string()),
+        E::NotFound(_) => error(StatusCode::NOT_FOUND, &e.to_string()),
+        E::OverCap(_) => error(StatusCode::INSUFFICIENT_STORAGE, &e.to_string()),
+        E::Corrupt(_) | E::Io(_) => http::internal_error(&format!("releases: {e}")),
+    }
+}
+
+/// A release's `message` and `git` from a request body.
+fn parse_note(body: &serde_json::Value) -> Result<releases::Note, Box<Res>> {
+    let bad = |m: &str| Box::new(error(StatusCode::BAD_REQUEST, m));
+    let message = match field(body, "message") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(m)) if m.chars().count() <= releases::MAX_MESSAGE_CHARS => {
+            Some(m.clone()).filter(|m| !m.trim().is_empty())
+        }
+        Some(serde_json::Value::String(_)) => {
+            return Err(bad(&format!(
+                "'message' is longer than {} characters",
+                releases::MAX_MESSAGE_CHARS
+            )));
+        }
+        Some(_) => return Err(bad("'message' must be a string")),
+    };
+    let git = match field(body, "git") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(g) => {
+            let commit = field(g, "commit").and_then(serde_json::Value::as_str);
+            let dirty = field(g, "dirty").and_then(serde_json::Value::as_bool);
+            match (commit, dirty) {
+                (Some(c), Some(d))
+                    if (4..=64).contains(&c.len()) && c.bytes().all(|b| b.is_ascii_hexdigit()) =>
+                {
+                    Some(releases::Git {
+                        commit: c.to_ascii_lowercase(),
+                        dirty: d,
+                    })
+                }
+                _ => return Err(bad("'git' must be { commit: <hex sha>, dirty: boolean }")),
+            }
+        }
+    };
+    Ok(releases::Note { message, git })
+}
+
+/// `to` from a rollback body: a positive integer, or absent.
+fn parse_target(body: &serde_json::Value) -> Result<Option<u64>, Box<Res>> {
+    match field(body, "to") {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(v) => match v.as_u64().filter(|&n| n >= 1) {
+            Some(n) => Ok(Some(n)),
+            None => Err(Box::new(error(
+                StatusCode::BAD_REQUEST,
+                "'to' must be a release id (a positive integer)",
+            ))),
+        },
+    }
+}
+
+/// `handleReleases` (deploy key):
+///
+/// ```text
+/// POST /api/sites/<name>/promote  { message?, git?, dryRun? } -> { release, changes }
+/// POST /api/sites/<name>/rollback { to?, dryRun? }            -> { release, target, changes }
+/// GET  /api/sites/<name>/releases                             -> { current, liveDirty, releases }
+/// POST /api/sites/<name>/releases { message?, git? }          -> 201 { release }
+/// GET  /api/sites/<name>/releases/<id>                        -> manifest
+/// ```
+///
+/// Anything that writes holds the lifecycle lock exclusively, so no upload
+/// runs while a slot is hashed or swapped.
+async fn release_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    body: Body,
+    raw_name: &str,
+    action: ReleaseAction,
+) -> Res {
+    let name = match deploy_auth(state, headers, raw_name).await {
+        Ok(n) => n,
+        Err(res) => return *res,
+    };
+    let get_id = match &action {
+        ReleaseAction::Get(raw) => match decode_segment(raw) {
+            Ok(id) => match id.parse::<u64>() {
+                Ok(n) => Some(n),
+                Err(_) => return error(StatusCode::NOT_FOUND, &format!("release {id} not found")),
+            },
+            Err(res) => return *res,
+        },
+        _ => None,
+    };
+    let writes = matches!(
+        action,
+        ReleaseAction::Promote | ReleaseAction::Rollback | ReleaseAction::Snapshot
+    );
+    let parsed = if writes {
+        match optional_json(state, body).await {
+            Ok(v) => v,
+            Err(res) => return *res,
+        }
+    } else {
+        serde_json::json!({})
+    };
+    let (note, dry_run, target) = match (parse_note(&parsed), flag(&parsed, "dryRun"), parse_target(&parsed)) {
+        (Ok(n), Ok(d), Ok(t)) => (n, d, t),
+        (Err(res), _, _) | (_, Err(res), _) | (_, _, Err(res)) => return *res,
+    };
+
+    let st = state.clone();
+    let done = tokio::task::spawn_blocking(move || -> Result<(StatusCode, serde_json::Value), ReleaseFail> {
+        let lock = lifecycle_lock();
+        let _write = writes.then(|| lock.write().unwrap_or_else(|e| e.into_inner()));
+        let _read = (!writes).then(|| lock.read().unwrap_or_else(|e| e.into_inner()));
+        let site_dir = st.site_dir(&name);
+        if !site_dir.is_dir() {
+            return Err(ReleaseFail::NoSite);
+        }
+        let store = releases::Store::new(&site_dir, st.config().release_storage_bytes);
+        let now = storage::now_ms();
+        match action {
+            ReleaseAction::List => {
+                let ids = store.ids()?;
+                let mut list = Vec::with_capacity(ids.len());
+                for id in ids.iter().rev() {
+                    list.push(store.load(*id)?);
+                }
+                let live_dirty = match list.first() {
+                    Some(m) => store.differs(&site_dir, &m.files)?,
+                    None => false,
+                };
+                let summaries: Vec<_> = list.iter().map(releases::Manifest::summary).collect();
+                Ok((
+                    StatusCode::OK,
+                    serde_json::json!({
+                        "current": list.first().map(|m| m.id),
+                        "liveDirty": live_dirty,
+                        "releases": to_json(&summaries),
+                    }),
+                ))
+            }
+            ReleaseAction::Get(_) => {
+                let m = store.load(get_id.unwrap_or(0))?;
+                Ok((StatusCode::OK, to_json(&m)))
+            }
+            ReleaseAction::Snapshot => {
+                let summary = releases::snapshot(&store, &site_dir, note, now)?;
+                Ok((StatusCode::CREATED, serde_json::json!({ "release": to_json(&summary) })))
+            }
+            ReleaseAction::Promote | ReleaseAction::Rollback => {
+                let outcome = if action == ReleaseAction::Promote {
+                    let preview = st.site_dir(&sites::preview_key(&name));
+                    releases::promote(&store, &site_dir, &preview, note, dry_run, now)?
+                } else {
+                    releases::rollback(&store, &site_dir, target, dry_run, now)?
+                };
+                if !dry_run {
+                    // Live's code changed wholesale: fresh contexts, the new
+                    // cron config, and a reload for open tabs.
+                    st.hook_sandbox_invalidate_site(&name);
+                    st.hook_cron_reschedule(&name);
+                    st.hook_reload(&name, "/");
+                    st.storage()
+                        .meta_set(&name, storage::DEPLOYED_AT_META, &now.to_string())?;
+                }
+                Ok((StatusCode::OK, to_json(&outcome)))
+            }
+        }
+    })
+    .await;
+    match done {
+        Ok(Ok((status, body))) => respond(status, &body),
+        Ok(Err(ReleaseFail::NoSite)) => unknown_site(),
+        Ok(Err(ReleaseFail::Release(e))) => release_error(&e),
+        Ok(Err(ReleaseFail::Storage(e))) => storage_error(&e),
+        Err(e) => http::internal_error(&format!("releases: {e}")),
+    }
+}
+
+/// A response body as a JSON value (every type here serialises infallibly).
+fn to_json<T: Serialize>(v: &T) -> serde_json::Value {
+    serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1167,6 +1419,20 @@ mod tests {
         }
         assert_eq!(m(Method::GET, "/api/sites/demo/preview"), None);
         assert_eq!(m(Method::GET, "/api/sites/demo/preview/link"), None);
+        for (method, path, action) in [
+            (Method::POST, "/api/sites/demo/promote", ReleaseAction::Promote),
+            (Method::POST, "/api/sites/demo/rollback", ReleaseAction::Rollback),
+            (Method::GET, "/api/sites/demo/releases", ReleaseAction::List),
+            (Method::POST, "/api/sites/demo/releases", ReleaseAction::Snapshot),
+            (Method::GET, "/api/sites/demo/releases/7", ReleaseAction::Get("7".into())),
+        ] {
+            assert_eq!(
+                m(method, path),
+                Some(ApiRoute::Releases { name: name(), action })
+            );
+        }
+        assert_eq!(m(Method::GET, "/api/sites/demo/promote"), None);
+        assert_eq!(m(Method::DELETE, "/api/sites/demo/releases/7"), None);
         assert_eq!(m(Method::GET, "/api/nope"), None);
         assert_eq!(m(Method::DELETE, "/api/sites//files"), None);
     }
