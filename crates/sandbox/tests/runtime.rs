@@ -221,6 +221,43 @@ async fn structured_clone_queue_microtask_performance_abort_controller() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn dom_exception_follows_web_idl() {
+    let t = setup().await;
+    let v = t
+        .run(
+            r#"
+    const e = new DOMException("gone", "AbortError");
+    class Mine extends DOMException { constructor() { super("m", "DataError"); } }
+    const m = new Mine();
+    let bare = null;
+    try { DOMException("x"); } catch (err) { bare = err.constructor.name; }
+    return {
+      e: [e.name, e.message, e.code, String(e), e instanceof Error, Object.prototype.toString.call(e), typeof e.stack],
+      defaults: [new DOMException().name, new DOMException().message, new DOMException().code],
+      unknown: new DOMException("x", "NoSuchName").code,
+      constants: [DOMException.ABORT_ERR, DOMException.prototype.TIMEOUT_ERR, DOMException.DATA_CLONE_ERR],
+      own: Object.keys(e), proto: Object.getPrototypeOf(DOMException.prototype) === Error.prototype,
+      sub: [m instanceof Mine, m instanceof DOMException, m.name, m.code],
+      bare,
+    };"#,
+        )
+        .await;
+    assert_eq!(
+        v,
+        json!({
+            "e": ["AbortError", "gone", 20, "AbortError: gone", true, "[object DOMException]", "string"],
+            "defaults": ["Error", "", 0],
+            "unknown": 0,
+            "constants": [20, 23, 25],
+            "own": [],
+            "proto": true,
+            "sub": [true, true, "DataError", 0],
+            "bare": "TypeError",
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn timers_fire_in_order_and_clear_timeout_cancels() {
     let t = setup().await;
     let v = t

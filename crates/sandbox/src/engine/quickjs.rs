@@ -44,10 +44,9 @@ use crate::{Reply, text};
 
 pub(crate) struct QuickJs;
 
-/// The engine intrinsics each context gets. quickjs-ng's `JS_NewContext` also
-/// adds native `performance`, `atob`/`btoa` and `DOMException`, which would
-/// pre-empt the runtime's own; they are left out so there is one
-/// implementation of each.
+/// The engine intrinsics each context gets, including quickjs-ng's native
+/// `DOMException`. `JS_NewContext` would also add native `performance` and
+/// `atob`/`btoa`; they are left out because the runtime defines its own.
 type Intrinsics = (
     rquickjs::context::intrinsic::Date,
     rquickjs::context::intrinsic::Eval,
@@ -59,6 +58,7 @@ type Intrinsics = (
     rquickjs::context::intrinsic::TypedArrays,
     rquickjs::context::intrinsic::Promise,
     rquickjs::context::intrinsic::WeakRef,
+    rquickjs::context::intrinsic::DOMException,
 );
 
 /// The most `[name, value]` pairs a fetch request may carry.

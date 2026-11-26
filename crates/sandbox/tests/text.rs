@@ -229,12 +229,12 @@ async fn encode_into_partial_writes() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn atob_btoa_keep_the_base64_package_behaviour() {
+async fn atob_btoa_follow_the_forgiving_base64_rules() {
     let t = setup().await;
     let v = t
         .run(
             r#"
-    const err = (f) => { try { return f(); } catch (e) { return [e.name, e.message, e instanceof Error, e.constructor === Error]; } };
+    const err = (f) => { try { return f(); } catch (e) { return [e.name, e.message, e instanceof Error, e.constructor === DOMException, e.code]; } };
     return [
       btoa(""), btoa("hi!ÿ"), btoa(12), btoa(String.fromCharCode(...Array.from({ length: 256 }, (_, i) => i))).length,
       atob(" aG\tkh\n/w = ="), atob("YQ"), atob("YR"), atob("abc="), atob(null).length,
@@ -247,13 +247,15 @@ async fn atob_btoa_keep_the_base64_package_behaviour() {
         "InvalidCharacterError",
         "The string to be encoded contains characters outside of the Latin1 range.",
         true,
-        true
+        true,
+        5
     ]);
     let bad = json!([
         "InvalidCharacterError",
         "Invalid character: the string to be decoded is not correctly encoded.",
         true,
-        true
+        true,
+        5
     ]);
     assert_eq!(
         v,

@@ -1,8 +1,8 @@
 // structuredClone (@ungap/structured-clone), atob/btoa and queueMicrotask.
 // atob/btoa are native (__host_atob / __host_btoa): the `base-64` package's
-// string-building loops are slow in QuickJS. Behaviour is that package's: the
-// same accepted input and the same InvalidCharacterError (an Error-derived
-// function object).
+// string-building loops are slow in QuickJS. They accept what the HTML
+// standard's forgiving-base64 decode accepts and throw its
+// InvalidCharacterError DOMException otherwise.
 import structuredClone from "@ungap/structured-clone";
 
 const g = globalThis;
@@ -12,20 +12,16 @@ const nativeBtoa = g.__host_btoa;
 delete g.__host_atob;
 delete g.__host_btoa;
 
-const InvalidCharacterError = function (message) {
-  this.message = message;
-};
-InvalidCharacterError.prototype = new Error();
-InvalidCharacterError.prototype.name = "InvalidCharacterError";
+const invalid = (message) => new DOMException(message, "InvalidCharacterError");
 
 const btoa = (input) => {
   const out = nativeBtoa(String(input));
-  if (out === null) throw new InvalidCharacterError("The string to be encoded contains characters outside of the Latin1 range.");
+  if (out === null) throw invalid("The string to be encoded contains characters outside of the Latin1 range.");
   return out;
 };
 const atob = (input) => {
   const out = nativeAtob(String(input));
-  if (out === null) throw new InvalidCharacterError("Invalid character: the string to be decoded is not correctly encoded.");
+  if (out === null) throw invalid("Invalid character: the string to be decoded is not correctly encoded.");
   return out;
 };
 

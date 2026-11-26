@@ -17,7 +17,7 @@
 import "./host-bridges.js"; // self/global/process, timers, crypto -> host
 // core-js for the spec-heavy ones. (Its other polyfills share ~50 KB of
 // internals each, so the small APIs come from lighter packages in small.js.)
-import "core-js/actual/dom-exception";
+// DOMException is the engine's own.
 import "core-js/actual/url";
 import "core-js/actual/url-search-params";
 import "./small.js"; // structuredClone, atob/btoa, queueMicrotask
