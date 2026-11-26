@@ -1,0 +1,28 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage watch
+exit: 0
+stdout (lines sorted):
+  | 
+  |   ↑ public/index.html
+  |   ↑ singlepage.json
+  | Stopped.
+  | Uploading 2 file(s) to site "ws" on http://localhost:PORT...
+  | Watching public/, server/, cron/ and singlepage.json, .env. Press Ctrl-C to stop.
+stderr (lines sorted):
+  |   ! cron/ doesn't exist: skipping it, and leaving its files on the server
+  |   ! server/ doesn't exist: skipping it, and leaving its files on the server
+requests (sorted, repeats collapsed):
+  PUT /api/sites/ws/files?path=public%2Findex.html
+    authorization: Bearer env-key
+    body: "<h1>hi</h1>\n"
+  PUT /api/sites/ws/files?path=singlepage.json
+    authorization: Bearer env-key
+    body: "{\"endpoint\":\"http://localhost:PORT\",\"site\":\"ws\"}"
+files:
+  public/index.html:
+    | <h1>hi</h1>
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ws"}

@@ -172,9 +172,13 @@ impl Scenario {
             })
             .collect();
         if sorted {
+            // Retries repeat requests a timing-dependent number of times.
             requests.sort();
+            requests.dedup();
+            t.push_str("requests (sorted, repeats collapsed):\n");
+        } else {
+            t.push_str("requests:\n");
         }
-        t.push_str("requests:\n");
         for r in &requests {
             let _ = writeln!(t, "  {}", r.replace('\n', "\n  "));
         }
@@ -965,5 +969,52 @@ fn watch_initial() {
                 json!({ "ok": true })
             ))
             .interrupt_after("Ctrl-C to stop.")
+    );
+}
+
+/// Missing sync directories are skipped; watch keeps running.
+#[test]
+fn watch_with_missing_dirs() {
+    snap!(
+        cli(&["watch"])
+            .config("ws")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .file("public/index.html", "<h1>hi</h1>\n")
+            .route(Route::prefix(
+                "PUT",
+                "/api/sites/ws/files?path=",
+                200,
+                json!({ "ok": true })
+            ))
+            .interrupt_after("Press Ctrl-C to stop.")
+    );
+}
+
+/// An upload that fails on the first pass is retried on the next.
+#[test]
+fn watch_retries_a_failed_initial_upload() {
+    snap!(
+        cli(&["watch"])
+            .config("ws")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .file("public/index.html", "<h1>hi</h1>\n")
+            .file("server/.keep", "")
+            .file("cron/.keep", "")
+            .route(
+                Route::prefix(
+                    "PUT",
+                    "/api/sites/ws/files?path=public",
+                    503,
+                    json!({ "error": "try again" })
+                )
+                .times(1)
+            )
+            .route(Route::prefix(
+                "PUT",
+                "/api/sites/ws/files?path=",
+                200,
+                json!({ "ok": true })
+            ))
+            .interrupt_after("  ↑ public/index.html")
     );
 }

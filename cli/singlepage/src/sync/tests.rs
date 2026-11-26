@@ -46,6 +46,8 @@ struct FakeUp {
     calls: Arc<Mutex<Vec<Call>>>,
     /// Paths whose next request fails (once each).
     fail_once: Arc<Mutex<HashSet<String>>>,
+    /// Paths whose requests fail until removed from here.
+    failing: Arc<Mutex<HashSet<String>>>,
     in_flight: Arc<AtomicUsize>,
     max_in_flight: Arc<AtomicUsize>,
 }
@@ -62,7 +64,7 @@ impl FakeUp {
         tokio::task::yield_now().await;
         tokio::time::sleep(Duration::from_millis(2)).await;
         self.in_flight.fetch_sub(1, Ordering::SeqCst);
-        if lock(&self.fail_once).remove(rel) {
+        if lock(&self.fail_once).remove(rel) || lock(&self.failing).contains(rel) {
             return Err("500".into());
         }
         lock(&self.calls).push(call);
@@ -174,18 +176,17 @@ impl T {
     }
 
     async fn initial(&self) -> Vec<String> {
-        let files = self.engine.start().expect("scan");
-        self.engine.upload_all(files.clone()).await;
-        self.engine.sync_code().await;
+        let files = self.engine.local_files();
+        self.engine.sync_once().await;
         files
     }
 
     async fn reconcile(&self) {
-        self.engine.reconcile().expect("scan");
-        // The code pass is spawned; make sure it has started before waiting.
-        tokio::task::yield_now().await;
-        self.engine.sync_code().await;
-        self.engine.settled().await;
+        self.engine.sync_once().await;
+    }
+
+    fn rmdir(&self, rel: &str) {
+        std::fs::remove_dir_all(self.dir.path().join(rel)).expect("rm -r");
     }
 }
 
@@ -194,7 +195,7 @@ fn put(rel: &str, body: &str) -> Call {
 }
 
 #[tokio::test]
-async fn initial_sync_set_follows_bun_glob_rules() {
+async fn initial_sync_skips_hidden_files_symlinks_and_other_dirs() {
     let t = T::new();
     t.write("public/index.html", "hi");
     t.write("public/sub/a.css", "a");
@@ -242,11 +243,109 @@ async fn initial_sync_set_follows_bun_glob_rules() {
 }
 
 #[tokio::test]
-async fn missing_sync_dir_is_a_scan_error() {
+async fn a_missing_sync_dir_is_skipped_at_startup() {
     let t = T::new();
-    std::fs::remove_dir(t.dir.path().join("cron")).expect("rmdir");
-    let e = t.engine.start().expect_err("cron is missing");
-    assert!(e.to_string().starts_with("cannot read cron/: "), "{e}");
+    t.rmdir("cron");
+    t.write("public/a.txt", "a");
+    assert_eq!(t.initial().await, ["public/a.txt"]);
+    assert_eq!(t.up.take(), [put("public/a.txt", "a")]);
+    let (_, err) = t.con.take();
+    assert_eq!(
+        err,
+        ["  ! cron/ doesn't exist: skipping it, and leaving its files on the server"]
+    );
+}
+
+#[tokio::test]
+async fn a_vanished_sync_dir_keeps_its_remote_files_until_it_is_back() {
+    let t = T::new();
+    t.write("public/a.txt", "a");
+    t.write("public/b.txt", "b");
+    t.write("server/data.json", "{}");
+    t.write("server/fn.ts", "F;");
+    t.initial().await;
+    t.up.take();
+    t.con.take();
+
+    // Both directories go away: nothing is deleted, each is reported once.
+    t.rmdir("public");
+    t.rmdir("server");
+    t.reconcile().await;
+    t.reconcile().await;
+    assert_eq!(t.up.take(), []);
+    let (out, err) = t.con.take();
+    assert!(out.is_empty(), "{out:?}");
+    assert_eq!(
+        err,
+        [
+            "  ! public/ doesn't exist: skipping it, and leaving its files on the server",
+            "  ! server/ doesn't exist: skipping it, and leaving its files on the server",
+        ]
+    );
+
+    // public/ comes back with one file changed and one gone: normal sync.
+    t.write("public/a.txt", "a2");
+    t.reconcile().await;
+    assert_eq!(
+        t.up.take(),
+        [
+            Call::Delete("public/b.txt".into()),
+            put("public/a.txt", "a2")
+        ]
+    );
+    let (out, err) = t.con.take();
+    assert!(out.contains(&"  ✓ public/ is back".to_string()), "{out:?}");
+    assert!(err.is_empty(), "{err:?}");
+
+    // server/ comes back empty: its file and its bundle are deleted.
+    std::fs::create_dir(t.dir.path().join("server")).expect("mkdir");
+    t.reconcile().await;
+    assert_eq!(
+        t.up.take(),
+        [
+            Call::Delete("server/data.json".into()),
+            Call::Delete("server/fn.js".into())
+        ]
+    );
+}
+
+#[tokio::test]
+async fn failed_initial_uploads_are_retried_on_the_next_pass() {
+    let t = T::new();
+    t.write("public/a.txt", "a");
+    t.write("server/fn.ts", "F;");
+    lock(&t.up.failing).insert("public/a.txt".into());
+    lock(&t.up.failing).insert("server/fn.js".into());
+    t.initial().await;
+    assert_eq!(t.up.take(), []);
+    lock(&t.up.failing).clear();
+    t.reconcile().await;
+    assert_eq!(
+        t.up.take(),
+        [
+            put("public/a.txt", "a"),
+            put("server/fn.js", "// server/fn.ts\nF;")
+        ]
+    );
+    t.reconcile().await;
+    assert_eq!(t.up.take(), []);
+}
+
+#[tokio::test]
+async fn a_failing_transfer_is_logged_once_until_it_succeeds() {
+    let t = T::new();
+    t.write("public/a.txt", "a");
+    lock(&t.up.failing).insert("public/a.txt".into());
+    t.initial().await;
+    t.reconcile().await;
+    t.reconcile().await;
+    assert_eq!(
+        t.con.take(),
+        (vec![], vec!["  ✗ upload public/a.txt → 500".into()])
+    );
+    lock(&t.up.failing).clear();
+    t.reconcile().await;
+    assert_eq!(t.con.take(), (vec!["  ↑ public/a.txt".into()], vec![]));
 }
 
 #[tokio::test]
@@ -457,7 +556,7 @@ async fn directory_events_and_rapid_rewrites_settle_on_the_latest_content() {
     t.initial().await;
     for i in 0..5 {
         t.write("public/x.txt", &format!("v{i}"));
-        t.engine.reconcile().expect("scan");
+        t.engine.reconcile();
     }
     t.engine.settled().await;
     t.reconcile().await;

@@ -6,7 +6,12 @@
 //!   signature (mtime, size). `reconcile` rescans and diffs against the
 //!   baseline; a per-path worker serializes the transfers for one path and
 //!   re-derives the action from the file system each time, so the latest
-//!   write wins. The baseline advances only on success, so failures retry.
+//!   write wins. The baseline starts empty (so the first pass uploads
+//!   everything) and advances only on success, so failed transfers, the
+//!   first pass's included, are retried on the next pass. A failure is
+//!   logged once until the path succeeds or fails differently.
+//! - A missing sync directory counts as "not present": nothing under it is
+//!   uploaded or deleted until it exists again.
 //! - Code entries (`server/`, `cron/` JS/TS): bundled and uploaded at the
 //!   `.js` path. Rebuilt only when one of the bundle's inputs changes,
 //!   re-uploaded only when the bundle bytes change; a failed build is reported
@@ -78,21 +83,6 @@ fn sig_of(m: &std::fs::Metadata) -> Sig {
     (m.modified().ok(), m.len())
 }
 
-/// A sync directory could not be scanned.
-#[derive(Debug)]
-pub struct ScanError {
-    pub dir: &'static str,
-    pub error: io::Error,
-}
-
-impl std::fmt::Display for ScanError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "cannot read {}/: {}", self.dir, self.error)
-    }
-}
-
-impl std::error::Error for ScanError {}
-
 /// Every regular, non-hidden, non-symlink file under `project/dir`, as
 /// `dir/...` paths. Errors below the top directory are skipped.
 pub fn scan_dir(project: &Path, dir: &str) -> io::Result<Vec<String>> {
@@ -162,6 +152,26 @@ struct FileState {
     running: HashSet<String>,
 }
 
+/// One scan of the project.
+pub struct Scan {
+    /// Byte-for-byte synced files with their signatures.
+    pub files: HashMap<String, Sig>,
+    /// Sync directories that couldn't be read (usually: don't exist).
+    pub absent: Vec<&'static str>,
+}
+
+impl Scan {
+    /// Whether `rel` lies in a directory this scan couldn't see.
+    fn hides(&self, rel: &str) -> bool {
+        under_any(rel, &self.absent)
+    }
+}
+
+fn under_any(rel: &str, dirs: &[&str]) -> bool {
+    dirs.iter()
+        .any(|d| rel.strip_prefix(d).is_some_and(|r| r.starts_with('/')))
+}
+
 #[derive(Clone)]
 struct BuiltEntry {
     hash: u64,
@@ -192,6 +202,10 @@ pub struct Engine<U, B, C> {
     files: Mutex<FileState>,
     code: Mutex<CodeState>,
     pass: Mutex<PassState>,
+    /// path -> the last transfer error logged for it (no repeats)
+    failing: Mutex<HashMap<String, String>>,
+    /// Sync directories reported missing (reported again once back).
+    missing: Mutex<HashSet<&'static str>>,
     /// Signalled whenever a path worker or a code pass finishes.
     progress: Notify,
 }
@@ -218,6 +232,8 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
             files: Mutex::default(),
             code: Mutex::default(),
             pass: Mutex::default(),
+            failing: Mutex::default(),
+            missing: Mutex::default(),
             progress: Notify::new(),
         })
     }
@@ -226,51 +242,87 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
         &self.con
     }
 
-    /// Every byte-for-byte synced file with its signature. Code entries are
-    /// left out: the code sync bundles and uploads them.
-    pub fn snapshot_files(&self) -> Result<HashMap<String, Sig>, ScanError> {
-        let mut map = HashMap::new();
+    /// Scan the project: every byte-for-byte synced file with its signature
+    /// (code entries are left out: the code sync bundles and uploads them),
+    /// and the sync directories that are missing. A directory going missing
+    /// or coming back is logged once.
+    pub fn scan(&self) -> Scan {
+        let mut files = HashMap::new();
         let mut add = |rel: String| {
             if let Ok(m) = std::fs::metadata(self.project.join(&rel))
                 && m.is_file()
             {
-                map.insert(rel, sig_of(&m));
+                files.insert(rel, sig_of(&m));
             }
         };
+        let mut absent = Vec::new();
         for dir in SYNC_DIRS {
-            for rel in scan_dir(&self.project, dir).map_err(|error| ScanError { dir, error })? {
-                if !is_code_entry(&rel) {
-                    add(rel);
+            match scan_dir(&self.project, dir) {
+                Ok(found) => {
+                    if lock(&self.missing).remove(dir) {
+                        self.con.out(&format!("  ✓ {dir}/ is back"));
+                    }
+                    found
+                        .into_iter()
+                        .filter(|rel| !is_code_entry(rel))
+                        .for_each(&mut add);
+                }
+                Err(e) => {
+                    absent.push(dir);
+                    if lock(&self.missing).insert(dir) {
+                        let why = match e.kind() {
+                            io::ErrorKind::NotFound => "doesn't exist".to_string(),
+                            io::ErrorKind::NotADirectory => "isn't a directory".to_string(),
+                            _ => format!("can't be read ({e})"),
+                        };
+                        self.con.err(&format!(
+                            "  ! {dir}/ {why}: skipping it, and leaving its files on the server"
+                        ));
+                    }
                 }
             }
         }
         for f in EXTRA_FILES {
             add(f.to_string());
         }
-        Ok(map)
+        Scan { files, absent }
     }
 
-    /// Take the initial snapshot; it becomes the baseline whether or not the
-    /// initial uploads succeed (as in the Bun CLI). Returns the files, sorted.
-    pub fn start(&self) -> Result<Vec<String>, ScanError> {
-        let snap = self.snapshot_files()?;
-        let mut files: Vec<String> = snap.keys().cloned().collect();
+    /// The files the next pass would upload, sorted.
+    pub fn local_files(&self) -> Vec<String> {
+        let mut files: Vec<String> = self.scan().files.into_keys().collect();
         files.sort();
-        lock(&self.files).snapshot = snap;
-        Ok(files)
+        files
     }
 
-    /// Upload `files` (the initial full upload), at most MAX_CONCURRENT at once.
-    pub async fn upload_all(self: &Arc<Self>, files: Vec<String>) {
-        let mut set = tokio::task::JoinSet::new();
-        for rel in files {
-            let me = self.clone();
-            set.spawn(async move {
-                let _permit = me.sem.acquire().await;
-                me.upload_path(&rel, None).await;
-            });
+    /// One full pass: reconcile, then wait for it and a code pass to finish.
+    pub async fn sync_once(self: &Arc<Self>) {
+        self.reconcile();
+        self.sync_code().await;
+        self.settled().await;
+    }
+
+    /// Log a failed transfer, unless it failed the same way last time.
+    fn failed(&self, rel: &str, message: String) {
+        let mut failing = lock(&self.failing);
+        if failing.get(rel) != Some(&message) {
+            self.con.err(&message);
+            failing.insert(rel.to_string(), message);
         }
-        while set.join_next().await.is_some() {}
+    }
+
+    fn succeeded(&self, rel: &str, message: String) {
+        lock(&self.failing).remove(rel);
+        self.con.out(&message);
+    }
+
+    /// Whether the sync directory holding `rel` exists (always true for the
+    /// site-root files).
+    fn dir_present(&self, rel: &str) -> bool {
+        match rel.split_once('/') {
+            Some((dir, _)) => self.project.join(dir).is_dir(),
+            None => true,
+        }
     }
 
     /// The `.env` guard: refuse to sync operator vars. True = skip the file.
@@ -301,7 +353,7 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
                 match std::fs::read(self.project.join(rel)) {
                     Ok(b) => (b, rel.to_string()),
                     Err(e) => {
-                        self.con.err(&format!("  ✗ upload {rel} → {e}"));
+                        self.failed(rel, format!("  ✗ upload {rel} → {e}"));
                         return false;
                     }
                 }
@@ -309,11 +361,11 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
         };
         match self.up.put(rel, body).await {
             Ok(()) => {
-                self.con.out(&format!("  ↑ {label}"));
+                self.succeeded(rel, format!("  ↑ {label}"));
                 true
             }
             Err(e) => {
-                self.con.err(&format!("  ✗ upload {label} → {e}"));
+                self.failed(rel, format!("  ✗ upload {label} → {e}"));
                 false
             }
         }
@@ -322,11 +374,11 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
     async fn delete_path(&self, rel: &str) -> bool {
         match self.up.delete(rel).await {
             Ok(()) => {
-                self.con.out(&format!("  ✗ {rel} (deleted)"));
+                self.succeeded(rel, format!("  ✗ {rel} (deleted)"));
                 true
             }
             Err(e) => {
-                self.con.err(&format!("  ✗ delete {rel} → {e}"));
+                self.failed(rel, format!("  ✗ delete {rel} → {e}"));
                 false
             }
         }
@@ -344,6 +396,8 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
             let sig = match std::fs::metadata(self.project.join(&rel)) {
                 Ok(m) if m.is_dir() => continue, // dir events carry no content
                 Ok(m) => Some(sig_of(&m)),
+                // Its directory vanished meanwhile: not a deletion.
+                Err(_) if !self.dir_present(&rel) => continue,
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => {
                     self.con.err(&format!("  ! stat {rel}: {e}"));
@@ -371,20 +425,20 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
 
     /// Rescan, diff against the baseline, and start workers for what differs;
     /// also kicks off a code pass. Returns once the work is started.
-    pub fn reconcile(self: &Arc<Self>) -> Result<(), ScanError> {
+    pub fn reconcile(self: &Arc<Self>) {
         let me = self.clone();
         tokio::spawn(async move { me.sync_code().await });
-        let cur = self.snapshot_files()?;
+        let cur = self.scan();
         let mut todo = Vec::new();
         {
             let mut f = lock(&self.files);
-            for (rel, sig) in &cur {
+            for (rel, sig) in &cur.files {
                 if f.snapshot.get(rel) != Some(sig) {
                     todo.push(rel.clone());
                 }
             }
             for rel in f.snapshot.keys() {
-                if !cur.contains_key(rel) {
+                if !cur.files.contains_key(rel) && !cur.hides(rel) {
                     todo.push(rel.clone()); // deleted locally
                 }
             }
@@ -393,7 +447,6 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
         for rel in todo {
             tokio::spawn(self.clone().pump(rel));
         }
-        Ok(())
     }
 
     /// Wait until no path worker and no code pass is running.
@@ -450,14 +503,18 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
         self.progress.notify_waiters();
     }
 
-    fn code_entries(&self) -> Vec<String> {
-        let mut out: Vec<String> = CODE_DIRS
-            .iter()
-            .flat_map(|d| scan_dir(&self.project, d).unwrap_or_default())
-            .filter(|rel| is_code_entry(rel))
-            .collect();
-        out.sort();
-        out
+    /// The code entries, sorted, and the code directories that are missing.
+    fn code_entries(&self) -> (Vec<String>, Vec<&'static str>) {
+        let mut entries = Vec::new();
+        let mut absent = Vec::new();
+        for dir in CODE_DIRS {
+            match scan_dir(&self.project, dir) {
+                Ok(found) => entries.extend(found.into_iter().filter(|rel| is_code_entry(rel))),
+                Err(_) => absent.push(dir),
+            }
+        }
+        entries.sort();
+        (entries, absent)
     }
 
     fn report(&self, rel: &str, error: &str) {
@@ -542,8 +599,9 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
     }
 
     async fn code_pass(self: &Arc<Self>) {
+        let (entries, absent) = self.code_entries();
         let mut by_out: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for rel in self.code_entries() {
+        for rel in entries {
             by_out.entry(bundled_path(&rel)).or_default().push(rel);
         }
         let mut set = tokio::task::JoinSet::new();
@@ -561,11 +619,11 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
             }
         }
         while set.join_next().await.is_some() {}
-        // Entries deleted locally: remove their bundles from the server.
+        // Entries deleted locally (not just out of sight): remove their bundles.
         let mut gone: Vec<String> = lock(&self.code)
             .uploaded
             .keys()
-            .filter(|o| !by_out.contains_key(*o))
+            .filter(|o| !by_out.contains_key(*o) && !under_any(o, &absent))
             .cloned()
             .collect();
         gone.sort();

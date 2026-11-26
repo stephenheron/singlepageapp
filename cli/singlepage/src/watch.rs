@@ -3,15 +3,17 @@
 //! periodic rescan as the safety net. Reconcile does the real work, so missed
 //! or coalesced events (atomic-rename saves, new subdirectories) don't matter.
 
+use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use notify::{RecursiveMode, Watcher as _};
+use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use reqwest::Method;
 
 use crate::http::{Api, Body, Token};
 use crate::project::{CREDS, DEPLOY_KEY_VAR, load_config, load_creds};
-use crate::sync::{EXTRA_FILES, Engine, Rolldown, SYNC_DIRS, ScanError, Uploader};
+use crate::sync::{EXTRA_FILES, Engine, Rolldown, SYNC_DIRS, Uploader};
 use crate::ui::Stdio;
 
 /// Collapse a burst of fs events into one reconcile.
@@ -51,9 +53,31 @@ impl Uploader for HttpUploader {
     }
 }
 
-fn scan_failed(e: ScanError) -> ! {
-    eprintln!("error: {e}");
-    std::process::exit(1)
+/// File-system watches: the project root (for the site-root files and sync
+/// directories appearing) and every sync directory that exists, re-checked
+/// on each pass as directories come and go.
+struct Watches {
+    watcher: Option<RecommendedWatcher>,
+    project: PathBuf,
+    dirs: HashSet<&'static str>,
+}
+
+impl Watches {
+    fn refresh(&mut self) {
+        let Some(w) = self.watcher.as_mut() else {
+            return;
+        };
+        for dir in SYNC_DIRS {
+            let path = self.project.join(dir);
+            if path.is_dir() {
+                if !self.dirs.contains(dir) && w.watch(&path, RecursiveMode::Recursive).is_ok() {
+                    self.dirs.insert(dir);
+                }
+            } else if self.dirs.remove(dir) {
+                let _ = w.unwatch(&path);
+            }
+        }
+    }
 }
 
 pub async fn watch() -> anyhow::Result<()> {
@@ -70,53 +94,57 @@ pub async fn watch() -> anyhow::Result<()> {
     };
     let engine = Engine::new(project.clone(), up, Rolldown, Stdio);
 
-    // 1) Initial full upload; the snapshot is the baseline afterwards.
-    let files = engine.start()?;
+    // 1) The first pass uploads everything; what fails is retried later.
     println!(
         "Uploading {} file(s) to site \"{}\" on {}...",
-        files.len(),
+        engine.local_files().len(),
         cfg.site,
         cfg.endpoint_str()
     );
-    engine.upload_all(files).await;
-    engine.sync_code().await;
+    engine.sync_once().await;
 
     // 2) fs events are only a trigger; reconcile rescans.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-    let mut watcher = match notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
+    let watcher = notify::recommended_watcher(move |_: notify::Result<notify::Event>| {
         let _ = tx.send(());
-    }) {
+    })
+    .and_then(|mut w| {
+        w.watch(&project, RecursiveMode::NonRecursive)?;
+        Ok(w)
+    });
+    let watcher = match watcher {
         Ok(w) => Some(w),
         Err(e) => {
             eprintln!(
-                "warning: cannot watch files ({e}); changes are picked up by the periodic rescan"
+                "warning: cannot watch files ({e}); changes are picked up by a rescan every {}s",
+                RECONCILE_EVERY.as_secs()
             );
             None
         }
     };
-    if let Some(w) = watcher.as_mut() {
-        for dir in SYNC_DIRS {
-            if let Err(e) = w.watch(&project.join(dir), RecursiveMode::Recursive) {
-                eprintln!("warning: cannot watch {dir}/: {e}");
-            }
+    let mut watches = Watches {
+        watcher,
+        project,
+        dirs: HashSet::new(),
+    };
+    watches.refresh();
+    let watches = Arc::new(Mutex::new(watches));
+    let pass = {
+        let watches = watches.clone();
+        move || {
+            engine.reconcile();
+            watches.lock().unwrap_or_else(|e| e.into_inner()).refresh();
         }
-        for f in EXTRA_FILES {
-            // The file may not exist yet; the periodic rescan picks it up.
-            let _ = w.watch(&project.join(f), RecursiveMode::NonRecursive);
-        }
-    }
+    };
 
-    let debounced = engine.clone();
+    let debounced = pass.clone();
     tokio::spawn(async move {
         while rx.recv().await.is_some() {
             tokio::time::sleep(DEBOUNCE).await;
             while rx.try_recv().is_ok() {}
-            if let Err(e) = debounced.reconcile() {
-                scan_failed(e);
-            }
+            debounced();
         }
     });
-    let swept = engine.clone();
     tokio::spawn(async move {
         let mut tick = tokio::time::interval_at(
             tokio::time::Instant::now() + RECONCILE_EVERY,
@@ -124,9 +152,7 @@ pub async fn watch() -> anyhow::Result<()> {
         );
         loop {
             tick.tick().await;
-            if let Err(e) = swept.reconcile() {
-                scan_failed(e);
-            }
+            pass();
         }
     });
 
@@ -138,6 +164,6 @@ pub async fn watch() -> anyhow::Result<()> {
 
     let _ = tokio::signal::ctrl_c().await;
     println!("\nStopped.");
-    drop(watcher);
+    drop(watches);
     Ok(())
 }

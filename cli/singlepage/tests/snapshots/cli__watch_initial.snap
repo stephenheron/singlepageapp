@@ -19,7 +19,7 @@ stderr (lines sorted):
   |     Move SINGLEPAGE_* out of .env (into ./.singlepage.credentials.json or your shell environment); keep only site secrets in .env.
   |   ✗ not syncing .env: it defines operator variables that would leak to the site:
   |   ✗ upload public/sub dir/a b.css → 413: too big
-requests:
+requests (sorted, repeats collapsed):
   PUT /api/sites/ws/files?path=public%2Findex.html
     authorization: Bearer file-key
     body: "<h1>hi</h1>\n"

@@ -223,6 +223,26 @@ fn watch_syncs_files_code_and_reports_build_errors() {
     wait_site(&server, &site, "/__fn/hi", "removed fn", |s, _| s == 404);
     w.wait_for("  ✗ server/hi.js (deleted)", 1, WAIT);
 
+    // public/ goes away: its files stay live and watch keeps going; once
+    // it is back, syncing resumes.
+    std::fs::remove_dir_all(p.path("public")).expect("rm -r");
+    w.wait_for("  ! public/ doesn't exist", 1, WAIT);
+    std::thread::sleep(Duration::from_millis(2500)); // at least one more pass
+    let (s, b) = server.get(&site, "/").expect("index");
+    assert!(s == 200 && b.contains("<h1>v3</h1>"), "{s} {b}");
+    p.write("public/index.html", "<h1>v4</h1>\n");
+    w.wait_for("  ✓ public/ is back", 1, WAIT);
+    wait_site(
+        &server,
+        &site,
+        "/",
+        "index after public/ is back",
+        |s, b| s == 200 && b.contains("<h1>v4</h1>"),
+    );
+    wait_site(&server, &site, "/rapid.txt", "rapid.txt deleted", |s, _| {
+        s == 404
+    });
+
     let r = w.interrupt();
     assert_eq!(r.code, Some(0), "{r:?}");
     assert!(r.stdout.ends_with("Stopped.\n"), "{:?}", r.stdout);
