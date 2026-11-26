@@ -11,7 +11,7 @@ are taken (2026-11-25). Follows `docs/rust-rewrite.md`.
 - [x] Stage 3: move shared assets out of `src/` and delete the Bun server and
   CLI (design note below).
 - [x] Stage 3: database split (design note: `docs/storage.md`).
-- [ ] Stage 3: host-call format.
+- [x] Stage 3: host-call format (design note: `docs/host-calls.md`).
 - [ ] Stage 3: native web APIs in the sandbox.
 - [ ] Cutover.
 
@@ -102,11 +102,13 @@ These are larger and each needs its own design note.
   `Request` / `Response`, `structuredClone`, `AbortController`), measuring
   context build time and idle memory. Text encoding and base64 are already done.
   Re-evaluate LLRT's module crates as a source.
-- **Host-call format.** Site code and the host exchange JSON strings and
-  base64 because deployed bundles call `__host_crypto` / `__host_random` that
+- **Host-call format.** Site code and the host exchanged JSON strings and
+  base64 because deployed bundles called `__host_crypto` / `__host_random` that
   way. Replace them with binary-capable calls in the runtime and the bundler's
   crypto shim together; there are no deployed bundles to keep working. This also unlocks
-  public-key crypto (`RS256`, `ES256`) if wanted.
+  public-key crypto (`RS256`, `ES256`) if wanted. Done: bytes cross as
+  `Uint8Array`s, fetch and `/__fn` bodies are binary, and RSASSA-PKCS1-v1_5 and
+  ECDSA (P-256, P-384) back jsonwebtoken and jose; see `docs/host-calls.md`.
 - **Database split.** `site.sqlite` / `kv.sqlite` / `app.sqlite`, as already
   designed in `IDEAS.md` ("SQL access"). Done for the first two; see below.
 - **Move shared assets out of `src/`.** The agent guide template, the client
@@ -216,10 +218,6 @@ cutover.)
 
 Known gaps to fold in while here:
 
-- `jsonwebtoken` fails in server code because the `node:crypto` shim has no
-  `KeyObject` / `createSecretKey` (see the correction in
-  `docs/rolldown-findings.md`). Fix it with the host-call work, or
-  point the agent guide at `jose`.
 - The third-party notices (`cli/bundler/THIRD_PARTY_NOTICES`,
   `crates/sandbox/THIRD_PARTY_NOTICES`) cover the embedded JavaScript packages
   only; Rust crate licences need `cargo-about` or similar before either binary

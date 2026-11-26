@@ -37,8 +37,10 @@ and embedded in the binary.
 > `invalid 'instanceof' right operand`, because jsonwebtoken checks
 > `key instanceof crypto.KeyObject` and the `node:crypto` shim in
 > `src/bundle-shims.ts` has no `KeyObject`. The "same" in the table below is two
-> identical failures: parity between the bundlers holds, but jsonwebtoken is not
-> usable in server code today. The other ten fixtures run correctly.
+> identical failures: parity between the bundlers holds, but jsonwebtoken was not
+> usable in server code then. The other ten fixtures run correctly. (The shim
+> has since gained `KeyObject` and RSA/ECDSA signatures, and jsonwebtoken works:
+> `docs/host-calls.md`.)
 
 ## Measurements
 

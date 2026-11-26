@@ -30,8 +30,8 @@ pub(crate) type OpId = u64;
 
 /// The host functions that need the worker's state, which every engine
 /// installs on the global object. Called synchronously from JS on the worker
-/// thread; must not panic. (The stateless ones, crypto and text, call
-/// `crate::crypto` and `crate::text` directly.)
+/// thread; must not panic. (The stateless ones, crypto, keys and text, call
+/// `crate::crypto`, `crate::keys` and `crate::text` directly.)
 pub(crate) trait HostCalls {
     /// `__host_kv_get(key)` -> string | null
     fn kv_get(&self, key: &str) -> Result<Option<String>, String>;

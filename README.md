@@ -199,7 +199,11 @@ Pure-JS Node built-ins with browser polyfills (`buffer`, `path`, `events`, `util
 `url`, …) work, and the global `Buffer` is provided when the code uses it.
 `node:crypto` is replaced with a small host-backed shim (`cli/bundler/shims/node-crypto.js`):
 `createHash`, `createHmac`, `randomBytes`, `randomUUID`, `randomInt`,
-`timingSafeEqual`; ciphers, key pairs, `pbkdf2`/`scrypt` throw. Site code that
+`timingSafeEqual`, `KeyObject` (`createSecretKey`, `createPublicKey`,
+`createPrivateKey`), and RSA (PKCS#1 v1.5) and ECDSA (P-256, P-384) signatures
+through `createSign`/`createVerify`/`sign`/`verify`. So `jsonwebtoken` and
+`jose` work for HS*, RS*, ES256 and ES384. Ciphers, key generation,
+RSA-PSS, Ed25519 and `pbkdf2`/`scrypt` throw (`docs/host-calls.md`). Site code that
 imports the filesystem, processes or sockets (`fs`, `child_process`, `net`,
 `http`, `bun:*`, …) fails the build with a reason. A failed build is reported in
 the `watch` output and the last good bundle stays live. An entry is rebuilt only
@@ -220,8 +224,9 @@ The APIs come from existing polyfills: core-js (`URL`, `URLSearchParams`,
 `DOMException`), whatwg-fetch (`Headers`/`Request`/`Response`, with small
 patches for a runtime without `Blob`), event-target-shim,
 abortcontroller-polyfill and @ungap/structured-clone. The hand-written parts
-are what has to cross into the host — timers, secure randomness, hashing and
-`fetch` (`host-bridges.js`, `fetch.js`) — `TextEncoder`/`TextDecoder` and
+are what has to cross into the host — timers, secure randomness, hashing,
+signatures and `fetch` (`host-bridges.js`, `subtle.lazy.js`, `fetch.js`; the
+calls and how bytes cross are in `docs/host-calls.md`) — `TextEncoder`/`TextDecoder` and
 `atob`/`btoa` over native UTF-8 and base64 (`text.js`, `small.js`), and a
 minimal string-only `FormData`, since the available polyfills need `Blob`.
 Hashing is host-backed because pure-JS hashing in QuickJS is ~250× slower than
@@ -237,23 +242,27 @@ Available:
   `getSetCookie()`, abort via `signal`. `ctx.fetch` is the same function.
 - `URL`, `URLSearchParams`.
 - `TextEncoder`, `TextDecoder` (UTF-8, streaming), `atob`, `btoa`.
-- `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle` (`digest`;
-  HMAC `importKey`/`sign`/`verify`).
+- `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle`: `digest`;
+  HMAC `importKey`/`exportKey`/`generateKey`/`sign`/`verify`; RSASSA-PKCS1-v1_5
+  and ECDSA (P-256, P-384) `importKey` (spki, pkcs8, jwk)/`exportKey`
+  (spki, pkcs8)/`sign`/`verify`.
 - `setTimeout`/`setInterval` and their `clear*`, `queueMicrotask`,
   `AbortController`/`AbortSignal` (incl. `timeout()` and `any()`),
   `EventTarget`, `Event`, `DOMException`, `structuredClone`, `performance.now`,
   `FormData` (string fields only).
 
 Not provided: streams (`Response.body` is `null`), `Blob`/`File`, `FormData` as a
-request body, and the rest of `crypto.subtle`; these throw a clear error. Timers
+request body, and the rest of `crypto.subtle` (ciphers, key derivation,
+RSA-PSS, Ed25519, P-521, asymmetric `generateKey`); these throw a clear error. Timers
 are capped at the call's deadline: a `setInterval` left running is stopped then,
 so a pooled context doesn't stay busy.
 
-- **`req`** — `{ method, path, query, headers, body }`: the still-encoded
+- **`req`** — `{ method, path, query, headers, body, bytes }`: the still-encoded
   path, an object of decoded query parameters (last value wins for a repeated
   name), an object of headers (lower-cased names, repeated headers joined with
-  `", "`, cookies with `"; "`, values read as UTF-8) and the body as text
-  (empty for GET and HEAD).
+  `", "`, cookies with `"; "`, values read as UTF-8), the body as text
+  (`body`: UTF-8, invalid sequences replaced; empty for GET and HEAD) and the
+  exact body bytes (`bytes`, a `Uint8Array`).
 - **`ctx`** — `{ kv, console, fetch, json, text, html, user, env }`. `ctx.fetch`
   (the same function as the global `fetch`) is guarded against SSRF
   (loopback/private/link-local hosts blocked, every redirect re-checked, 5 MB
@@ -269,8 +278,10 @@ What a handler returns becomes the response:
   more than once), a list of `[name, value]` pairs, or a `Headers`; values are
   strings or numbers, and names are case-insensitive, so a given
   `Content-Type` replaces the default. A string `body` is sent as is
-  (default `text/plain; charset=utf-8`); any other value is sent as JSON
-  (default `application/json`); `null` or `undefined` is an empty body. Each
+  (default `text/plain; charset=utf-8`); an `ArrayBuffer` or typed array is
+  sent byte for byte (default `application/octet-stream`), as is a
+  `Response`'s body; any other value is sent as JSON (default
+  `application/json`); `null` or `undefined` is an empty body. Each
   `Set-Cookie` is sent as its own header. 204, 205 and 304 never carry a body.
 - Any other value (an object without `body`, an array, a string, a number,
   `null`) is sent as JSON with `application/json`.

@@ -142,11 +142,12 @@ await fn.get("greet", { name: "ada" });      // GET  /__fn/greet?name=ada
 await fn.post("users", { email });           // POST /__fn/users  (JSON body)
 ```
 
-- `req` — `{ method, path, query, headers, body }`. `path` keeps its
+- `req` — `{ method, path, query, headers, body, bytes }`. `path` keeps its
   percent-encoding; `query` is an object of decoded parameters (a repeated
   name keeps its last value); `headers` is an object with lower-cased names (a
   header sent more than once has its values joined with `", "`); `body` is the
-  request body as a string (`""` for GET and HEAD).
+  request body as a string (`""` for GET and HEAD); `bytes` is the same body
+  as a `Uint8Array`, exact, for uploads and other binary data.
 - `ctx`:
   - `ctx.kv` — the same store with full access, including `private` keys and
     `set(key, value, { class })`.
@@ -177,8 +178,11 @@ What the handler returns becomes the response:
   several cookies, give a list: `{ "set-cookie": ["a=1", "b=2"] }` (each is
   sent as its own header).
 - In your own object, a string `body` is sent as `text/plain; charset=utf-8`,
+  an `ArrayBuffer` or typed array byte for byte as `application/octet-stream`,
   any other value as JSON with `application/json`, and `null`/`undefined` as
-  an empty body (unless you set `Content-Type`).
+  an empty body (unless you set `Content-Type`). A returned `Response` keeps
+  its exact bytes too, so `new Response(pngBytes, { headers: { "content-type":
+  "image/png" } })` serves an image.
 - Anything else (a plain object without `body`, an array, a string, a number)
   is sent as JSON.
 - An invalid status or header is a 500 with `{"error": "..."}` saying what's
@@ -200,11 +204,17 @@ handler may return a `Response` as well as `ctx.json(...)`.
 
 What's available: standard `fetch`/`Request`/`Response`/`Headers`, `URL`,
 `URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
-`crypto.randomUUID`/`getRandomValues`/`subtle` (digest + HMAC only),
+`crypto.randomUUID`/`getRandomValues`/`subtle` (digest, HMAC, and
+RSASSA-PKCS1-v1_5 / ECDSA P-256 and P-384 sign and verify),
 `setTimeout`/`setInterval`, `AbortController`, `structuredClone`, `Buffer`, and
-`node:crypto` hashes/HMAC/random. **Not available:** the filesystem (`fs`),
-processes, raw sockets (`net`/`http`), `Bun.*`, streams (`Response.body` is
-null), `Blob`/`File`, and ciphers/key pairs. Importing `fs`, `child_process`,
+`node:crypto` hashes, HMAC, random, `KeyObject` and RSA/ECDSA
+`createSign`/`createVerify`. For JWTs use `jose` or `jsonwebtoken`: HS256/384/512,
+RS256/384/512, ES256 and ES384 all work, including verifying tokens from an
+identity provider with its PEM key, certificate or JWKS (fetch the JWKS
+yourself and pass it to `createLocalJWKSet`).
+**Not available:** the filesystem (`fs`), processes, raw sockets
+(`net`/`http`), `Bun.*`, streams (`Response.body` is null), `Blob`/`File`,
+ciphers, key generation for RSA/EC, PS256 (RSA-PSS), EdDSA and ES512. Importing `fs`, `child_process`,
 `http` and the like fails the build with a reason — store data with `ctx.kv`,
 call out with `fetch`. If a build fails, `watch` prints the error and the last
 working version stays live. Timers stop at the call's deadline (60 s for

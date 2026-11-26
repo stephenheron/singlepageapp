@@ -37,7 +37,8 @@ plan as made; "Must stay byte-compatible" no longer binds (see that plan).
 - **Wire protocol:** `/api/*`, `/__kv`, `/__me`, `/__fn`, `/__events` frames,
   `/internal/allow_domain`, `/up`, and their status codes.
 - **Sandbox contract:** the `__host_*` function names and JSON shapes (deployed
-  bundles call `__host_crypto` / `__host_random` directly), `req` / `ctx` shapes,
+  bundles call `__host_crypto` / `__host_random` directly; since replaced by
+  binary calls, see `docs/host-calls.md`), `req` / `ctx` shapes,
   limits (64 MB heap, 1 MB stack, 60 s deadline, 5 MB fetch cap, 8 contexts per
   handler).
 - **Deployment:** Kamal, Caddy, env vars, the `/app/sites` volume, UID 1000.
@@ -98,9 +99,9 @@ in `cli/bundler/README.md` ("Checked-in artifacts").
    specification. `bun run test:conformance` builds the release binary and runs
    the suite against `./target/release/singlepage-server` (override with
    `CONFORMANCE_SERVER_CMD=...`; add `CONFORMANCE_SLOW=1` for the 60 s deadline
-   tests, `CONFORMANCE_NETWORK=1` for tests needing real DNS). The one remaining
-   `// QUIRK:` comment (sandbox.test.ts, a TextEncoder performance limit)
-   waits for stage 3's native web APIs (`docs/rust-cleanup.md`).
+   tests, `CONFORMANCE_NETWORK=1` for tests needing real DNS). The last
+   `// QUIRK:` comment (sandbox.test.ts, a TextEncoder performance limit) went
+   with the binary host calls (`docs/host-calls.md`).
 2. **Skeleton.** Workspace, config, host routing, `/up`, static serving with HTML
    injection, apex page, inject script.
 3. **Storage.** KV with classes, quota counters, logs, meta, `/__kv`, body limits.
