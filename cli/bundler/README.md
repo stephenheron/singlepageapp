@@ -1,9 +1,9 @@
 # singlepage-bundler
 
 Bundles a site's `server/` and `cron/` entries into one self-contained ES
-module each, with [Rolldown](https://rolldown.rs) embedded as a library. It is
-the Rust port of `src/bundle.ts` (`bundleEntry`), for the Rust `singlepage`
-CLI. Background: `spikes/rolldown-bundler/FINDINGS.md`.
+module each, with [Rolldown](https://rolldown.rs) embedded as a library, for
+the `singlepage` CLI. It also builds the sandbox runtime the server embeds
+(below). Background: `docs/rolldown-findings.md`.
 
 ```rust
 singlepage_bundler::bundle_entry("server/hello.ts", project_dir)?; // Bundle { code, inputs }
@@ -20,12 +20,12 @@ rustdoc in `src/lib.rs`.
 | `src/guard.rs` | The plugin mapping Node built-ins to shims, polyfills, `{}` or build errors |
 | `src/build.rs` | One Rolldown build, and `file:line:col: message` error rendering |
 | `src/builtins.rs` | Built-in tables and the polyfill list; embeds `generated/` |
-| `src/regen.rs` | Generator for `generated/` and `THIRD_PARTY_NOTICES` |
+| `src/regen.rs` | Generator for `generated/`, the sandbox runtime and both `THIRD_PARTY_NOTICES` |
 | `generated/polyfills/` | Pre-bundled polyfills (checked in, generated) |
-| `generated/shims/` | `src/bundle-shims.ts`'s shims, extracted (checked in, generated) |
+| `shims/` | The `node:crypto` and Node-globals shims (hand-written source) |
 | `polyfills/` | `package.json` + lockfile for the polyfill npm packages |
 | `THIRD_PARTY_NOTICES` | Licences of the embedded polyfill packages (generated) |
-| `tests/fixtures/corpus/` | Package corpus: `package.json` + `bun.lock`, entries in `server/` |
+| `tests/fixtures/corpus/` | Package corpus: `package.json` + `bun.lock`, entries in `server/`, recorded results in `expected.json` |
 
 `cargo build` needs neither npm nor bun: everything embedded is checked in.
 
@@ -38,7 +38,7 @@ below run from the repo root.
 
 | Built-in | Becomes |
 | --- | --- |
-| `crypto` | the host-backed shim (`src/bundle-shims.ts`) |
+| `crypto` | the host-backed shim (`shims/node-crypto.js`) |
 | assert, buffer, console, constants, domain, events, os, path, process, punycode, querystring, stream, string_decoder, timers, tty, url, util, zlib | a polyfill from [`node-stdlib-browser`](https://github.com/niksy/node-stdlib-browser)'s packages |
 | `sys` | the `util` polyfill |
 | fs, fs/promises, net, http, https | `{}` when a package imports them; a build error from site code |
@@ -57,24 +57,46 @@ sandbox.
 cargo test --manifest-path cli/Cargo.toml -p singlepage-bundler          # fast set: no network, no npm install
 ```
 
-The corpus comparison (`tests/corpus.rs`) bundles every corpus entry with Bun
-(`src/bundle.ts`, via `tests/tools/bun-bundle.ts`) and with this crate, runs
-both in the Rust sandbox and requires identical results. It is skipped unless
-bun is on PATH and the corpus is installed:
+The corpus test (`tests/corpus.rs`) bundles every corpus entry, runs it in
+the Rust sandbox and requires the result recorded in
+`tests/fixtures/corpus/expected.json`. The recorded results were taken when
+Bun's bundles of the same entries gave identical ones. It is skipped unless
+the corpus is installed (Bun is only its package manager here):
 
 ```sh
 bun install --frozen-lockfile --cwd cli/bundler/tests/fixtures/corpus
 cargo test --manifest-path cli/Cargo.toml -p singlepage-bundler --test corpus -- --nocapture   # prints a size/time table
+CORPUS_RECORD=1 cargo test --manifest-path cli/Cargo.toml -p singlepage-bundler --test corpus  # rewrite expected.json
 ```
 
-`tests/artifacts.rs` fails when `generated/` or `THIRD_PARTY_NOTICES` is
-stale. The shims are always checked; the polyfills and notices only when the
-polyfill packages are installed. To regenerate:
+A changed result is a behaviour change for sites using that package: review
+the `expected.json` diff before recording it.
+
+## Checked-in artifacts
+
+`examples/regenerate.rs` (over `src/regen.rs`) writes two sets of artifacts,
+each from an npm lockfile:
+
+| Set | Inputs | Outputs |
+| --- | --- | --- |
+| polyfills | `cli/bundler/polyfills/` | `generated/polyfills/*.js`, `THIRD_PARTY_NOTICES` |
+| sandbox runtime | `crates/sandbox/runtime/` | `crates/sandbox/src/js/sandbox-runtime.js`, `crates/sandbox/THIRD_PARTY_NOTICES` |
+
+The sandbox runtime is built here, not in the server workspace, because the
+server must never depend on Rolldown. Regenerating needs Node's `npm` (for
+`npm ci`) and network access to the npm registry, nothing else:
 
 ```sh
 npm ci --prefix cli/bundler/polyfills
+npm ci --prefix crates/sandbox/runtime
 cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate      # --check: exit 1 if stale
 ```
+
+`--polyfills` or `--runtime` limits it to one set. `tests/artifacts.rs` fails
+when an artifact is stale; each set is checked only when its packages are
+installed. The sandbox crate's `tests/artifact.rs` also checks, with no
+packages installed, that the runtime's sources still match the digest recorded
+in the artifact's first line.
 
 `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example bundle -- <project> <entry> [--code]`
 bundles one entry, for debugging.
@@ -92,19 +114,21 @@ small things, so:
    are the plugin hooks in `src/guard.rs` / `src/regen.rs`,
    `rolldown_plugin::__inner::SharedPluginable` and diagnostics
    (`src/build.rs`).
-3. Install the polyfills and corpus (commands above) and regenerate the
-   artifacts. Review the `generated/` diff: Rolldown's output changes with
-   upgrades.
+3. Install the polyfills, the sandbox runtime's packages and the corpus
+   (commands above) and regenerate the artifacts. Review the `generated/` and
+   `sandbox-runtime.js` diffs: Rolldown's output changes with upgrades. Run
+   the server's tests and conformance suite too, since the runtime changed.
 4. Gate: `cargo test --manifest-path cli/Cargo.toml -p singlepage-bundler` with the corpus installed, so the
    artifact and corpus tests run rather than skip. All corpus entries must be
-   `same` (and the known failures still known). Also check
+   as recorded (and the known failures still known). Also check
    `cargo clippy --manifest-path cli/Cargo.toml -p singlepage-bundler --all-targets -- -D warnings`.
 
-Upgrading the polyfill packages is the same from step 3, starting with
-`npm install --prefix cli/bundler/polyfills <package>@<version>`; check the
-licence summary at the top of the regenerated `THIRD_PARTY_NOTICES`.
+Upgrading the polyfill or runtime packages is the same from step 3, starting
+with `npm install --prefix cli/bundler/polyfills <package>@<version>` (or
+`--prefix crates/sandbox/runtime`); check the licence summary at the top of
+the regenerated `THIRD_PARTY_NOTICES`.
 
-## Differences from Bun's bundles
+## Differences from the Bun CLI's bundles
 
 - Site code importing a built-in with no polyfill as `node:x` (e.g.
   `node:v8`, `node:async_hooks`) fails the build; Bun silently makes it `{}`

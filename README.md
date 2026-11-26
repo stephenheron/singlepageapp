@@ -1,6 +1,6 @@
 # single-page
 
-A small, multi-tenant web host built on [Bun](https://bun.com). Each **site**
+A small, multi-tenant web host written in Rust. Each **site**
 lives on its own subdomain and gets a static `public/` directory, a sandboxed
 server-function runtime, scheduled cron jobs, a per-site key/value store, and
 live reload — all from one process, with zero per-site DNS or config.
@@ -17,22 +17,20 @@ so `http://test-site.localhost:3000` just works.
 
 ## Quick start
 
-Install dependencies and start the server:
+Build and start the server (needs only a Rust toolchain, 1.88 or newer):
 
 ```bash
-bun install
-SINGLEPAGE_APP_TOKEN=dev-secret bun start
+cargo build --release -p singlepage-server   # produces target/release/singlepage-server
+SINGLEPAGE_APP_TOKEN=dev-secret ./target/release/singlepage-server
 ```
 
-During development, use `bun dev` instead of `bun start` to auto-restart the server
-on file changes:
-
-```bash
-SINGLEPAGE_APP_TOKEN=dev-secret bun dev
-```
+(`cargo run -p singlepage-server` builds and runs a debug build in one step.)
 
 `SINGLEPAGE_APP_TOKEN` is the **admin token** (required — the server refuses to start
 without it). It authorizes site creation and deploy-key rotation, nothing else.
+The server reads its configuration from its process environment only: it never
+loads a `.env` file of its own. To keep settings in a file, export them into the
+shell first (`set -a; . ./server.env; set +a`).
 
 Now create and deploy a site with the `singlepage` CLI. Build it once, then work
 from your project directory:
@@ -199,7 +197,7 @@ means server code can:
 
 Pure-JS Node built-ins with browser polyfills (`buffer`, `path`, `events`, `util`,
 `url`, …) work, and the global `Buffer` is provided when the code uses it.
-`node:crypto` is replaced with a small host-backed shim (`bundle-shims.ts`):
+`node:crypto` is replaced with a small host-backed shim (`cli/bundler/shims/node-crypto.js`):
 `createHash`, `createHmac`, `randomBytes`, `randomUUID`, `randomInt`,
 `timingSafeEqual`; ciphers, key pairs, `pbkdf2`/`scrypt` throw. Site code that
 imports the filesystem, processes or sockets (`fs`, `child_process`, `net`,
@@ -214,20 +212,22 @@ outside-the-site imports.
 
 #### Web APIs in the sandbox
 
-QuickJS is a bare engine, so `src/sandbox-runtime/` adds the web APIs packages
-expect. It's bundled ahead of time (`bun crates/sandbox/tools/build-runtime.ts`),
+QuickJS is a bare engine, so `crates/sandbox/runtime/` adds the web APIs
+packages expect. It's bundled ahead of time into a checked-in script
+(`crates/sandbox/src/js/sandbox-runtime.js`; see [Development](#development)),
 embedded in the server binary and evaluated into every context.
 The APIs come from existing polyfills: core-js (`URL`, `URLSearchParams`,
 `DOMException`), whatwg-fetch (`Headers`/`Request`/`Response`, with small
-patches for a runtime without `Blob`), text-encoding-utf-8, event-target-shim,
-abortcontroller-polyfill, @ungap/structured-clone and base-64. The only
-hand-written parts are what has to cross into the host — timers, secure
-randomness, hashing and `fetch` (`host-bridges.js`, `fetch.js`) — plus a
+patches for a runtime without `Blob`), event-target-shim,
+abortcontroller-polyfill and @ungap/structured-clone. The hand-written parts
+are what has to cross into the host — timers, secure randomness, hashing and
+`fetch` (`host-bridges.js`, `fetch.js`) — `TextEncoder`/`TextDecoder` and
+`atob`/`btoa` over native UTF-8 and base64 (`text.js`, `small.js`), and a
 minimal string-only `FormData`, since the available polyfills need `Blob`.
 Hashing is host-backed because pure-JS hashing in QuickJS is ~250× slower than
 native (SHA-256 of 1 MB: ~500 ms vs 2 ms; PBKDF2 at 100k iterations: ~10 s).
-The runtime is ~250 KB, so a fresh context costs ~11 ms; warm calls reuse
-pooled contexts.
+The runtime is ~100 KB (minified), parsed into each new context: a fresh
+context costs a few milliseconds, and warm calls reuse pooled contexts. Licences of the packages in it: `crates/sandbox/THIRD_PARTY_NOTICES`.
 
 Available:
 
@@ -491,22 +491,50 @@ fine), and a value that doesn't parse or is out of range stops the server with
 a message naming the variable (for example
 `SINGLEPAGE_RL_FN_RPS="abc" is invalid: expected a positive number of requests per second`).
 
-The Rust server reads these from its process environment only (it doesn't
-load a `.env` file of its own).
+The server reads these from its process environment only (it doesn't load a
+`.env` file of its own).
 
-### Scripts
+## Development
 
-| Script | Command |
+The repo holds two Cargo workspaces: the server (`Cargo.toml`: `crates/server`,
+`crates/sandbox`) and the CLI (`cli/Cargo.toml`: `cli/singlepage`,
+`cli/bundler`). They are separate because the CLI's Rolldown changes how
+`serde_json` handles numbers when compiled into the same build as the server.
+Building either needs only Cargo: every JavaScript file they embed is checked
+in. Layout and background: `docs/rust-rewrite.md`.
+
+| Command | What it does |
 | --- | --- |
-| `bun start` | Run the server (`src/index.ts`). |
-| `bun dev` | Run the server with auto-restart on file changes (`bun --watch`). |
-| `bun run build:cli:rust` | Build the `singlepage` CLI (`cli/target/release/singlepage`). |
-| `bun run test:cli:rust` | Build the release server, then run the CLI's tests (unit, snapshot and end-to-end). |
-| `bun test` | Run the test suite. |
+| `cargo test --workspace` | Server and sandbox tests. |
+| `cargo build --release -p singlepage-server` | Build the server (`target/release/singlepage-server`). |
+| `cargo build --release --manifest-path cli/Cargo.toml` | Build the CLI (`cli/target/release/singlepage`); also `bun run build:cli`. |
+| `cargo test --manifest-path cli/Cargo.toml --workspace` | CLI and bundler tests; the end-to-end ones use the release server above (`bun run test:cli` builds it first). |
+| `bun run test:conformance` | Build the release server and run the black-box HTTP suite in `conformance/` against it (`bun install` once first). |
+
+[Bun](https://bun.com) is a development tool only: it runs the conformance
+suite and installs the bundler's package corpus
+(`cli/bundler/README.md`). Nothing built or shipped needs it.
+
+**Embedded JavaScript.** The sandbox runtime
+(`crates/sandbox/src/js/sandbox-runtime.js`) and the bundler's Node polyfills
+(`cli/bundler/generated/`) are built with the CLI's embedded Rolldown from
+pinned npm packages and checked in, with their `THIRD_PARTY_NOTICES`. After
+changing `crates/sandbox/runtime/` or a package pin, regenerate them (needs
+`npm` and the npm registry):
+
+```sh
+npm ci --prefix crates/sandbox/runtime
+npm ci --prefix cli/bundler/polyfills
+cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate
+```
+
+A test fails if the runtime's sources change without regenerating it.
 
 ### Deploying (self-hosting)
 
-Deploys use [Kamal](https://kamal-deploy.org). `config/deploy.yml` is fully
+Deploys use [Kamal](https://kamal-deploy.org), building the image from
+`Dockerfile` (a Rust build stage and a slim Debian runtime running as UID 1000;
+no Bun or npm). `config/deploy.yml` is fully
 env-driven — nothing about the host, registry, or domain is hardcoded — so a
 fresh checkout only needs your own values. Any Docker host + OCI registry works
 (DigitalOcean, Docker Hub, GHCR, ECR, …).
@@ -543,5 +571,5 @@ ship with `kamal accessory reboot caddy`, not `kamal deploy`.
 
 ---
 
-Created with `bun init`; see `IDEAS.md` for the roadmap and design notes.
+See `IDEAS.md` for the roadmap and design notes.
 ```

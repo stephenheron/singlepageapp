@@ -1,7 +1,9 @@
 # Plan: rewrite the server in Rust
 
-Status: in progress on the `rust-rewrite` branch. Scope is the server first; the
-`singlepage` CLI stays on Bun until the server has shipped.
+Status: phases 1-7 and 9 done on the `rust-rewrite` branch, and the Bun
+server and CLI are deleted; cutover (phase 8) remains. The cleanup that
+followed the port is in `docs/rust-cleanup.md`. The sections below record the
+plan as made; "Must stay byte-compatible" no longer binds (see that plan).
 
 ## Decisions
 
@@ -11,13 +13,13 @@ Status: in progress on the `rust-rewrite` branch. Scope is the server first; the
    site creation needs the admin token (tenants are semi-trusted); the trait
    keeps QuickJS-in-`wasmtime` open as a later hardening step.
 2. **The CLI is ported to Rust with Rolldown, after the server ships.** The
-   spike (`spikes/rolldown-bundler/FINDINGS.md`) showed Rolldown embedded as a
+   spike (`docs/rolldown-findings.md`) showed Rolldown embedded as a
    library reproduces `Bun.build`'s results on the package corpus. Node
    polyfills come from maintained npm packages (`node-stdlib-browser`), bundled
    at compile time and embedded; nothing is vendored. The same bundler builds
-   the sandbox runtime, removing Bun from the server build (`npm ci` remains a
-   build step). Until then the CLI stays on Bun; the HTTP API is the boundary,
-   so server and CLI migrate independently.
+   the sandbox runtime, removing Bun from the server build. (Done: the runtime
+   is a checked-in artifact the CLI workspace's Rolldown regenerates, so `npm ci`
+   is needed only to regenerate it, not to build.)
 3. **Parity first.** Preview slots (`docs/preview-slots.md`) and `ctx.sql`
    (`IDEAS.md`) are not built during the port. Only cheap groundwork goes in: a
    `site_dir(key)` helper and write-via-rename for uploads.
@@ -49,19 +51,23 @@ Status: in progress on the `rust-rewrite` branch. Scope is the server first; the
 | Cron | `croner` (JS) | `croner` crate |
 | DNS for domains | `node:dns` | `hickory-resolver` |
 | Crypto | `node:crypto` | `sha1` / `sha2` / `hmac` / `subtle` / `rand` / `uuid` |
-| Web API polyfills | `Bun.build` at startup | Same JS, bundled at build time, embedded with `include_str!` |
+| Web API polyfills | `Bun.build` at startup | Same JS, bundled ahead of time with Rolldown, checked in, embedded with `include_str!` |
 
 ## Layout
 
 ```
 Cargo.toml            # server workspace: crates/server + crates/sandbox
-crates/server/        # the host (binary: singlepage-server)
+Dockerfile            # the server image (no Bun or npm)
+crates/server/        # the host (binary: singlepage-server); src/inject.js is /__inject.js
 crates/sandbox/       # QuickJS sandbox (rquickjs), used by the server
+  runtime/            #   web-API runtime sources + pinned npm polyfills (package.json)
+  src/js/             #   the runtime bundled into one checked-in script
 cli/Cargo.toml        # separate CLI workspace (own Cargo.lock and target/)
 cli/singlepage/       # the CLI (package singlepage-cli, binary: singlepage)
-cli/bundler/          # Rolldown bundler for the CLI (singlepage-bundler)
+                      #   skill-template.md is the agent guide init installs
+cli/bundler/          # Rolldown bundler for the CLI (singlepage-bundler); also
+                      #   regenerates the sandbox runtime (examples/regenerate.rs)
 conformance/          # black-box HTTP suite (bun test), runs against the Rust server
-src/                  # the Bun server + CLI, deleted at the end (CLI moves or stays)
 ```
 
 The CLI is its own Cargo workspace because Rolldown enables `serde_json`'s
@@ -78,7 +84,9 @@ cargo build --release --manifest-path cli/Cargo.toml    # cli/target/release/sin
 cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the server binary above
 ```
 
-`bun run build:cli:rust` and `bun run test:cli:rust` wrap the last two.
+`bun run build:cli` and `bun run test:cli` wrap the last two. Regenerating
+the checked-in JavaScript (sandbox runtime, bundler polyfills) is described
+in `cli/bundler/README.md` ("Checked-in artifacts").
 
 ## Phases
 
@@ -105,17 +113,18 @@ cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the 
    the sandbox host over storage (`sandbox_host.rs`) and cron on the `croner`
    crate (`cron.rs`, in UTC). Deliberate differences
    are documented in those modules and pinned in the suite.
-8. **Cutover.** `Dockerfile.rust` (needs no Bun or npm; point Kamal's
-   `builder.dockerfile` at it); run against a copy of the production volume;
-   deploy. Rollback is redeploying the Bun image (data format unchanged).
-9. **CLI.** Port to Rust (`cli/singlepage`, its own workspace) with the
-   Rolldown bundler from the spike (`cli/bundler`); gate Rolldown upgrades
-   on the spike's corpus comparison.
-10. **Cleanup.** Delete the TypeScript server; update README and agent template.
-    Superseded by `docs/rust-cleanup.md` (planned, deferred): since production
-    has a single disposable site, the parity constraints in "Must stay
-    byte-compatible" no longer bind, and that plan makes the port idiomatic
-    before cutover.
+8. **Cutover.** Pending. `Dockerfile` (needs no Bun or npm; Kamal builds it
+   by default). Per `docs/rust-cleanup.md`: build the amd64 image, delete the
+   production site, deploy, recreate the site with the Rust CLI. The Bun image
+   is no longer in the tree (only in git history), so there is no rollback to
+   it; this is a fresh install.
+9. **CLI.** Done: `cli/singlepage`, its own workspace, with the Rolldown
+   bundler from the spike (`cli/bundler`); Rolldown upgrades are gated on the
+   corpus test's recorded results (`cli/bundler/README.md`).
+10. **Cleanup.** Superseded by `docs/rust-cleanup.md` (in progress): since
+    production has a single disposable site, the parity constraints in "Must
+    stay byte-compatible" no longer bind, and that plan makes the port
+    idiomatic before cutover. The TypeScript server and CLI are deleted.
 
 ## Test-support env vars
 
@@ -123,8 +132,6 @@ cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the 
 - `SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS` — comma-separated `host:port` list the
   sandbox fetch SSRF guard lets through, so the suite can fetch from a local
   server. Never set in production.
-
-Rust server only (the Bun server ignores them):
 
 - `SINGLEPAGE_UNSAFE_TEST_DNS` — static `host=ip,ip;host=ip` map the
   custom-domain DNS check consults before real DNS (`host=` resolves to no

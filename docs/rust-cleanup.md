@@ -1,7 +1,19 @@
 # Plan: make the Rust port idiomatic (drop Bun-compatibility behaviour)
 
-Status: **planned and deferred. Not started; do not begin until asked.**
-Decisions below are taken (2026-11-25). Follows `docs/rust-rewrite.md`.
+Status: **in progress** (started 2026-11-26; see Progress). Decisions below
+are taken (2026-11-25). Follows `docs/rust-rewrite.md`.
+
+## Progress
+
+- [x] Step 1: the conformance suite is Rust-only.
+- [x] Stage 1 (server), items 1-14.
+- [x] Stage 2 (CLI), items 15-21.
+- [x] Stage 3: move shared assets out of `src/` and delete the Bun server and
+  CLI (design note below).
+- [ ] Stage 3: database split.
+- [ ] Stage 3: host-call format.
+- [ ] Stage 3: native web APIs in the sandbox.
+- [ ] Cutover.
 
 The port was done at behavioural parity with the Bun server, so it reproduces a
 lot of behaviour that only existed because the original was JavaScript on Bun.
@@ -104,6 +116,44 @@ These are larger and each needs its own design note.
 - **Sandbox isolation.** Unchanged from `docs/rust-rewrite.md`: QuickJS under
   `wasmtime` remains the hardening option behind the engine seam.
 
+### Design note: shared assets and the sandbox runtime (done)
+
+What lives where, now that `src/` is gone:
+
+| Asset | Home | Used by |
+| --- | --- | --- |
+| Injected client | `crates/server/src/inject.js` | `include_str!` in `inject.rs` |
+| Agent guide template | `cli/singlepage/skill-template.md` | `include_str!` in `docs.rs` |
+| `node:crypto` and Node-globals shims | `cli/bundler/shims/` (hand-written source; no longer extracted from `bundle-shims.ts`) | `builtins.rs` |
+| Sandbox runtime sources | `crates/sandbox/runtime/*.js` (the old shared modules merged with the native overrides: one copy of each) | the build below |
+| Sandbox runtime npm polyfills | `crates/sandbox/runtime/package.json` + `package-lock.json` (core-js, whatwg-fetch, event-target-shim, abortcontroller-polyfill, @ungap/structured-clone; exact pins) | the build below |
+| Sandbox runtime bundle | `crates/sandbox/src/js/sandbox-runtime.js` (checked in, generated) | `include_str!` in `js.rs` |
+| Runtime licences | `crates/sandbox/THIRD_PARTY_NOTICES` (generated) | shipping the server |
+
+The runtime is built the way the bundler's Node polyfills already were: a
+generator in the CLI workspace (`cli/bundler/src/regen.rs`, run by `cargo run
+--manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate`)
+bundles `runtime/index.js` with the embedded Rolldown into one IIFE and writes
+the artifact and its notices. It lives in the CLI workspace because the server
+workspace must never depend on Rolldown (`build_guard`). Building the server,
+the CLI or the image needs only Cargo; regenerating needs `npm ci --prefix
+crates/sandbox/runtime` (Node's npm and the registry) and nothing else.
+
+Two staleness checks: the artifact's first line records a SHA-256 of the
+runtime's sources, `package.json` and lockfile, which `crates/sandbox/tests/artifact.rs`
+recomputes (no Rolldown or npm needed, so it always runs); and
+`cli/bundler/tests/artifacts.rs` regenerates and compares the whole output when
+the runtime's packages are installed (it catches a changed `node_modules`, a
+generator change or a Rolldown upgrade).
+
+The switch from `Bun.build` to Rolldown changed the bundle but not its
+behaviour: the sandbox tests and conformance suite pass unchanged. It is now
+minified with names kept (250 KB to 104 KB): in `tests/bench.rs` a cold context
+builds in the same ~5.9 ms as before and an idle one takes ~1.02 MB instead of
+~1.14 MB (unminified, Rolldown's output was ~0.8 ms slower to build). The bundler's corpus test, which compared Bun's and Rolldown's
+bundles, now compares against results recorded from its last passing run
+(`cli/bundler/tests/fixtures/corpus/expected.json`).
+
 ## Tests
 
 - The conformance suite becomes the Rust server's own specification: remove
@@ -124,15 +174,17 @@ These are larger and each needs its own design note.
 6. Stage 3 host-call format: replace the JSON / base64 calls outright; no
    compatibility period.
 7. Tests: the conformance suite stays on `bun test` for now (Bun remains a
-   dev-only tool, also used to build the sandbox runtime and the bundler
-   corpus). Porting it to Rust is optional later work.
+   dev-only tool, also used to install the bundler corpus; the sandbox runtime
+   is now built with Rolldown). Porting it to Rust is optional later work.
 
 ## How to start (when picked up)
 
 State at the time of writing: the Rust server (`crates/server`,
 `crates/sandbox`) passes the conformance suite at parity with Bun; the Rust
 CLI and bundler live in their own workspace under `cli/`; the Bun server and
-CLI in `src/` still exist and are still what production runs.
+CLI in `src/` still exist and are still what production runs. (Since then
+the Bun sources have been deleted; production runs the Bun image until
+cutover.)
 
 1. **Suite first.** In `conformance/`, remove `CONFORMANCE_TARGET` and
    `perTarget`, keep the Rust side of each branch, and make Rust the default
@@ -145,19 +197,20 @@ CLI in `src/` still exist and are still what production runs.
    out of `src/` and delete the Bun server and CLI; database split; host-call
    format; native web APIs.
 4. **Cutover** (phase 8 in `docs/rust-rewrite.md`): amd64 image build, delete
-   the production site, deploy `Dockerfile.rust`, recreate the site with the
-   Rust CLI.
+   the production site, deploy (Kamal builds `Dockerfile`), recreate the site
+   with the Rust CLI.
 
 Known gaps to fold in while here:
 
 - `jsonwebtoken` fails in server code because the `node:crypto` shim has no
   `KeyObject` / `createSecretKey` (see the correction in
-  `spikes/rolldown-bundler/FINDINGS.md`). Fix it with the host-call work, or
+  `docs/rolldown-findings.md`). Fix it with the host-call work, or
   point the agent guide at `jose`.
-- The CLI's third-party notices cover the embedded JavaScript packages only;
-  Rust crate licences need `cargo-about` or similar before the binary is
-  distributed.
-- `Dockerfile.rust` has only been built for arm64.
+- The third-party notices (`cli/bundler/THIRD_PARTY_NOTICES`,
+  `crates/sandbox/THIRD_PARTY_NOTICES`) cover the embedded JavaScript packages
+  only; Rust crate licences need `cargo-about` or similar before either binary
+  is distributed.
+- `Dockerfile` has only been built for arm64.
 
 ## Not in scope
 

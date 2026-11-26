@@ -8,22 +8,22 @@ A running list of things we want to improve. Each entry notes how it works today
 ## Abuse & resource limits (shared-host hardening)
 
 The shared-host hardening theme is now covered end to end (per-context
-heap/stack/deadline in `sandbox.ts`, SSRF + 5 MB response cap on `ctx.fetch`,
+heap/stack/deadline in `crates/sandbox`, SSRF + 5 MB response cap on `ctx.fetch`,
 hashed deploy keys, signed identity, inbound body-size caps, per-site storage
 quotas, and per-client rate limiting — all in Recently shipped). Nothing queued
 here right now; possible follow-ups if abuse patterns show up in practice:
 
 - **Distributed / shared rate-limit state.** The token bucket is per-process
-  (`ratelimit.ts`), so it resets on redeploy and wouldn't coordinate across
+  (`crates/server/src/ratelimit.rs`), so it resets on redeploy and wouldn't coordinate across
   multiple app instances. Fine for a single droplet; revisit if we scale out.
 - **Edge rate limiting.** A coarse per-IP cap in Caddy (needs the third-party
   `caddy-ratelimit` module + a custom image) would reject floods before they
-  reach Bun at all — defense-in-depth on top of the in-process limiter.
+  reach the app at all — defense-in-depth on top of the in-process limiter.
 
 ## Capability primitives (batteries for real apps)
 
 Server/cron handlers get a fixed `ctx` (`kv`, `console`, `fetch`, `json`, `text`,
-`html`, `user`) built in `sandbox.ts`. These two extend that surface so sites can
+`html`, `user`, `env`) built in `crates/sandbox/src/js.rs`. These two extend that surface so sites can
 do useful work without leaving the sandbox or managing their own secrets.
 
 ### AI primitive (`ctx.ai`)
@@ -44,21 +44,21 @@ host key is shared or per-site-configurable.
 
 ### Background jobs / queue (`ctx.queue`)
 
-Cron exists (`cron.ts`, scheduled from the `cron` map in `singlepage.json`), but
+Cron exists (`crates/server/src/cron.rs`, scheduled from the `cron` map in `singlepage.json`), but
 there is no on-demand async work: a server function must do everything within its
-60 s request deadline (`server.ts:13`), so anything slow or flaky (sending email,
+60 s request deadline (`crates/server/src/functions.rs`), so anything slow or flaky (sending email,
 calling a model, hitting a third-party API) blocks the response and dies with it.
 
 Leaning toward: a per-site queue — `ctx.queue.enqueue(job, payload)` from a server
 function, with workers running the same `cron/`-style sandboxed handlers, plus
 retries with backoff and a dead-letter view. Reuses the existing sandbox + per-site
-SQLite (`kv.ts`) for durable job state; needs a concurrency cap that respects the
+SQLite (`crates/server/src/kv.rs`) for durable job state; needs a concurrency cap that respects the
 global sandbox budget (see abuse-limits #1, rate limiting). Pairs naturally with the AI primitive
 (offload slow generations) and any future email helper (magic links, notifications).
 
 ### SQL access (`ctx.sql`) and splitting the per-site database
 
-Today each site has one SQLite file, `sites/<site>/data/db.sqlite` (`kv.ts`),
+Today each site has one SQLite file, `sites/<site>/data/db.sqlite` (`crates/server/src/kv.rs`),
 holding three tables: `kv`, `logs` and `meta` (deploy key hash, custom domains,
 deploy timestamps, KV quota counters). Site code only reaches it through
 `ctx.kv`; there is no relational store.
@@ -91,20 +91,21 @@ Things to get right:
   site's `db.sqlite` holds its deploy key hash; a skipped or half-finished
   migration, or a restored backup, would hand it to site code. Use `app.sqlite`,
   or stamp user files with `application_id` and refuse any file without it.
-- **Migrate eagerly at startup.** `domains.ts` skips sites whose database file is
+- **Migrate eagerly at startup.** `domains.rs` skips sites whose database file is
   missing when it builds the routing index, so a lazy migration would drop
   custom domains. Per site: checkpoint the WAL, rename `db.sqlite` →
   `site.sqlite`, copy `kv` rows + counters into a new `kv.sqlite`, drop `kv`
   from `site.sqlite`.
 - Site deletion must close all three handles.
 
-The change is small in code: every caller goes through the helpers in `kv.ts`,
-and only `domains.ts` and three test files name the file. It also helps the
+The change is small in code: every caller goes through the helpers in `kv.rs`,
+and only `domains.rs` and a few test files name the file. It also helps the
 preview-slots plan (`docs/preview-slots.md`): `preview reset --from-live` can
 copy `kv.sqlite` alone, leaving the deploy key hash and domains behind.
 
 <!--
-Recently shipped:
+Recently shipped (in the Bun implementation, since ported to `crates/server`;
+the .ts file names are from then):
 - Per-client rate limiting: an in-process token bucket (`ratelimit.ts`, limits in
   `rateLimits()`, env-overridable) gates the expensive/writable routes — every
   `/__fn/*` request and `/__kv` + `/__me/kv` mutations — keyed by client IP + site,
