@@ -1,20 +1,31 @@
-//! Generator for the checked-in artifacts the crate embeds (`generated/`) and
-//! `THIRD_PARTY_NOTICES`. Not part of the bundler's API: used by
+//! Generator for the checked-in JavaScript artifacts built with Rolldown, and
+//! their third-party notices. Not part of the bundler's API: used by
 //! `examples/regenerate.rs` and the staleness tests (`tests/artifacts.rs`).
+//! Paths are relative to the repo root.
 //!
-//! - `generated/polyfills/<name>.js`: each Node polyfill pre-bundled into one
-//!   CommonJS module from `polyfills/node_modules` (`npm ci --prefix
-//!   cli/bundler/polyfills`). Built-ins a polyfill imports (stream ->
-//!   buffer, events, util, ...) stay `require("node:x")`, so at site-bundle
-//!   time they resolve through the guard again and every polyfill is included
-//!   at most once per bundle (one Buffer class, one EventEmitter). CommonJS
-//!   output keeps those as real requires; ESM output would turn them into a
-//!   throwing `__require` shim.
-//! - `generated/shims/*.js`: the shims from `src/bundle-shims.ts` (the single
-//!   source while the Bun CLI exists), extracted verbatim.
-//! - `THIRD_PARTY_NOTICES`: name, version, licence and licence text of every
-//!   npm package whose code is in a polyfill, from the lockfile and the
-//!   installed packages.
+//! Polyfills (needs `npm ci --prefix cli/bundler/polyfills`):
+//!
+//! - `cli/bundler/generated/polyfills/<name>.js`: each Node polyfill
+//!   pre-bundled into one CommonJS module from `polyfills/node_modules`.
+//!   Built-ins a polyfill imports (stream -> buffer, events, util, ...) stay
+//!   `require("node:x")`, so at site-bundle time they resolve through the
+//!   guard again and every polyfill is included at most once per bundle (one
+//!   Buffer class, one EventEmitter). CommonJS output keeps those as real
+//!   requires; ESM output would turn them into a throwing `__require` shim.
+//! - `cli/bundler/THIRD_PARTY_NOTICES`.
+//!
+//! The sandbox runtime (needs `npm ci --prefix crates/sandbox/runtime`):
+//!
+//! - `crates/sandbox/src/js/sandbox-runtime.js`: `crates/sandbox/runtime/index.js`
+//!   and its npm polyfills as one IIFE script, which the sandbox crate embeds
+//!   and evaluates into every context. Its first line records
+//!   [`runtime_inputs_digest`] of the sources, which the sandbox crate's own
+//!   tests check without Rolldown (the server workspace can't depend on it).
+//! - `crates/sandbox/THIRD_PARTY_NOTICES`.
+//!
+//! Each notices file lists the name, version, licence and licence text of
+//! every npm package whose code is in the artifacts, from the lockfile and the
+//! installed packages.
 
 use std::{
     borrow::Cow,
@@ -24,7 +35,9 @@ use std::{
     sync::{Arc, Mutex},
 };
 
-use rolldown::{BundlerOptions, InputItem, OutputFormat, Platform, RawMinifyOptions};
+use rolldown::{
+    BundlerOptions, CodeSplittingMode, InputItem, OutputFormat, Platform, RawMinifyOptions,
+};
 use rolldown_common::{ModuleInfo, NormalModule};
 use rolldown_plugin::{
     HookNoopReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin,
@@ -44,7 +57,7 @@ const PERMISSIVE: &[&str] = &[
     "Apache-2.0",
 ];
 
-/// One generated file: path relative to the crate directory, and contents.
+/// One generated file: path relative to the repo root, and contents.
 pub struct Artifact {
     pub path: PathBuf,
     pub contents: String,
@@ -55,60 +68,17 @@ pub fn polyfill_names() -> Vec<&'static str> {
     POLYFILL_SOURCES.iter().map(|(n, _)| *n).collect()
 }
 
-/// Generated files that are not polyfills (and need no node_modules).
-pub fn shim_artifacts(repo: &Path) -> Result<Vec<Artifact>, String> {
-    let ts_path = repo.join("src/bundle-shims.ts");
-    let ts =
-        std::fs::read_to_string(&ts_path).map_err(|e| format!("{}: {e}", ts_path.display()))?;
-    Ok(vec![
-        Artifact {
-            path: "generated/shims/node-crypto.js".into(),
-            contents: ts_template(&ts, "NODE_CRYPTO_SHIM")?,
-        },
-        Artifact {
-            path: "generated/shims/node-globals.js".into(),
-            contents: ts_template(&ts, "NODE_GLOBALS_SHIM")?,
-        },
-    ])
-}
-
-/// The value of `export const NAME = String.raw\`...\`;` or `` `...` `` in
-/// bundle-shims.ts. A plain template must contain no escapes or
-/// substitutions, so its text is its value.
-fn ts_template(ts: &str, name: &str) -> Result<String, String> {
-    let decl = format!("export const {name} = ");
-    let start = ts
-        .find(&decl)
-        .ok_or_else(|| format!("bundle-shims.ts: no `{decl}`"))?
-        + decl.len();
-    let rest = &ts[start..];
-    let (raw, body) = if let Some(b) = rest.strip_prefix("String.raw`") {
-        (true, b)
-    } else if let Some(b) = rest.strip_prefix('`') {
-        (false, b)
-    } else {
-        return Err(format!("bundle-shims.ts: {name} is not a template literal"));
-    };
-    let end = body
-        .find("`;\n")
-        .ok_or_else(|| format!("bundle-shims.ts: {name} has no closing \"`;\""))?;
-    let text = &body[..end];
-    if text.contains("${") || (!raw && text.contains('\\')) {
-        return Err(format!(
-            "bundle-shims.ts: {name} uses escapes or substitutions; extend regen.rs to evaluate them"
-        ));
-    }
-    Ok(text.to_string())
-}
-
+/// Records every file a build parses (for the notices) and, for the
+/// polyfills, keeps Node built-ins external.
 #[derive(Debug)]
-struct ExternalBuiltins {
+struct Prebuild {
+    external_builtins: bool,
     inputs: Arc<Mutex<Vec<PathBuf>>>,
 }
 
-impl Plugin for ExternalBuiltins {
+impl Plugin for Prebuild {
     fn name(&self) -> Cow<'static, str> {
-        "singlepage-prebuild-external-builtins".into()
+        "singlepage-prebuild".into()
     }
 
     async fn resolve_id(
@@ -118,7 +88,7 @@ impl Plugin for ExternalBuiltins {
     ) -> HookResolveIdReturn {
         // "buffer/" (trailing slash) is the browserify idiom for "the npm
         // package, not the built-in", so only exact built-in names are external.
-        if args.is_entry {
+        if args.is_entry || !self.external_builtins {
             return Ok(None);
         }
         Ok(
@@ -151,24 +121,72 @@ impl Plugin for ExternalBuiltins {
     }
 }
 
-/// Every artifact: the polyfills (pre-bundled from `<crate>/polyfills/node_modules`),
-/// the shims and THIRD_PARTY_NOTICES.
-pub fn all_artifacts(crate_dir: &Path, repo: &Path) -> Result<Vec<Artifact>, String> {
-    let polyfills = crate_dir.join("polyfills");
-    if !polyfills.join("node_modules").is_dir() {
-        return Err(format!(
-            "{} is missing: run `npm ci --prefix cli/bundler/polyfills` first",
-            polyfills.join("node_modules").display()
-        ));
+fn require_installed(dir: &Path, repo: &Path) -> Result<(), String> {
+    if dir.join("node_modules").is_dir() {
+        return Ok(());
     }
-    let rt = tokio::runtime::Builder::new_multi_thread()
+    let rel = dir.strip_prefix(repo).unwrap_or(dir);
+    Err(format!(
+        "{}/node_modules is missing: run `npm ci --prefix {}` first",
+        rel.display(),
+        rel.display()
+    ))
+}
+
+/// Module ids are canonical paths, so the directories they are compared with
+/// must be too.
+fn canonical(dir: &Path) -> Result<PathBuf, String> {
+    dir.canonicalize()
+        .map_err(|e| format!("{}: {e}", dir.display()))
+}
+
+fn runtime() -> Result<tokio::runtime::Runtime, String> {
+    tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| e.to_string())
+}
+
+/// One build of `options`; returns the code and the files it parsed.
+fn prebuild(
+    rt: &tokio::runtime::Runtime,
+    options: BundlerOptions,
+    external_builtins: bool,
+    root: &Path,
+) -> Result<(String, Vec<PathBuf>), String> {
+    let inputs = Arc::new(Mutex::new(Vec::new()));
+    let plugin = Prebuild {
+        external_builtins,
+        inputs: inputs.clone(),
+    };
+    let code = rt.block_on(crate::build::build(
+        options,
+        vec![Plugin::new_shared(plugin)],
+        root,
+    ))?;
+    let inputs = std::mem::take(&mut *inputs.lock().unwrap_or_else(|e| e.into_inner()));
+    Ok((code, inputs))
+}
+
+fn defines<C: FromIterator<(String, String)>>(pairs: &[(&str, &str)]) -> Option<C> {
+    Some(
+        pairs
+            .iter()
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
+    )
+}
+
+/// The polyfills (pre-bundled from `cli/bundler/polyfills/node_modules`) and
+/// `cli/bundler/THIRD_PARTY_NOTICES`.
+pub fn polyfill_artifacts(repo: &Path) -> Result<Vec<Artifact>, String> {
+    let repo = &canonical(repo)?;
+    let polyfills = repo.join("cli/bundler/polyfills");
+    require_installed(&polyfills, repo)?;
+    let rt = runtime()?;
     let mut out = Vec::new();
     let mut packages = BTreeMap::new(); // package dir -> polyfills using it
     for (name, spec) in POLYFILL_SOURCES {
-        let inputs = Arc::new(Mutex::new(Vec::new()));
         let options = BundlerOptions {
             input: Some(vec![InputItem {
                 name: None,
@@ -178,44 +196,117 @@ pub fn all_artifacts(crate_dir: &Path, repo: &Path) -> Result<Vec<Artifact>, Str
             platform: Some(Platform::Browser),
             format: Some(OutputFormat::Cjs),
             minify: Some(RawMinifyOptions::Bool(true)),
-            define: Some(
-                [
-                    ("process.env.NODE_DEBUG", "false"),
-                    ("process.env.READABLE_STREAM", "'enable'"),
-                    ("global", "globalThis"),
-                ]
-                .into_iter()
-                .map(|(k, v)| (k.to_string(), v.to_string()))
-                .collect(),
-            ),
+            define: defines(&[
+                ("process.env.NODE_DEBUG", "false"),
+                ("process.env.READABLE_STREAM", "'enable'"),
+                ("global", "globalThis"),
+            ]),
             ..Default::default()
         };
-        let plugin = ExternalBuiltins {
-            inputs: inputs.clone(),
-        };
-        let code = rt
-            .block_on(crate::build::build(
-                options,
-                vec![Plugin::new_shared(plugin)],
-                &polyfills,
-            ))
+        let (code, inputs) = prebuild(&rt, options, true, &polyfills)
             .map_err(|e| format!("pre-bundling polyfill {name} ({spec}) failed:\n{e}"))?;
-        for input in inputs.lock().unwrap_or_else(|e| e.into_inner()).iter() {
+        for input in &inputs {
             if let Some(dir) = package_dir(input) {
                 packages.entry(dir).or_insert_with(Vec::new).push(*name);
             }
         }
         out.push(Artifact {
-            path: format!("generated/polyfills/{name}.js").into(),
+            path: format!("cli/bundler/generated/polyfills/{name}.js").into(),
             contents: code,
         });
     }
-    out.extend(shim_artifacts(repo)?);
     out.push(Artifact {
-        path: "THIRD_PARTY_NOTICES".into(),
-        contents: notices(&polyfills, &packages)?,
+        path: "cli/bundler/THIRD_PARTY_NOTICES".into(),
+        contents: notices(
+            "the Node.js polyfills embedded in singlepage-bundler",
+            "cli/bundler/polyfills",
+            &polyfills,
+            &packages,
+        )?,
     });
     Ok(out)
+}
+
+/// The sandbox runtime source directory, relative to the repo root.
+pub const RUNTIME_DIR: &str = "crates/sandbox/runtime";
+
+/// The sandbox runtime (`crates/sandbox/src/js/sandbox-runtime.js`, built from
+/// `crates/sandbox/runtime/` and its `node_modules`) and
+/// `crates/sandbox/THIRD_PARTY_NOTICES`.
+pub fn runtime_artifacts(repo: &Path) -> Result<Vec<Artifact>, String> {
+    let repo = &canonical(repo)?;
+    let dir = repo.join(RUNTIME_DIR);
+    require_installed(&dir, repo)?;
+    let rt = runtime()?;
+    let options = BundlerOptions {
+        input: Some(vec![InputItem {
+            name: None,
+            import: "./index.js".into(),
+        }]),
+        cwd: Some(dir.clone()),
+        platform: Some(Platform::Browser),
+        format: Some(OutputFormat::Iife),
+        code_splitting: Some(CodeSplittingMode::Bool(false)),
+        define: defines(&[("process.env.NODE_ENV", "\"production\"")]),
+        ..Default::default()
+    };
+    let (code, inputs) = prebuild(&rt, options, false, &dir)
+        .map_err(|e| format!("building the sandbox runtime failed:\n{e}"))?;
+    let mut packages = BTreeMap::new();
+    for input in &inputs {
+        if let Some(pkg) = package_dir(input) {
+            packages.entry(pkg).or_insert_with(Vec::new).push("runtime");
+        }
+    }
+    let header = format!(
+        "// @generated from {RUNTIME_DIR} (inputs sha256:{}) by\n\
+         // `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate`. Do not edit.\n",
+        runtime_inputs_digest(&dir)?
+    );
+    Ok(vec![
+        Artifact {
+            path: "crates/sandbox/src/js/sandbox-runtime.js".into(),
+            contents: header + &code,
+        },
+        Artifact {
+            path: "crates/sandbox/THIRD_PARTY_NOTICES".into(),
+            contents: notices(
+                "the JavaScript packages in the sandbox runtime embedded in singlepage-server",
+                RUNTIME_DIR,
+                &dir,
+                &packages,
+            )?,
+        },
+    ])
+}
+
+/// SHA-256 (hex) over the files directly in `dir` (the runtime's sources,
+/// `package.json` and `package-lock.json`; not `node_modules`), in name order,
+/// each as `name\0len\0contents`. Kept identical to the sandbox crate's
+/// `tests/artifact.rs`, which recomputes it to catch a source edited without
+/// regenerating.
+pub fn runtime_inputs_digest(dir: &Path) -> Result<String, String> {
+    use sha2::{Digest, Sha256};
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|e| format!("{}: {e}", dir.display()))?
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    let mut h = Sha256::new();
+    for f in &files {
+        let bytes = std::fs::read(f).map_err(|e| format!("{}: {e}", f.display()))?;
+        let name = f
+            .file_name()
+            .map(|n| n.to_string_lossy())
+            .unwrap_or_default();
+        h.update(name.as_bytes());
+        h.update(b"\0");
+        h.update(bytes.len().to_string().as_bytes());
+        h.update(b"\0");
+        h.update(&bytes);
+    }
+    Ok(h.finalize().iter().map(|b| format!("{b:02x}")).collect())
 }
 
 /// `/x/node_modules/a/node_modules/@s/b/lib/c.js` -> `/x/node_modules/a/node_modules/@s/b`.
@@ -233,25 +324,30 @@ fn package_dir(file: &Path) -> Option<PathBuf> {
     Some(PathBuf::from(&s[..i + len]))
 }
 
-fn notices(polyfills: &Path, packages: &BTreeMap<PathBuf, Vec<&str>>) -> Result<String, String> {
-    let lock_path = polyfills.join("package-lock.json");
+fn notices(
+    what: &str,
+    rel_dir: &str,
+    dir: &Path,
+    packages: &BTreeMap<PathBuf, Vec<&str>>,
+) -> Result<String, String> {
+    let lock_path = dir.join("package-lock.json");
     let lock: Value = std::fs::read_to_string(&lock_path)
         .map_err(|e| format!("{}: {e}", lock_path.display()))
         .and_then(|t| {
             serde_json::from_str(&t).map_err(|e| format!("{}: {e}", lock_path.display()))
         })?;
     let mut entries = Vec::new();
-    for (dir, used_by) in packages {
-        let key = dir
-            .strip_prefix(polyfills)
-            .map_err(|_| format!("{} is outside polyfills/", dir.display()))?
+    for (pkg, used_by) in packages {
+        let key = pkg
+            .strip_prefix(dir)
+            .map_err(|_| format!("{} is outside {rel_dir}/", pkg.display()))?
             .to_string_lossy()
             .into_owned();
         let locked = &lock["packages"][&key];
         let version = locked["version"]
             .as_str()
             .ok_or_else(|| format!("package-lock.json has no version for {key}"))?;
-        let manifest: Value = std::fs::read_to_string(dir.join("package.json"))
+        let manifest: Value = std::fs::read_to_string(pkg.join("package.json"))
             .ok()
             .and_then(|t| serde_json::from_str(&t).ok())
             .unwrap_or(Value::Null);
@@ -271,10 +367,10 @@ fn notices(polyfills: &Path, packages: &BTreeMap<PathBuf, Vec<&str>>) -> Result<
         let name = manifest["name"].as_str().unwrap_or(&key).to_string();
         if manifest["version"].as_str() != Some(version) {
             return Err(format!(
-                "{key}: installed version differs from package-lock.json ({version}): run `npm ci --prefix cli/bundler/polyfills`"
+                "{key}: installed version differs from package-lock.json ({version}): run `npm ci --prefix {rel_dir}`"
             ));
         }
-        let text = license_text(dir)
+        let text = license_text(pkg)
             .ok_or_else(|| format!("{name}@{version}: no LICENSE file in the package"))?;
         let mut used_by = used_by.clone();
         used_by.sort_unstable();
@@ -284,11 +380,11 @@ fn notices(polyfills: &Path, packages: &BTreeMap<PathBuf, Vec<&str>>) -> Result<
     entries.sort_by(|a, b| (&a.0, &a.1).cmp(&(&b.0, &b.1)));
     entries.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
 
-    let mut out = String::from(
-        "Third-party notices for the Node.js polyfills embedded in singlepage-bundler\n\
+    let mut out = format!(
+        "Third-party notices for {what}\n\
          \n\
          Generated by `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate` from\n\
-         cli/bundler/polyfills/package-lock.json. Do not edit.\n",
+         {rel_dir}/package-lock.json. Do not edit.\n",
     );
     let unusual: Vec<String> = entries
         .iter()

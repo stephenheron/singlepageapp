@@ -1,5 +1,5 @@
 // Headers / Request / Response from whatwg-fetch, plus a `fetch` that sends the
-// request to the host (sandbox.ts's hostFetch, which applies the SSRF guard)
+// request to the host (src/fetch.rs, which applies the SSRF guard)
 // instead of whatwg-fetch's XMLHttpRequest one.
 import { Headers, Request, Response } from "whatwg-fetch";
 import { bytesToB64, b64ToBytes } from "./host-bridges.js";

@@ -1,9 +1,8 @@
-// TextEncoder / TextDecoder, bundled in place of src/sandbox-runtime/text.js
-// (see tools/build-runtime.ts).
+// TextEncoder / TextDecoder.
 //
 // The pure-JS polyfill (text-encoding-utf-8) is O(n²) in QuickJS: 256 KB
 // took seconds and 2 MB ran out of heap. Here the classes are thin wrappers and
-// the UTF-8 work is native (src/text.rs): strings go to the host as-is (made
+// the UTF-8 work is native (the crate's src/text.rs): strings go to the host as-is (made
 // well-formed first, as the standard's USVString conversion does), bytes go as
 // base64 from the engine's native Uint8Array.prototype.toBase64.
 //

@@ -1,6 +1,7 @@
 //! Node built-in names, which of them are polyfilled, and the embedded polyfill
-//! and shim sources (checked-in artifacts under `generated/`, written by
-//! `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate`).
+//! and shim sources: the polyfills are checked-in artifacts under `generated/`
+//! (written by `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler
+//! --example regenerate`); the shims in `shims/` are hand-written source.
 
 /// Node's `builtinModules` (Node 24 / Bun 1.4), without the `_`-prefixed internals.
 pub(crate) const NODE_BUILTINS: &[&str] = &[
@@ -141,5 +142,14 @@ pub(crate) fn polyfill(name: &str) -> Option<&'static str> {
         .map(|(_, code)| *code)
 }
 
-pub(crate) const NODE_CRYPTO_SHIM: &str = include_str!("../generated/shims/node-crypto.js");
-pub(crate) const NODE_GLOBALS_SHIM: &str = include_str!("../generated/shims/node-globals.js");
+/// `node:crypto`. The obvious library, crypto-browserify, isn't practical: a
+/// working build is ~1.4 MB that takes 55-100 ms to load in each new QuickJS
+/// context and hashes ~250x slower than native (pbkdf2 at 100k iterations:
+/// ~10 s). So this thin shim maps the commonly used, synchronous API onto the
+/// sandbox's host crypto (`__host_crypto` / `__host_random`) and fails loudly
+/// for the rest instead of half-working.
+pub(crate) const NODE_CRYPTO_SHIM: &str = include_str!("../shims/node-crypto.js");
+/// Node globals that code commonly uses without importing (`Buffer`).
+/// Prepended (as an import) to every entry, so it evaluates before any of the
+/// entry's modules.
+pub(crate) const NODE_GLOBALS_SHIM: &str = include_str!("../shims/node-globals.js");

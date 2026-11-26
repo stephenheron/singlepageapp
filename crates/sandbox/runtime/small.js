@@ -1,8 +1,8 @@
-// src/sandbox-runtime/small.js with native parts (bundled in its place; see
-// tools/build-runtime.ts): the same APIs, but atob/btoa are native instead of
-// the `base-64` package, whose string-building loops are slow in QuickJS.
-// Behaviour is the package's: the same accepted input and the same
-// InvalidCharacterError (an Error-derived function object, as in base-64).
+// structuredClone (@ungap/structured-clone), atob/btoa and queueMicrotask.
+// atob/btoa are native (__host_atob / __host_btoa): the `base-64` package's
+// string-building loops are slow in QuickJS. Behaviour is that package's: the
+// same accepted input and the same InvalidCharacterError (an Error-derived
+// function object).
 import structuredClone from "@ungap/structured-clone";
 
 const g = globalThis;

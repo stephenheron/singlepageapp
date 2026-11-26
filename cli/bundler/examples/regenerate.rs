@@ -1,12 +1,13 @@
-//! Regenerate the checked-in artifacts the crate embeds: `generated/polyfills/`
-//! (pre-bundled from `polyfills/node_modules`), `generated/shims/` (from
-//! src/bundle-shims.ts) and `THIRD_PARTY_NOTICES`.
+//! Regenerate the checked-in JavaScript artifacts built with Rolldown (see
+//! `src/regen.rs`): the bundler's pre-bundled Node polyfills and the sandbox
+//! runtime, each with its THIRD_PARTY_NOTICES.
 //!
 //!   npm ci --prefix cli/bundler/polyfills
+//!   npm ci --prefix crates/sandbox/runtime
 //!   cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate            # write
 //!   cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate -- --check # exit 1 if stale
 //!
-//! `--shims-only` skips the polyfills and notices (no node_modules needed).
+//! `--polyfills` or `--runtime` limits it to one set (and its npm install).
 
 use std::{path::Path, process::ExitCode};
 
@@ -14,24 +15,32 @@ use singlepage_bundler::regen;
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let check = args.iter().any(|a| a == "--check");
-    let crate_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let repo = crate_dir.join("../..");
-    let artifacts = if args.iter().any(|a| a == "--shims-only") {
-        regen::shim_artifacts(&repo)
-    } else {
-        regen::all_artifacts(crate_dir, &repo)
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    let check = has("--check");
+    let (polyfills, runtime) = match (has("--polyfills"), has("--runtime")) {
+        (false, false) => (true, true),
+        flags => flags,
     };
-    let artifacts = match artifacts {
-        Ok(a) => a,
-        Err(e) => {
-            eprintln!("{e}");
-            return ExitCode::FAILURE;
+    let repo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let mut artifacts = Vec::new();
+    for (wanted, generate) in [
+        (polyfills, regen::polyfill_artifacts as fn(&Path) -> _),
+        (runtime, regen::runtime_artifacts),
+    ] {
+        if !wanted {
+            continue;
         }
-    };
+        match generate(&repo) {
+            Ok(a) => artifacts.extend(a),
+            Err(e) => {
+                eprintln!("{e}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
     let mut stale = 0;
     for a in &artifacts {
-        let path = crate_dir.join(&a.path);
+        let path = repo.join(&a.path);
         let current = std::fs::read_to_string(&path).unwrap_or_default();
         if current == a.contents {
             continue;

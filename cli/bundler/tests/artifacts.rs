@@ -1,27 +1,23 @@
-//! The embedded artifacts must be what the generator (src/regen.rs) produces
-//! today: the shims from src/bundle-shims.ts (always checked), and the
-//! polyfills and THIRD_PARTY_NOTICES from polyfills/node_modules (checked when
-//! installed: `npm ci --prefix cli/bundler/polyfills`).
+//! The checked-in artifacts must be what the generator (src/regen.rs) produces
+//! today: the polyfills and the bundler's THIRD_PARTY_NOTICES when
+//! `cli/bundler/polyfills` is installed, and the sandbox runtime and its
+//! notices when `crates/sandbox/runtime` is installed (`npm ci --prefix <dir>`).
+//! Without the packages only the cheap checks run (and the sandbox crate's own
+//! tests check the runtime's inputs digest).
 #![allow(clippy::unwrap_used)]
 
 mod common;
-
-use std::path::Path;
 
 use singlepage_bundler::regen;
 
 const FIX: &str =
     "run `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate`";
 
-fn crate_dir() -> &'static Path {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-}
-
 fn assert_fresh(artifacts: &[regen::Artifact]) {
     let stale: Vec<String> = artifacts
         .iter()
         .filter(|a| {
-            std::fs::read_to_string(crate_dir().join(&a.path))
+            std::fs::read_to_string(common::repo_root().join(&a.path))
                 .ok()
                 .as_deref()
                 != Some(a.contents.as_str())
@@ -31,26 +27,26 @@ fn assert_fresh(artifacts: &[regen::Artifact]) {
     assert!(stale.is_empty(), "stale artifacts {stale:?}: {FIX}");
 }
 
-#[test]
-fn shims_match_src_bundle_shims_ts() {
-    if !common::repo_root().join("src/bundle-shims.ts").is_file() {
-        eprintln!(
-            "skipped: src/bundle-shims.ts is gone (the shims in generated/shims/ are now the source)"
-        );
-        return;
+fn installed(dir: &str) -> bool {
+    let ok = common::repo_root().join(dir).join("node_modules").is_dir();
+    if !ok {
+        eprintln!("skipped: {dir} isn't installed; to check it run `npm ci --prefix {dir}`");
     }
-    assert_fresh(&regen::shim_artifacts(common::repo_root()).unwrap());
+    ok
 }
 
 #[test]
 fn polyfills_and_notices_are_fresh() {
-    if !crate_dir().join("polyfills/node_modules").is_dir() {
-        eprintln!(
-            "skipped: polyfills aren't installed; to check them run `npm ci --prefix cli/bundler/polyfills`"
-        );
-        return;
+    if installed("cli/bundler/polyfills") {
+        assert_fresh(&regen::polyfill_artifacts(common::repo_root()).unwrap());
     }
-    assert_fresh(&regen::all_artifacts(crate_dir(), common::repo_root()).unwrap());
+}
+
+#[test]
+fn sandbox_runtime_and_notices_are_fresh() {
+    if installed(regen::RUNTIME_DIR) {
+        assert_fresh(&regen::runtime_artifacts(common::repo_root()).unwrap());
+    }
 }
 
 #[test]
@@ -60,10 +56,11 @@ fn no_orphaned_polyfill_files() {
         .map(|n| format!("{n}.js"))
         .collect();
     want.sort();
-    let mut have: Vec<String> = std::fs::read_dir(crate_dir().join("generated/polyfills"))
-        .unwrap()
-        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
-        .collect();
+    let mut have: Vec<String> =
+        std::fs::read_dir(common::repo_root().join("cli/bundler/generated/polyfills"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
     have.sort();
     assert_eq!(
         have, want,

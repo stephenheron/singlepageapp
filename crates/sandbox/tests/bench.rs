@@ -1,8 +1,6 @@
 //! Measurements, not assertions. Run in release:
 //!
 //!   cargo test --release -p singlepage-sandbox --test bench -- --ignored --nocapture
-//!
-//! The same scenarios against the Bun sandbox: `bun crates/sandbox/tools/bench-bun.ts`.
 #![allow(clippy::unwrap_used)]
 
 mod common;

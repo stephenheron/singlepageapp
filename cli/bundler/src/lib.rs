@@ -1,5 +1,5 @@
-//! Bundles single-page `server/` and `cron/` code with Rolldown: the Rust port
-//! of `src/bundle.ts` (`bundleEntry`), used by the `singlepage` CLI.
+//! Bundles single-page `server/` and `cron/` code with Rolldown, for the
+//! `singlepage` CLI.
 //!
 //! The server runs site code in a QuickJS sandbox whose module loader only
 //! follows relative imports inside the site. So each entry file is bundled
@@ -9,7 +9,7 @@
 //!
 //! Node built-ins with pure-JS versions (buffer, path, events, ...) are
 //! replaced by polyfills from maintained npm packages, pre-bundled and embedded
-//! (`generated/`, see README.md); `node:crypto` becomes a shim over the
+//! (`generated/`, see README.md); `node:crypto` becomes a shim (`shims/`) over the
 //! sandbox's host crypto. Built-ins that can't work in the sandbox fail the
 //! build when the site's own code imports them.
 

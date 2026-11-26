@@ -1,13 +1,15 @@
 // Web-platform runtime for the QuickJS sandbox.
 //
 // QuickJS is a bare ECMAScript engine: no URL, TextEncoder, fetch, timers or
-// crypto. sandbox.ts bundles this folder (with its npm dependencies) into one
-// script at startup and evaluates it into every context before the ctx prelude.
+// crypto. This folder (with its npm dependencies) is bundled into one script,
+// checked in as src/js/sandbox-runtime.js, and evaluated into every context
+// before the ctx prelude. How to regenerate it: src/js.rs.
 //
 // The web APIs come from existing, well-tested polyfills. The only code written
 // here is what QuickJS can't get from a library, because it has to cross into
 // the host: timers, secure randomness + hashing, and the network (fetch). See
-// host-bridges.js and fetch.js; their host halves live in sandbox.ts.
+// host-bridges.js and fetch.js; their host halves live in src/engine/quickjs.rs
+// and src/fetch.rs.
 //
 // Import order matters: several polyfills feature-detect globals when they are
 // first evaluated (abortcontroller-polyfill needs `self`; whatwg-fetch checks
@@ -19,7 +21,7 @@ import "core-js/actual/dom-exception";
 import "core-js/actual/url";
 import "core-js/actual/url-search-params";
 import "./small.js"; // structuredClone, atob/btoa, queueMicrotask
-import "./text.js"; // TextEncoder / TextDecoder (text-encoding-utf-8)
+import "./text.js"; // TextEncoder / TextDecoder (native UTF-8)
 import "./events.js"; // Event / EventTarget (event-target-shim)
 import "abortcontroller-polyfill/dist/abortcontroller-polyfill-only";
 import "./formdata.js";

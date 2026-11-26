@@ -3369,6 +3369,7 @@ dependencies = [
  "rolldown_plugin",
  "serde",
  "serde_json",
+ "sha2",
  "singlepage-sandbox",
  "tempfile",
  "tokio",
