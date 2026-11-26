@@ -218,7 +218,7 @@ RS256/384/512, ES256 and ES384 all work, including verifying tokens from an
 identity provider with its PEM key, certificate or JWKS (fetch the JWKS
 yourself and pass it to `createLocalJWKSet`).
 **Not available:** the filesystem (`fs`), processes, raw sockets
-(`net`/`http`), `Bun.*`, streams (`Response.body` is null), `Blob`/`File`,
+(`net`/`http`), streams (`Response.body` is null), `Blob`/`File`,
 ciphers, key generation for RSA/EC, PS256 (RSA-PSS), EdDSA and ES512. Importing `fs`, `child_process`,
 `http` and the like fails the build with a reason — store data with `ctx.kv`,
 call out with `fetch`. If a build fails, `watch` prints the error and the last
