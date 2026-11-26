@@ -5,9 +5,7 @@
 //! and `/__me/kv` (`write`), exactly where `index.ts` applies it.
 //!
 //! Buckets are created full, refill continuously at `rps` up to `burst`, and
-//! cost one token per request. The arithmetic follows the TS, including
-//! JavaScript's NaN behaviour (a NaN rate or burst from a malformed env var
-//! never denies).
+//! cost one token per request.
 //!
 //! Memory: as in the TS, buckets idle for 10 minutes (by then they have
 //! refilled, so dropping them is lossless) are pruned at most every 5 minutes.
@@ -24,6 +22,7 @@ use std::time::Instant;
 
 use axum::http::{HeaderMap, StatusCode, header};
 
+use crate::config::RateLimit;
 use crate::http::{self, Res};
 use crate::js;
 
@@ -113,15 +112,6 @@ impl Default for RateLimiter {
     }
 }
 
-/// `Math.min`: NaN if either argument is NaN.
-fn js_min(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
-        f64::NAN
-    } else {
-        a.min(b)
-    }
-}
-
 impl RateLimiter {
     pub fn new() -> RateLimiter {
         RateLimiter {
@@ -135,9 +125,11 @@ impl RateLimiter {
         self.epoch.elapsed().as_secs_f64() * 1000.0
     }
 
-    /// Consume one token from `key`'s bucket (refilling at `rps`/s up to
-    /// `burst`). True = allowed. `now` is milliseconds on this limiter's clock.
-    pub fn allow_at(&self, key: &str, rps: f64, burst: f64, now: f64) -> bool {
+    /// Consume one token from `key`'s bucket (refilling at `limit.rps`/s up
+    /// to `limit.burst`). True = allowed. `now` is milliseconds on this
+    /// limiter's clock.
+    pub fn allow_at(&self, key: &str, limit: RateLimit, now: f64) -> bool {
+        let (rps, burst) = (limit.rps, f64::from(limit.burst));
         let mut g = self.buckets.lock().unwrap_or_else(|e| e.into_inner());
         if now - g.last_prune >= PRUNE_INTERVAL_MS {
             g.last_prune = now;
@@ -157,9 +149,8 @@ impl RateLimiter {
         let Some(b) = g.map.get_mut(key) else {
             return true;
         };
-        b.tokens = js_min(burst, b.tokens + ((now - b.ts) / 1000.0) * rps);
+        b.tokens = burst.min(b.tokens + ((now - b.ts) / 1000.0) * rps);
         b.ts = now;
-        // `if (b.tokens < 1) return false`: NaN is never < 1.
         if b.tokens < 1.0 {
             return false;
         }
@@ -167,8 +158,8 @@ impl RateLimiter {
         true
     }
 
-    pub fn allow(&self, key: &str, rps: f64, burst: f64) -> bool {
-        self.allow_at(key, rps, burst, self.now_ms())
+    pub fn allow(&self, key: &str, limit: RateLimit) -> bool {
+        self.allow_at(key, limit, self.now_ms())
     }
 
     /// Number of live buckets (tests).
@@ -253,51 +244,47 @@ mod tests {
     use super::*;
     use axum::http::HeaderValue;
 
+    fn lim(rps: f64, burst: u32) -> RateLimit {
+        RateLimit { rps, burst }
+    }
+
     #[test]
     fn burst_then_refill() {
         let rl = RateLimiter::new();
         for _ in 0..3 {
-            assert!(rl.allow_at("k", 1.0, 3.0, 0.0));
+            assert!(rl.allow_at("k", lim(1.0, 3), 0.0));
         }
-        assert!(!rl.allow_at("k", 1.0, 3.0, 0.0));
-        assert!(!rl.allow_at("k", 1.0, 3.0, 500.0)); // half a token
-        assert!(rl.allow_at("k", 1.0, 3.0, 1000.0)); // 0.5 + 0.5 = 1
-        assert!(!rl.allow_at("k", 1.0, 3.0, 1000.0));
+        assert!(!rl.allow_at("k", lim(1.0, 3), 0.0));
+        assert!(!rl.allow_at("k", lim(1.0, 3), 500.0)); // half a token
+        assert!(rl.allow_at("k", lim(1.0, 3), 1000.0)); // 0.5 + 0.5 = 1
+        assert!(!rl.allow_at("k", lim(1.0, 3), 1000.0));
         // Capped at burst after a long idle.
-        assert!(rl.allow_at("k", 1.0, 3.0, 100_000.0));
-        assert!(rl.allow_at("k", 1.0, 3.0, 100_000.0));
-        assert!(rl.allow_at("k", 1.0, 3.0, 100_000.0));
-        assert!(!rl.allow_at("k", 1.0, 3.0, 100_000.0));
+        assert!(rl.allow_at("k", lim(1.0, 3), 100_000.0));
+        assert!(rl.allow_at("k", lim(1.0, 3), 100_000.0));
+        assert!(rl.allow_at("k", lim(1.0, 3), 100_000.0));
+        assert!(!rl.allow_at("k", lim(1.0, 3), 100_000.0));
         // Keys are independent.
-        assert!(rl.allow_at("other", 1.0, 3.0, 100_000.0));
+        assert!(rl.allow_at("other", lim(1.0, 3), 100_000.0));
     }
 
     #[test]
-    fn js_number_edge_cases() {
+    fn fractional_rates_refill_slowly() {
         let rl = RateLimiter::new();
-        // NaN rate or burst (malformed env) never denies, as in the TS.
-        for _ in 0..10 {
-            assert!(rl.allow_at("nan-rps", f64::NAN, 1.0, 0.0));
-            assert!(rl.allow_at("nan-burst", 1.0, f64::NAN, 0.0));
-        }
-        // A zero burst always denies.
-        assert!(!rl.allow_at("zero", 100.0, 0.0, 0.0));
-        assert!(!rl.allow_at("zero", 100.0, 0.0, 10_000.0));
-        // A fractional burst below 1 denies; above lets one through.
-        assert!(!rl.allow_at("frac", 0.0, 0.5, 0.0));
-        assert!(rl.allow_at("frac2", 0.0, 1.5, 0.0));
-        assert!(!rl.allow_at("frac2", 0.0, 1.5, 0.0));
+        let half = lim(0.5, 1);
+        assert!(rl.allow_at("k", half, 0.0));
+        assert!(!rl.allow_at("k", half, 1000.0));
+        assert!(rl.allow_at("k", half, 2000.0));
     }
 
     #[test]
     fn idle_buckets_are_pruned() {
         let rl = RateLimiter::new();
-        rl.allow_at("old", 1.0, 1.0, 0.0);
+        rl.allow_at("old", lim(1.0, 1), 0.0);
         // A prune runs here, but "old" has only been idle 5 minutes.
-        rl.allow_at("young", 1.0, 1.0, PRUNE_INTERVAL_MS);
+        rl.allow_at("young", lim(1.0, 1), PRUNE_INTERVAL_MS);
         assert_eq!(rl.len(), 2);
         // The next prune (5 minutes later) drops buckets idle > 10 min.
-        rl.allow_at("x", 1.0, 1.0, IDLE_MS + 1.0);
+        rl.allow_at("x", lim(1.0, 1), IDLE_MS + 1.0);
         let g = rl.buckets.lock().expect("lock");
         assert!(!g.map.contains_key("old"));
         assert!(g.map.contains_key("young"));
@@ -308,7 +295,7 @@ mod tests {
     fn bounded_by_count_and_key_bytes() {
         let rl = RateLimiter::new();
         for i in 0..MAX_BUCKETS + 10 {
-            rl.allow_at(&format!("k{i}"), 1.0, 1.0, i as f64);
+            rl.allow_at(&format!("k{i}"), lim(1.0, 1), i as f64);
         }
         assert!(rl.len() <= MAX_BUCKETS);
         {
@@ -320,7 +307,7 @@ mod tests {
         let rl = RateLimiter::new();
         let big = "x".repeat(1024 * 1024);
         for i in 0..40 {
-            rl.allow_at(&format!("{i}:{big}"), 1.0, 1.0, i as f64);
+            rl.allow_at(&format!("{i}:{big}"), lim(1.0, 1), i as f64);
         }
         let g = rl.buckets.lock().expect("lock");
         assert!(g.key_bytes <= MAX_KEY_BYTES);

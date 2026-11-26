@@ -31,7 +31,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::config::KvQuota;
 use crate::events::{KvChange, LogEntry, StorageEvents};
-use crate::js;
 use crate::sites;
 
 /// Meta key holding the last file-write time (epoch ms as a decimal string).
@@ -299,8 +298,8 @@ impl Storage {
                     params![key, value, now_ms()],
                 )?,
             };
-            meta_set(&tx, BYTES_COUNTER, &js::number_to_string(proj_bytes))?;
-            meta_set(&tx, ROWS_COUNTER, &js::number_to_string(proj_rows))?;
+            meta_set(&tx, BYTES_COUNTER, &proj_bytes.to_string())?;
+            meta_set(&tx, ROWS_COUNTER, &proj_rows.to_string())?;
             tx.commit()?;
 
             let class = match cls {
@@ -334,11 +333,11 @@ impl Storage {
             let tx = conn.transaction()?;
             tx.execute("DELETE FROM kv WHERE key = ?", [key])?;
             if let Some(vlen) = vlen {
-                let freed = key.len() as f64 + vlen;
-                let bytes = f64::max(0.0, counter_get(&tx, BYTES_COUNTER)? - freed);
-                let rows = f64::max(0.0, counter_get(&tx, ROWS_COUNTER)? - 1.0);
-                meta_set(&tx, BYTES_COUNTER, &js::number_to_string(bytes))?;
-                meta_set(&tx, ROWS_COUNTER, &js::number_to_string(rows))?;
+                let freed = key.len() as u64 + vlen;
+                let bytes = counter_get(&tx, BYTES_COUNTER)?.saturating_sub(freed);
+                let rows = counter_get(&tx, ROWS_COUNTER)?.saturating_sub(1);
+                meta_set(&tx, BYTES_COUNTER, &bytes.to_string())?;
+                meta_set(&tx, ROWS_COUNTER, &rows.to_string())?;
             }
             tx.commit()?;
             if !was_private {
@@ -471,10 +470,11 @@ fn meta_set(conn: &Connection, key: &str, value: &str) -> Result<(), KvError> {
     Ok(())
 }
 
-/// `counterGet`: a numeric meta counter, 0 when absent or not a finite number.
-fn counter_get(conn: &Connection, key: &str) -> Result<f64, KvError> {
-    let n = meta_get(conn, key)?.map_or(0.0, |raw| js::to_number(&raw));
-    Ok(if n.is_finite() { n } else { 0.0 })
+/// A numeric meta counter, 0 when absent or not a non-negative integer.
+fn counter_get(conn: &Connection, key: &str) -> Result<u64, KvError> {
+    Ok(meta_get(conn, key)?
+        .and_then(|raw| raw.parse().ok())
+        .unwrap_or(0))
 }
 
 fn class_of(conn: &Connection, key: &str) -> Result<KvClass, KvError> {
@@ -486,13 +486,13 @@ fn class_of(conn: &Connection, key: &str) -> Result<KvClass, KvError> {
 }
 
 /// UTF-8 byte length of the stored value, or `None` if the key is absent.
-fn stored_len(conn: &Connection, key: &str) -> Result<Option<f64>, KvError> {
+fn stored_len(conn: &Connection, key: &str) -> Result<Option<u64>, KvError> {
     let len = conn
         .prepare_cached("SELECT LENGTH(CAST(value AS BLOB)) AS vlen FROM kv WHERE key = ?")?
         .query_row([key], |r| r.get::<_, Option<i64>>(0))
         .optional()?;
-    // A NULL length (impossible under NOT NULL) adds 0, like `n + null` in JS.
-    Ok(len.map(|l| l.unwrap_or(0) as f64))
+    // The column is NOT NULL; a NULL length would count as 0.
+    Ok(len.map(|l| l.map_or(0, |n| n.unsigned_abs())))
 }
 
 fn keys(conn: &Connection, sql: &str) -> Result<Vec<String>, KvError> {
@@ -511,38 +511,37 @@ fn text_of(v: ValueRef<'_>) -> String {
     match v {
         ValueRef::Text(t) | ValueRef::Blob(t) => String::from_utf8_lossy(t).into_owned(),
         ValueRef::Integer(i) => i.to_string(),
-        ValueRef::Real(f) => js::number_to_string(f),
+        ValueRef::Real(f) => f.to_string(),
         ValueRef::Null => "null".to_owned(),
     }
 }
 
 /// `enforceQuota`: fail if writing (key, value) would push the site past a cap,
-/// else the projected byte / row totals to persist. Comparisons are on `f64`
-/// as in the TS, so a NaN limit (unparseable env var) disables that check.
+/// else the projected byte / row totals to persist.
 fn enforce_quota(
     conn: &Connection,
     q: &KvQuota,
     key: &str,
     value: &str,
-) -> Result<(f64, f64), KvError> {
+) -> Result<(u64, u64), KvError> {
     let old = stored_len(conn, key)?;
     let is_new = old.is_none();
-    let old_size = old.map_or(0.0, |vlen| key.len() as f64 + vlen);
-    let new_size = (key.len() + value.len()) as f64;
+    let old_size = old.map_or(0, |vlen| key.len() as u64 + vlen);
+    let new_size = (key.len() + value.len()) as u64;
 
-    let proj_bytes = counter_get(conn, BYTES_COUNTER)? - old_size + new_size;
-    let proj_rows = counter_get(conn, ROWS_COUNTER)? + if is_new { 1.0 } else { 0.0 };
+    let proj_bytes = (counter_get(conn, BYTES_COUNTER)? + new_size).saturating_sub(old_size);
+    let proj_rows = counter_get(conn, ROWS_COUNTER)? + u64::from(is_new);
 
     if proj_bytes > q.bytes {
         return Err(KvError::Quota(format!(
             "site storage limit exceeded ({} bytes)",
-            js::number_to_string(q.bytes)
+            q.bytes
         )));
     }
     if is_new && proj_rows > q.rows {
         return Err(KvError::Quota(format!(
             "site key limit exceeded ({} keys)",
-            js::number_to_string(q.rows)
+            q.rows
         )));
     }
     // Per-user cap on the reserved user:<id>:* namespace (only new keys grow it).
@@ -551,10 +550,10 @@ fn enforce_quota(
         let n: i64 = conn
             .prepare_cached("SELECT COUNT(*) AS n FROM kv WHERE key LIKE ? ESCAPE '\\'")?
             .query_row([pattern], |r| r.get(0))?;
-        if n as f64 >= q.user_keys {
+        if n.unsigned_abs() >= q.user_keys {
             return Err(KvError::Quota(format!(
                 "per-user key limit exceeded ({} keys)",
-                js::number_to_string(q.user_keys)
+                q.user_keys
             )));
         }
     }

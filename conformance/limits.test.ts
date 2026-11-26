@@ -3,7 +3,7 @@
 // The 60 s per-request deadline is not tunable, so tests that need it only run
 // with CONFORMANCE_SLOW=1.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
-import { startServer, SLOW, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, SLOW, REPO_ROOT, DEFAULT_CMD, ADMIN_TOKEN, type TestServer, type CreatedSite } from "./harness.ts";
 
 let srv: TestServer;
 let s: CreatedSite;
@@ -104,6 +104,29 @@ describe("request body cap (SINGLEPAGE_MAX_BODY_BYTES)", () => {
   test("a body at the cap is accepted", async () => {
     expect((await srv.putFile(s.name, s.deployKey, "public/ok.txt", "x".repeat(4096))).status).toBe(200);
   });
+});
+
+describe("configuration", () => {
+  for (const [name, value, expected] of [
+    ["SINGLEPAGE_RL_FN_RPS", "abc", "a positive number of requests per second"],
+    ["SINGLEPAGE_RL_WRITE_BURST", "0", "a positive integer"],
+    ["SINGLEPAGE_MAX_SITE_KV_BYTES", "5MB", "a non-negative integer"],
+    ["SINGLEPAGE_MAX_BODY_BYTES", "1e3", "a non-negative integer number of bytes"],
+    ["PORT", "http", "an integer port in 0..=65535"],
+  ] as const) {
+    test(`an invalid ${name} stops the server with a message naming it`, async () => {
+      const cmd = process.env.CONFORMANCE_SERVER_CMD ?? DEFAULT_CMD;
+      const proc = Bun.spawn(["sh", "-c", `exec ${cmd}`], {
+        cwd: REPO_ROOT,
+        env: { ...process.env, PORT: "0", SINGLEPAGE_APP_TOKEN: ADMIN_TOKEN, [name]: value },
+        stdout: "pipe",
+        stderr: "pipe",
+      });
+      expect(await proc.exited).toBe(1);
+      const stderr = await new Response(proc.stderr as ReadableStream).text();
+      expect(stderr.trim()).toBe(`${name}="${value}" is invalid: expected ${expected}`);
+    });
+  }
 });
 
 describe.skipIf(!SLOW)("60 s deadline [CONFORMANCE_SLOW]", () => {

@@ -10,9 +10,9 @@ use singlepage_server::events::{KvChange, LogEntry, StorageEvents};
 use singlepage_server::kv::{KvClass, KvError, Storage};
 
 const DEFAULT_QUOTA: KvQuota = KvQuota {
-    bytes: 5.0 * 1024.0 * 1024.0,
-    rows: 10_000.0,
-    user_keys: 100.0,
+    bytes: 5 * 1024 * 1024,
+    rows: 10_000,
+    user_keys: 100,
 };
 
 #[derive(Default)]
@@ -215,9 +215,9 @@ fn migrates_a_legacy_database() {
     let (st, _) = storage(
         dir.path(),
         KvQuota {
-            bytes: 1000.0,
-            rows: 4.0,
-            user_keys: 100.0,
+            bytes: 1000,
+            rows: 4,
+            user_keys: 100,
         },
     );
     assert_eq!(
@@ -257,9 +257,9 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
     let (st, _) = storage(
         dir.path(),
         KvQuota {
-            bytes: 1000.0,
-            rows: 4.0,
-            user_keys: 2.0,
+            bytes: 1000,
+            rows: 4,
+            user_keys: 2,
         },
     );
     let quota = |r: Result<(), KvError>| match r {
@@ -292,9 +292,9 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
     let (st, _) = storage(
         dir.path(),
         KvQuota {
-            bytes: 1e9,
-            rows: 1e9,
-            user_keys: 2.0,
+            bytes: 1_000_000_000,
+            rows: 1_000_000_000,
+            user_keys: 2,
         },
     );
     st.kv_set("u", "user:a:1", "1", Some(KvClass::Private))
@@ -310,24 +310,6 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
     // LIKE metacharacters in the id are escaped: "user:%:" counts only itself.
     st.kv_set("u", "user:%:1", "1", None).expect("%");
     st.kv_set("u", "user:%:2", "1", None).expect("% again");
-}
-
-#[test]
-fn nan_limits_disable_checks() {
-    let dir = tempfile::tempdir().expect("tempdir");
-    site(dir.path(), "n");
-    let (st, _) = storage(
-        dir.path(),
-        KvQuota {
-            bytes: f64::NAN,
-            rows: f64::NAN,
-            user_keys: f64::NAN,
-        },
-    );
-    for i in 0..5 {
-        st.kv_set("n", &format!("user:x:{i}"), "1", None)
-            .expect("unlimited");
-    }
 }
 
 #[test]

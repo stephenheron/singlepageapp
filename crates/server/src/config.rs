@@ -1,46 +1,44 @@
-//! Server configuration from the environment (mirrors `src/config.ts` plus the
-//! admin-token check from `src/api.ts`).
+//! Server configuration from the environment, read once at startup.
 //!
-//! Numbers are parsed with JavaScript `Number()` semantics so a given env file
-//! means the same thing to both servers. The Bun server re-reads the quota and
-//! rate-limit vars on every request (so its unit tests can tweak them); a
-//! deployed server's env never changes, so here they are read once at startup.
+//! Every value is parsed into its Rust type up front; a malformed value stops
+//! the server with a message naming the variable, so a typo never silently
+//! disables a limit.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt;
 use std::net::IpAddr;
 use std::path::{Path, PathBuf};
+use std::str::FromStr;
 use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
 use axum::http::HeaderMap;
 
-use crate::js;
 use crate::memory::{self, ContextCap};
-use crate::node_path;
 
 /// Default global request-body cap: 25 MiB (`MAX_REQUEST_BODY_BYTES`).
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 25 * 1024 * 1024;
 /// Fixed per-value cap for browser-writable KV (`MAX_KV_VALUE_BYTES`); not env-tunable.
 pub const MAX_KV_VALUE_BYTES: u64 = 256 * 1024;
 
-/// Per-site KV storage quota (`kvQuota()`), consumed by the KV store (phase 3).
-/// Kept as `f64` because the Bun server compares against `Number(env)`, which
-/// can be fractional or NaN (NaN disables a check); phase 3 must preserve that.
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// Per-site KV storage quota.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KvQuota {
-    pub bytes: f64,
-    pub rows: f64,
-    pub user_keys: f64,
+    /// Total UTF-8 bytes of keys plus values.
+    pub bytes: u64,
+    /// Total number of keys.
+    pub rows: u64,
+    /// Keys per anonymous user (`user:<id>:*`).
+    pub user_keys: u64,
 }
 
-/// A token bucket's refill rate and size (`rateLimits()`), consumed in phase 4.
+/// A token bucket's refill rate (tokens per second) and size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RateLimit {
     pub rps: f64,
-    pub burst: f64,
+    pub burst: u32,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -133,7 +131,6 @@ pub fn parse_test_dns(raw: &str) -> Result<HashMap<String, Vec<String>>, String>
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigError {
-    /// Same wording as the Bun server, which exits 1 with this on stderr.
     MissingAppToken,
     Invalid {
         var: &'static str,
@@ -177,103 +174,79 @@ impl Config {
         lookup: impl Fn(&str) -> Option<OsString>,
         cwd: &Path,
     ) -> Result<Config, ConfigError> {
-        let get = |var: &'static str| -> Result<Option<String>, ConfigError> {
-            lookup(var)
-                .map(|v| v.into_string().map_err(|_| ConfigError::NotUnicode(var)))
-                .transpose()
-        };
-        // `Number(process.env.X ?? default)`: an unset var takes the default,
-        // a set one (even "") goes through Number().
-        let number = |var: &'static str, default: f64| -> Result<f64, ConfigError> {
-            Ok(get(var)?.map_or(default, |v| js::to_number(&v)))
-        };
+        let env = Env(&lookup);
 
-        let port_raw = get("PORT")?;
-        let port = match port_raw.as_deref().map(js::to_number) {
-            None => 3000,
-            Some(n) if n.fract() == 0.0 && (0.0..=65535.0).contains(&n) => n as u16,
-            Some(_) => {
-                return Err(ConfigError::Invalid {
-                    var: "PORT",
-                    value: port_raw.unwrap_or_default(),
-                    expected: "an integer port in 0..=65535",
-                });
-            }
-        };
+        let port = env.parse("PORT", 3000u16, "an integer port in 0..=65535", |_| true)?;
+        let base_domain = env.get("BASE_DOMAIN")?.unwrap_or_else(|| "localhost".to_owned());
 
-        let base_domain = get("BASE_DOMAIN")?.unwrap_or_else(|| "localhost".to_owned());
-
-        let app_token = get("SINGLEPAGE_APP_TOKEN")?.unwrap_or_default();
+        let app_token = env.get("SINGLEPAGE_APP_TOKEN")?.unwrap_or_default();
         if app_token.is_empty() {
             return Err(ConfigError::MissingAppToken);
         }
 
-        // An empty override counts as unset (the TS checks truthiness). The
-        // Bun default is `<repo>/sites`; the binary has no repo, so it is
-        // `./sites` under the working directory (`/app/sites` in the image).
+        // Relative to the working directory (`/app/sites` in the image); an
+        // empty value counts as unset.
         let sites_dir = match lookup("SINGLEPAGE_SITES_DIR").filter(|v| !v.is_empty()) {
-            Some(dir) => node_path::resolve_path(cwd, Path::new(&dir)),
-            None => node_path::resolve_path(cwd, Path::new("sites")),
+            Some(dir) => cwd.join(dir),
+            None => cwd.join("sites"),
         };
 
-        let max_raw = get("SINGLEPAGE_MAX_BODY_BYTES")?;
-        let max_body_bytes = match max_raw.as_deref().map(js::to_number) {
-            None => DEFAULT_MAX_BODY_BYTES,
-            Some(n) if n.is_finite() && n >= 0.0 => n.floor() as u64,
-            Some(_) => {
-                return Err(ConfigError::Invalid {
-                    var: "SINGLEPAGE_MAX_BODY_BYTES",
-                    value: max_raw.unwrap_or_default(),
-                    expected: "a non-negative number of bytes",
-                });
-            }
+        let max_body_bytes = env.parse(
+            "SINGLEPAGE_MAX_BODY_BYTES",
+            DEFAULT_MAX_BODY_BYTES,
+            "a non-negative integer number of bytes",
+            |_| true,
+        )?;
+        let kv_quota = KvQuota {
+            bytes: env.count("SINGLEPAGE_MAX_SITE_KV_BYTES", 5 * 1024 * 1024)?,
+            rows: env.count("SINGLEPAGE_MAX_SITE_KV_ROWS", 10_000)?,
+            user_keys: env.count("SINGLEPAGE_MAX_USER_KV_KEYS", 100)?,
+        };
+        let rate_limits = RateLimits {
+            r#fn: RateLimit {
+                rps: env.rate("SINGLEPAGE_RL_FN_RPS", 10.0)?,
+                burst: env.burst("SINGLEPAGE_RL_FN_BURST", 30)?,
+            },
+            write: RateLimit {
+                rps: env.rate("SINGLEPAGE_RL_WRITE_RPS", 20.0)?,
+                burst: env.burst("SINGLEPAGE_RL_WRITE_BURST", 60)?,
+            },
         };
 
-        let auth_secret = auth_secret(get("SINGLEPAGE_AUTH_SECRET")?.as_deref(), &app_token);
-        let public_ips = get("SINGLEPAGE_PUBLIC_IPS")?
+        let auth_secret = auth_secret(env.get("SINGLEPAGE_AUTH_SECRET")?.as_deref(), &app_token);
+        let public_ips = env
+            .get("SINGLEPAGE_PUBLIC_IPS")?
             .unwrap_or_default()
             .split(',')
-            .map(|s| js::trim(s).to_lowercase())
+            .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
-        let test_dns_raw = get("SINGLEPAGE_UNSAFE_TEST_DNS")?.unwrap_or_default();
+        let test_dns_raw = env.get("SINGLEPAGE_UNSAFE_TEST_DNS")?.unwrap_or_default();
         let unsafe_test_dns = parse_test_dns(&test_dns_raw).map_err(|_| ConfigError::Invalid {
             var: "SINGLEPAGE_UNSAFE_TEST_DNS",
             value: test_dns_raw.clone(),
             expected: "host=ip,ip;host=ip",
         })?;
-        let sweep_raw = get("SINGLEPAGE_DOMAIN_SWEEP_MS")?;
-        let domain_sweep = match sweep_raw.as_deref().map(js::to_number) {
-            None => DEFAULT_DOMAIN_SWEEP,
-            Some(n) if n.is_finite() && n >= 1.0 => Duration::from_millis(n as u64),
-            Some(_) => {
-                return Err(ConfigError::Invalid {
-                    var: "SINGLEPAGE_DOMAIN_SWEEP_MS",
-                    value: sweep_raw.unwrap_or_default(),
-                    expected: "a positive number of milliseconds",
-                });
-            }
-        };
+        let domain_sweep = Duration::from_millis(env.parse(
+            "SINGLEPAGE_DOMAIN_SWEEP_MS",
+            DEFAULT_DOMAIN_SWEEP.as_millis() as u64,
+            "a positive integer number of milliseconds",
+            |&ms| ms >= 1,
+        )?);
 
         let unsafe_test_fetch_hosts = singlepage_sandbox::SandboxConfig::parse_test_fetch_hosts(
-            &get("SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS")?.unwrap_or_default(),
+            &env.get("SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS")?.unwrap_or_default(),
         );
 
-        let max_contexts_raw = get("SINGLEPAGE_MAX_CONTEXTS")?;
-        let max_contexts_override = match max_contexts_raw.as_deref() {
-            None => None,
+        let max_contexts = match env.get("SINGLEPAGE_MAX_CONTEXTS")? {
             Some(raw) => {
-                Some(
-                    memory::parse_max_contexts(raw).ok_or_else(|| ConfigError::Invalid {
-                        var: "SINGLEPAGE_MAX_CONTEXTS",
-                        value: raw.to_owned(),
-                        expected: "a positive integer",
-                    })?,
-                )
+                let n = memory::parse_max_contexts(&raw).ok_or_else(|| ConfigError::Invalid {
+                    var: "SINGLEPAGE_MAX_CONTEXTS",
+                    value: raw.clone(),
+                    expected: "a positive integer",
+                })?;
+                ContextCap::resolve(Some(n), None)
             }
-        };
-        let max_contexts = match max_contexts_override {
-            Some(n) => ContextCap::resolve(Some(n), None),
             None => ContextCap::resolve(None, memory::detect_memory_bytes()),
         };
 
@@ -283,21 +256,8 @@ impl Config {
             app_token,
             sites_dir,
             max_body_bytes,
-            kv_quota: KvQuota {
-                bytes: number("SINGLEPAGE_MAX_SITE_KV_BYTES", 5.0 * 1024.0 * 1024.0)?,
-                rows: number("SINGLEPAGE_MAX_SITE_KV_ROWS", 10_000.0)?,
-                user_keys: number("SINGLEPAGE_MAX_USER_KV_KEYS", 100.0)?,
-            },
-            rate_limits: RateLimits {
-                r#fn: RateLimit {
-                    rps: number("SINGLEPAGE_RL_FN_RPS", 10.0)?,
-                    burst: number("SINGLEPAGE_RL_FN_BURST", 30.0)?,
-                },
-                write: RateLimit {
-                    rps: number("SINGLEPAGE_RL_WRITE_RPS", 20.0)?,
-                    burst: number("SINGLEPAGE_RL_WRITE_BURST", 60.0)?,
-                },
-            },
+            kv_quota,
+            rate_limits,
             auth_secret,
             public_ips,
             unsafe_test_dns,
@@ -314,7 +274,7 @@ impl Config {
         let forwarded = headers
             .get("x-forwarded-proto")
             .and_then(|v| v.to_str().ok())
-            .map(|v| js::trim(v.split(',').next().unwrap_or("")))
+            .map(|v| v.split(',').next().unwrap_or("").trim())
             .filter(|s| !s.is_empty());
         // `new URL(req.url).protocol`: always plain http (TLS ends at the proxy).
         let scheme = forwarded.unwrap_or("http").to_owned();
@@ -323,6 +283,53 @@ impl Config {
             None => format!("{}:{}", self.base_domain, self.port),
         };
         (scheme, authority)
+    }
+}
+
+/// Typed access to the variable source.
+struct Env<'a, F: Fn(&str) -> Option<OsString>>(&'a F);
+
+impl<F: Fn(&str) -> Option<OsString>> Env<'_, F> {
+    fn get(&self, var: &'static str) -> Result<Option<String>, ConfigError> {
+        (self.0)(var)
+            .map(|v| v.into_string().map_err(|_| ConfigError::NotUnicode(var)))
+            .transpose()
+    }
+
+    /// `var` parsed with [`FromStr`] (no surrounding whitespace), `default`
+    /// when unset; an unparseable value or one failing `valid` is an error.
+    fn parse<T: FromStr>(
+        &self,
+        var: &'static str,
+        default: T,
+        expected: &'static str,
+        valid: impl Fn(&T) -> bool,
+    ) -> Result<T, ConfigError> {
+        let Some(raw) = self.get(var)? else {
+            return Ok(default);
+        };
+        match raw.parse::<T>() {
+            Ok(v) if valid(&v) => Ok(v),
+            _ => Err(ConfigError::Invalid {
+                var,
+                value: raw,
+                expected,
+            }),
+        }
+    }
+
+    fn count(&self, var: &'static str, default: u64) -> Result<u64, ConfigError> {
+        self.parse(var, default, "a non-negative integer", |_| true)
+    }
+
+    fn rate(&self, var: &'static str, default: f64) -> Result<f64, ConfigError> {
+        self.parse(var, default, "a positive number of requests per second", |r: &f64| {
+            r.is_finite() && *r > 0.0
+        })
+    }
+
+    fn burst(&self, var: &'static str, default: u32) -> Result<u32, ConfigError> {
+        self.parse(var, default, "a positive integer", |&b| b >= 1)
     }
 }
 
@@ -349,23 +356,23 @@ mod tests {
         assert_eq!(
             c.kv_quota,
             KvQuota {
-                bytes: 5242880.0,
-                rows: 10000.0,
-                user_keys: 100.0
+                bytes: 5242880,
+                rows: 10000,
+                user_keys: 100
             }
         );
         assert_eq!(
             c.rate_limits.r#fn,
             RateLimit {
                 rps: 10.0,
-                burst: 30.0
+                burst: 30
             }
         );
         assert_eq!(
             c.rate_limits.write,
             RateLimit {
                 rps: 20.0,
-                burst: 60.0
+                burst: 60
             }
         );
     }
@@ -390,18 +397,36 @@ mod tests {
     fn overrides() {
         let c = cfg(&[
             ("SINGLEPAGE_APP_TOKEN", "t"),
-            ("PORT", " 0x10 "),
+            ("PORT", "16"),
             ("BASE_DOMAIN", "example.com"),
-            ("SINGLEPAGE_SITES_DIR", "data/../tmp/./s/"),
-            ("SINGLEPAGE_MAX_BODY_BYTES", "1e3"),
-            ("SINGLEPAGE_RL_FN_RPS", "abc"),
+            ("SINGLEPAGE_SITES_DIR", "data/s"),
+            ("SINGLEPAGE_MAX_BODY_BYTES", "1000"),
+            ("SINGLEPAGE_MAX_SITE_KV_BYTES", "0"),
+            ("SINGLEPAGE_MAX_SITE_KV_ROWS", "7"),
+            ("SINGLEPAGE_MAX_USER_KV_KEYS", "3"),
+            ("SINGLEPAGE_RL_FN_RPS", "0.5"),
+            ("SINGLEPAGE_RL_FN_BURST", "1"),
         ])
         .expect("config");
         assert_eq!(c.port, 16);
         assert_eq!(c.base_domain, "example.com");
-        assert_eq!(c.sites_dir, PathBuf::from("/work/tmp/s"));
+        assert_eq!(c.sites_dir, PathBuf::from("/work/data/s"));
         assert_eq!(c.max_body_bytes, 1000);
-        assert!(c.rate_limits.r#fn.rps.is_nan());
+        assert_eq!(
+            c.kv_quota,
+            KvQuota {
+                bytes: 0,
+                rows: 7,
+                user_keys: 3
+            }
+        );
+        assert_eq!(
+            c.rate_limits.r#fn,
+            RateLimit {
+                rps: 0.5,
+                burst: 1
+            }
+        );
     }
 
     #[test]
@@ -409,25 +434,38 @@ mod tests {
         let c =
             cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_SITES_DIR", "")]).expect("config");
         assert_eq!(c.sites_dir, PathBuf::from("/work/sites"));
-        let c = cfg(&[
-            ("SINGLEPAGE_APP_TOKEN", "t"),
-            ("SINGLEPAGE_SITES_DIR", "/srv//x/"),
-        ])
-        .expect("config");
+        let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_SITES_DIR", "/srv/x")])
+            .expect("config");
         assert_eq!(c.sites_dir, PathBuf::from("/srv/x"));
     }
 
     #[test]
-    fn bad_numbers_refuse_to_start() {
-        assert!(cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("PORT", "http")]).is_err());
-        assert!(cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("PORT", "70000")]).is_err());
-        assert!(
-            cfg(&[
-                ("SINGLEPAGE_APP_TOKEN", "t"),
-                ("SINGLEPAGE_MAX_BODY_BYTES", "-1")
-            ])
-            .is_err()
-        );
+    fn invalid_values_refuse_to_start() {
+        for (var, bad) in [
+            ("PORT", "http"),
+            ("PORT", "70000"),
+            ("PORT", " 80"),
+            ("PORT", "0x10"),
+            ("PORT", ""),
+            ("SINGLEPAGE_MAX_BODY_BYTES", "-1"),
+            ("SINGLEPAGE_MAX_BODY_BYTES", "1e3"),
+            ("SINGLEPAGE_MAX_BODY_BYTES", "1.5"),
+            ("SINGLEPAGE_MAX_SITE_KV_BYTES", "lots"),
+            ("SINGLEPAGE_MAX_SITE_KV_ROWS", "-5"),
+            ("SINGLEPAGE_MAX_USER_KV_KEYS", "NaN"),
+            ("SINGLEPAGE_RL_FN_RPS", "abc"),
+            ("SINGLEPAGE_RL_FN_RPS", "0"),
+            ("SINGLEPAGE_RL_FN_RPS", "NaN"),
+            ("SINGLEPAGE_RL_FN_RPS", "inf"),
+            ("SINGLEPAGE_RL_WRITE_RPS", "-1"),
+            ("SINGLEPAGE_RL_FN_BURST", "0"),
+            ("SINGLEPAGE_RL_WRITE_BURST", "2.5"),
+        ] {
+            let err = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), (var, bad)])
+                .expect_err(&format!("{var}={bad:?}"));
+            let msg = err.to_string();
+            assert!(msg.starts_with(&format!("{var}={bad:?} is invalid: expected ")), "{msg}");
+        }
     }
 
     #[test]
@@ -473,6 +511,7 @@ mod tests {
             ("SINGLEPAGE_UNSAFE_TEST_DNS", "a.example=nope"),
             ("SINGLEPAGE_DOMAIN_SWEEP_MS", "0"),
             ("SINGLEPAGE_DOMAIN_SWEEP_MS", "soon"),
+            ("SINGLEPAGE_DOMAIN_SWEEP_MS", "1.5"),
         ] {
             assert!(
                 cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), (var, bad)]).is_err(),

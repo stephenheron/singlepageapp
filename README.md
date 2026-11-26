@@ -352,6 +352,12 @@ these only need setting to tune the shared-host limits.
 The per-value KV cap (256 KB) is a fixed constant (`MAX_KV_VALUE_BYTES`), not
 env-tunable.
 
+Values are validated at startup: byte counts, key counts, bursts and the port
+are plain decimal integers, the `_RPS` rates are positive numbers (`0.5` is
+fine), and a value that doesn't parse or is out of range stops the server with
+a message naming the variable (for example
+`SINGLEPAGE_RL_FN_RPS="abc" is invalid: expected a positive number of requests per second`).
+
 Bun auto-loads `.env`, so these can live in a local `.env` file.
 
 ### Scripts

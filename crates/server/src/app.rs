@@ -148,7 +148,7 @@ fn rate_limited(
         category.as_str(),
         ratelimit::client_ip(headers, peer)
     );
-    (!state.rate_limiter().allow(&key, limit.rps, limit.burst)).then(ratelimit::limited_response)
+    (!state.rate_limiter().allow(&key, limit)).then(ratelimit::limited_response)
 }
 
 /// Routes that answer on a resolved site host (`withCookie(...)` in the TS).
