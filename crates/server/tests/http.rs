@@ -781,6 +781,43 @@ async fn site_lifecycle() {
 }
 
 #[tokio::test]
+async fn an_upload_finishing_after_its_site_is_deleted_does_not_recreate_it() {
+    let s = Server::start(|_| {}, &[]).await;
+    let sites = s.sites.path().to_owned();
+    let (name, key) = s.create_site("ghost").await;
+
+    // Start the upload: headers (authorised) and half the body.
+    let mut up = TcpStream::connect(s.addr).await.expect("connect");
+    let head = format!(
+        "PUT /api/sites/{name}/files?path=public/late.html HTTP/1.1\r\nHost: localhost\r\n\
+         Connection: close\r\nAuthorization: Bearer {key}\r\nContent-Length: 4\r\n\r\nla"
+    );
+    up.write_all(head.as_bytes()).await.expect("write");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+
+    // Delete the site while the body is still arriving, then finish it.
+    let r = s
+        .send(
+            "DELETE",
+            "localhost",
+            &format!("/api/sites/{name}"),
+            &[("Authorization", "Bearer secret")],
+            b"",
+        )
+        .await;
+    assert_eq!(r.status, 200, "{}", r.text());
+    up.write_all(b"te").await.expect("write");
+    let mut buf = Vec::new();
+    tokio::time::timeout(Duration::from_secs(5), up.read_to_end(&mut buf))
+        .await
+        .expect("response within 5s")
+        .expect("read");
+    let r = Response::parse(&buf);
+    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown site"}"#));
+    assert!(!sites.join(&name).exists());
+}
+
+#[tokio::test]
 async fn upload_paths_are_validated() {
     let s = Server::start(|_| {}, &[]).await;
     let sites = s.sites.path().to_owned();

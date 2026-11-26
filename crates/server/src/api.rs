@@ -22,7 +22,7 @@
 
 use std::io;
 use std::path::Path;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{OnceLock, RwLock};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -244,11 +244,16 @@ pub fn slugify(input: &str) -> String {
     out.trim_matches('-').to_owned()
 }
 
-/// Serialises site creation and deletion, so two concurrent creates can't pick
-/// the same free name and a create can't interleave with a delete of that name.
-fn lifecycle_lock() -> &'static Mutex<()> {
-    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
-    LOCK.get_or_init(|| Mutex::new(()))
+/// Site lifecycle versus file writes. Creation and deletion take it
+/// exclusively, so two concurrent creates can't pick the same free name and a
+/// create can't interleave with a delete of that name. A file upload or delete
+/// takes it shared around its filesystem work and re-checks that the site
+/// exists under it, so a write can't recreate a site that a delete has just
+/// renamed away. (Deletes are rare and writes are short, so one lock for all
+/// sites is enough.)
+fn lifecycle_lock() -> &'static RwLock<()> {
+    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| RwLock::new(()))
 }
 
 /// `base`, else `base-1`, `base-2`, ... among the
@@ -325,7 +330,7 @@ async fn create_site(state: &AppState, headers: &HeaderMap, https: bool, body: B
 
     let st = state.clone();
     let created = blocking(move || {
-        let _guard = lifecycle_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lifecycle_lock().write().unwrap_or_else(|e| e.into_inner());
         let name = unique_site_name(&st.config().sites_dir, &base);
         let index = st.site_dir(&name).join("public").join("index.html");
         write_atomic(&index, starter_html(&name).as_bytes())?;
@@ -378,7 +383,7 @@ async fn delete_site(state: &AppState, headers: &HeaderMap, raw_name: &str) -> R
     let st = state.clone();
     let n = name.clone();
     let removed = blocking(move || {
-        let _guard = lifecycle_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = lifecycle_lock().write().unwrap_or_else(|e| e.into_inner());
         st.hook_cron_stop(&n);
         st.hook_sandbox_invalidate_site(&n);
         st.hook_close_site_sockets(&n);
@@ -660,6 +665,8 @@ pub fn allowed_upload_path(rel: &str) -> Option<&str> {
 
 /// Why a filesystem operation on an allowed path failed.
 enum FileError {
+    /// The site was deleted while the request was in flight.
+    NoSite,
     /// The target, or a would-be parent directory, is the wrong kind of entry.
     Conflict(&'static str),
     Other(io::Error),
@@ -815,7 +822,13 @@ async fn files(
     let st = state.clone();
     let (n, rel) = (name.clone(), relpath.clone());
     let done = tokio::task::spawn_blocking(move || {
+        let _guard = lifecycle_lock().read().unwrap_or_else(|e| e.into_inner());
+        // Checked again under the lock: the site may have been deleted while
+        // the body was arriving, and writing would recreate its directory.
         let dir = st.site_dir(&n);
+        if !dir.is_dir() {
+            return Err(FileError::NoSite);
+        }
         match &bytes {
             Some(b) => put_file(&dir, &rel, b)?,
             None => delete_file(&dir, &rel)?,
@@ -829,6 +842,7 @@ async fn files(
     .await;
     match done {
         Ok(Ok(())) => {}
+        Ok(Err(FileError::NoSite)) => return unknown_site(),
         Ok(Err(FileError::Conflict(msg))) => return error(StatusCode::BAD_REQUEST, msg),
         Ok(Err(FileError::Other(e))) => return http::internal_error(&format!("files: {e}")),
         Err(e) => return http::internal_error(&format!("files: {e}")),
