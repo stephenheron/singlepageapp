@@ -31,6 +31,11 @@ pub(super) const SCHEMA: Schema = Schema {
     // "SPst"
     application_id: 0x5350_7374,
     version: 1,
+    upgrades: &[],
+    // Version 2 only adds `stats`, which this server never touches: using
+    // such a file as it is keeps a rollback from the server that upgrades
+    // to it safe.
+    also_reads: &[2],
     synchronous: "NORMAL",
     ddl: "CREATE TABLE meta (
               key TEXT PRIMARY KEY,

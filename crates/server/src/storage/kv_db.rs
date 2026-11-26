@@ -29,6 +29,10 @@ pub(super) const SCHEMA: Schema = Schema {
     // "SPkv"
     application_id: 0x5350_6b76,
     version: 2,
+    // Version 1 (one quota row, before the pools) has no upgrade step and is
+    // refused.
+    upgrades: &[],
+    also_reads: &[],
     synchronous: "FULL",
     ddl: "CREATE TABLE kv (
               key TEXT PRIMARY KEY,

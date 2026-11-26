@@ -605,3 +605,42 @@ fn each_visitor_has_a_byte_cap() {
     st.kv_set("b", "site", &"1".repeat(100), None)
         .expect("site key");
 }
+
+#[test]
+fn uses_a_version_2_site_db_without_changing_it() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = site(dir.path(), "next").join("data");
+    std::fs::create_dir(&data).expect("mkdir");
+    let db = data.join("site.sqlite");
+    Connection::open(&db)
+        .expect("open")
+        .execute_batch(
+            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
+             CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, source TEXT NOT NULL,
+                                level TEXT NOT NULL, message TEXT NOT NULL) STRICT;
+             CREATE TABLE stats (hour INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
+                                 calls INTEGER NOT NULL, errors INTEGER NOT NULL, total_ms INTEGER NOT NULL,
+                                 PRIMARY KEY (hour, kind, name)) STRICT, WITHOUT ROWID;
+             INSERT INTO stats VALUES (1, 'page', 'index.html', 3, 0, 0);
+             PRAGMA application_id = 0x53507374;
+             PRAGMA user_version = 2;",
+        )
+        .expect("seed");
+    let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
+    st.meta_set("next", "deployed_at", "5").expect("meta");
+    st.append_log("next", "cron", "log", "hi").expect("log");
+    assert_eq!(pragma(&db, "user_version"), 2);
+    assert_eq!(tables(&db), ["logs", "meta", "stats"]);
+    let calls: i64 = Connection::open(&db)
+        .expect("open")
+        .query_row("SELECT calls FROM stats", [], |r| r.get(0))
+        .expect("row");
+    assert_eq!(calls, 3);
+    // A new file is still version 1; version 3 is still refused.
+    site(dir.path(), "new");
+    st.open_site("new").expect("open");
+    assert_eq!(pragma(&site_db(dir.path(), "new"), "user_version"), 1);
+    Connection::open(&db).expect("open").execute_batch("PRAGMA user_version = 3;").expect("bump");
+    st.close_site("next");
+    assert!(matches!(st.meta_get("next", "deployed_at"), Err(StorageError::Schema { .. })));
+}
