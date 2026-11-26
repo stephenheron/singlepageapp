@@ -69,12 +69,12 @@ async fn return_shapes_are_the_json_of_the_value() {
         (
             "headers-object",
             r#"export default () => { const h = new Headers({ "x-a": "1" }); h.append("Set-Cookie", "a=1"); h.append("set-cookie", "b=2"); return { headers: h, body: "c" }; };"#,
-            json!({ "headers": [["x-a", "1"], ["set-cookie", "a=1"], ["set-cookie", "b=2"]], "body": "c" }),
+            json!({ "headers": [["set-cookie", "a=1"], ["set-cookie", "b=2"], ["x-a", "1"]], "body": "c" }),
         ),
         (
             "json-cookies",
             r#"export default (req, ctx) => ctx.json(1, { headers: [["set-cookie", "a=1"], ["set-cookie", "b=2"]] });"#,
-            json!({ "headers": [["set-cookie", "a=1"], ["set-cookie", "b=2"], ["content-type", "application/json"]], "body": "1" }),
+            json!({ "headers": [["content-type", "application/json"], ["set-cookie", "a=1"], ["set-cookie", "b=2"]], "body": "1" }),
         ),
         (
             "status-999",
@@ -102,7 +102,7 @@ async fn return_shapes_are_the_json_of_the_value() {
         (
             "response-cookies",
             r#"export default () => { const h = new Headers(); h.append("set-cookie", "a=1"); h.append("set-cookie", "b=2"); return new Response("cé", { headers: h }); };"#,
-            json!({ "status": 200, "headers": [["set-cookie", "a=1"], ["set-cookie", "b=2"], ["content-type", "text/plain;charset=UTF-8"]], "body": null }),
+            json!({ "status": 200, "headers": [["content-type", "text/plain;charset=UTF-8"], ["set-cookie", "a=1"], ["set-cookie", "b=2"]], "body": null }),
             Some("c\u{e9}".as_bytes()),
         ),
         (

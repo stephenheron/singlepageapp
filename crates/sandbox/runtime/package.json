@@ -1,7 +1,4 @@
 {
   "name": "singlepage-sandbox-runtime",
-  "private": true,
-  "dependencies": {
-    "whatwg-fetch": "3.6.20"
-  }
+  "private": true
 }

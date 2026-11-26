@@ -3,10 +3,10 @@
 // The available polyfills (formdata-polyfill, formdata-node) need Blob/File,
 // which the sandbox doesn't have. This exists so code can build one and so
 // `body instanceof FormData` checks — common in HTTP SDKs — don't throw a
-// ReferenceError. Sending one as a fetch body is rejected in fetch.js. It must
-// be defined before whatwg-fetch loads, which checks for FormData once.
+// ReferenceError. Sending one as a fetch body is rejected in fetch.js.
+import { defineGlobal } from "./webidl.js";
 
-class FormData {
+export class FormData {
   constructor() {
     this._list = [];
   }
@@ -47,4 +47,4 @@ class FormData {
   }
 }
 
-if (typeof globalThis.FormData === "undefined") globalThis.FormData = FormData;
+defineGlobal("FormData", FormData);

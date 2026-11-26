@@ -48,8 +48,6 @@ globalThis.__ctx = (() => {
     remove(key) { __host_kv_remove(String(key)); },
     keys() { return __host_kv_keys(); },
   };
-  // fetch is the standard one from sandbox-runtime/fetch.js (SSRF-guarded on the host).
-  const fetch = globalThis.fetch;
   // Response helpers: a { status?, headers, body } descriptor. The given
   // content-type wins over the helper's (names are case-insensitive).
   const reply = (ct, encode) => (body, init) => {
@@ -76,7 +74,10 @@ globalThis.__ctx = (() => {
     };
   };
   return {
-    kv, console, fetch, user: null, env: {},
+    kv, console, user: null, env: {},
+    // The global fetch (runtime/fetch.js, SSRF-guarded on the host), read
+    // when used so a context that never fetches doesn't compile it.
+    get fetch() { return globalThis.fetch; },
     json: reply("application/json", (data) => JSON.stringify(data)),
     text: reply("text/plain; charset=utf-8", asText),
     html: reply("text/html; charset=utf-8", asText),
@@ -108,12 +109,13 @@ pub(crate) const DRIVER: &str = r#"(async () => {
   globalThis.__ctx.env = Object.freeze(JSON.parse(globalThis.__env));
   let out = await globalThis.__handler(input, globalThis.__ctx);
   let bytes;
-  if (out instanceof Response) {
-    const headers = [...out.headers];
-    if (out._bodyInit != null) bytes = new Uint8Array(await out.arrayBuffer());
-    out = { status: out.status, headers, body: null };
+  const response = globalThis.__reply.response(out);
+  if (response !== undefined) {
+    const { status, headers, bytes: b } = await response;
+    bytes = b;
+    out = { status, headers, body: null };
   } else if (out !== null && typeof out === "object" && Object.prototype.hasOwnProperty.call(out, "body")) {
-    const headers = out.headers instanceof Headers ? [...out.headers] : out.headers;
+    const headers = globalThis.__reply.headers(out.headers);
     let b = out.body === undefined ? null : out.body;
     if (b instanceof ArrayBuffer || b instanceof SharedArrayBuffer) {
       bytes = new Uint8Array(b);

@@ -22,4 +22,4 @@ import "./text.js"; // TextEncoder / TextDecoder (native UTF-8)
 import "./events.js"; // Event / EventTarget
 import "./abort.js"; // AbortController / AbortSignal
 import "./formdata.js";
-import "./fetch.js"; // Headers / Request / Response (whatwg-fetch) + fetch -> host
+import "./fetch.js"; // Headers / Request / Response + fetch -> host

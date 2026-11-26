@@ -77,9 +77,14 @@ function clone(value, memory) {
     out = new Array(value.length);
     deep.push(value, out);
   } else {
-    for (const name of UNCLONEABLE) {
-      const C = globalThis[name];
-      if (typeof C === "function" && value instanceof C) fail(`A ${name}`);
+    const proto = Object.getPrototypeOf(value);
+    if (proto !== Object.prototype && proto !== null) {
+      for (const name of UNCLONEABLE) {
+        // A global still waiting to be compiled (an accessor) has no instances yet.
+        const d = Object.getOwnPropertyDescriptor(globalThis, name);
+        const C = d && d.value;
+        if (typeof C === "function" && value instanceof C) fail(`A ${name}`);
+      }
     }
     out = {};
     deep.push(value, out);

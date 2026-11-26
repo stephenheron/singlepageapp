@@ -436,3 +436,189 @@ async fn structured_clone_follows_the_html_standard() {
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn headers_follow_the_fetch_standard() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = (f) => { try { f(); return "no error"; } catch (e) { return e.constructor.name; } };
+    const h = new Headers([["B", " 2 "], ["a", "1"], ["Set-Cookie", "x=1"], ["b", "3"], ["set-cookie", "y=2"]]);
+    const seen = [];
+    const live = new Headers({ a: "1", c: "3" });
+    for (const [k] of live) { seen.push(k); if (k === "a") live.set("b", "2"); }
+    const set = new Headers([["a", "1"], ["b", "2"], ["a", "3"]]);
+    set.set("A", "x");
+    return {
+      list: [...h], get: [h.get("b"), h.get("SET-COOKIE"), h.get("nope")], cookies: h.getSetCookie(),
+      has: [h.has("A"), h.has("z")], keys: [...h.keys()], values: [...h.values()],
+      record: [...new Headers({ "X-B": "1", "x-a": 2 })], copy: [...new Headers(h)].length,
+      seen, set: [...set],
+      forEach: (() => { const out = []; new Headers({ a: "1" }).forEach((v, k, o) => out.push([k, v, o instanceof Headers])); return out; })(),
+      deleted: (() => { const d = new Headers(h); d.delete("set-cookie"); return d.getSetCookie(); })(),
+      invalid: [err(() => new Headers({ "bad name": "x" })), err(() => new Headers({ a: "x\ny" })), err(() => new Headers({ a: "Ā" })), err(() => new Headers([["a"]])), err(() => new Headers("a")), err(() => h.get()), err(() => h.append("a"))],
+      latin1: new Headers({ a: "é" }).get("a"),
+      tag: Object.prototype.toString.call(h), iter: Headers.prototype[Symbol.iterator] === Headers.prototype.entries,
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "list": [["a", "1"], ["b", "2, 3"], ["set-cookie", "x=1"], ["set-cookie", "y=2"]],
+            "get": ["2, 3", "x=1, y=2", null], "cookies": ["x=1", "y=2"],
+            "has": [true, false], "keys": ["a", "b", "set-cookie", "set-cookie"], "values": ["1", "2, 3", "x=1", "y=2"],
+            "record": [["x-a", "2"], ["x-b", "1"]], "copy": 4,
+            "seen": ["a", "b", "c"], "set": [["a", "x"], ["b", "2"]],
+            "forEach": [["a", "1", true]],
+            "deleted": [],
+            "invalid": ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"],
+            "latin1": "\u{e9}",
+            "tag": "[object Headers]", "iter": true,
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn responses_follow_the_fetch_standard() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = async (f) => { try { await f(); return "no error"; } catch (e) { return e.constructor.name; } };
+    const r = new Response("﻿hé", { status: 201, statusText: "Made", headers: { "x-a": "1" } });
+    const c = r.clone();
+    const text = await r.text();
+    const used = [r.bodyUsed, await err(() => r.text()), await err(() => r.clone()), c.bodyUsed];
+    const bytes = [...await c.bytes()];
+    const empty = new Response();
+    const j = Response.json({ a: 1 }, { status: 202, headers: { "x-j": "1" } });
+    const redirect = Response.redirect("https://h.test/next", 307);
+    const e = Response.error();
+    const ab = new Response(new Uint8Array([1, 2, 3]).subarray(1));
+    const src = new Uint8Array([5]);
+    const copied = new Response(src);
+    src[0] = 6;
+    return {
+      r: [r.status, r.statusText, r.ok, r.type, r.url, r.redirected, r.headers.get("content-type"), r.body],
+      text, used, bytes,
+      empty: [empty.status, await empty.text(), empty.bodyUsed, [...empty.headers].length],
+      json: [j.status, j.headers.get("content-type"), j.headers.get("x-j"), await j.json()],
+      jsonType: Response.json(1, { headers: { "content-type": "text/x" } }).headers.get("content-type"),
+      redirect: [redirect.status, redirect.headers.get("location"), await err(() => redirect.headers.set("x", "1"))],
+      error: [e.type, e.status, e.ok, await err(() => e.headers.append("x", "1"))],
+      ab: [...new Uint8Array(await ab.arrayBuffer())], copied: [...await copied.bytes()],
+      form: (await new Response(new URLSearchParams("a=b c"))).headers.get("content-type"),
+      badJson: await err(() => new Response("{").json()),
+      invalid: [
+        await err(() => new Response("x", { status: 199 })), await err(() => new Response("x", { status: 600 })),
+        await err(() => new Response("x", { status: 204 })), await err(() => new Response(null, { statusText: "a\nb" })),
+        await err(() => Response.redirect("https://h.test", 200)), await err(() => Response.redirect("/relative")),
+        await err(() => Response.json(undefined)), await err(() => new Response("x").blob()),
+        await err(() => new Response("x").formData()), await err(() => new Response(new FormData())),
+        await err(() => Response.prototype.text.call({})),
+      ],
+      nullBody: [new Response(null, { status: 204 }).status, await new Response(undefined, { status: 304 }).text()],
+      proto: Object.getPrototypeOf(Response.prototype) === Object.prototype,
+      tag: Object.prototype.toString.call(r),
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "r": [201, "Made", true, "default", "", false, "text/plain;charset=UTF-8", null],
+            "text": "hé",
+            "used": [true, "TypeError", "TypeError", false],
+            "bytes": [0xef, 0xbb, 0xbf, b'h', 0xc3, 0xa9],
+            "empty": [200, "", false, 0],
+            "json": [202, "application/json", "1", { "a": 1 }],
+            "jsonType": "text/x",
+            "redirect": [307, "https://h.test/next", "TypeError"],
+            "error": ["error", 0, false, "TypeError"],
+            "ab": [2, 3], "copied": [5],
+            "form": "application/x-www-form-urlencoded;charset=UTF-8",
+            "badJson": "SyntaxError",
+            "invalid": ["RangeError", "RangeError", "TypeError", "TypeError", "RangeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"],
+            "nullBody": [204, ""],
+            "proto": true,
+            "tag": "[object Response]",
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn requests_follow_the_fetch_standard() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = (f) => { try { f(); return "no error"; } catch (e) { return e.constructor.name; } };
+    const ctl = new AbortController();
+    const r = new Request(new URL("https://h.test/p?q#frag"), { method: "post", body: "hi", headers: { "x-a": "1" }, signal: ctl.signal, redirect: "manual" });
+    const c = r.clone();
+    const copy = new Request(r, { headers: { "x-b": "2" } });
+    ctl.abort("stop");
+    return {
+      r: [r.url, r.method, r.headers.get("content-type"), r.headers.get("x-a"), r.redirect, r.mode, r.credentials, r.cache, r.referrer, r.destination, r.keepalive, r.duplex, r.body],
+      methods: ["get", "Delete", "patch", "options", "MiXeD"].map((m) => new Request("https://h.test", { method: m }).method),
+      clone: [await c.text(), c.signal !== r.signal, c.signal.aborted, c.signal.reason],
+      copy: [copy.headers.get("x-b"), copy.headers.get("x-a"), r.bodyUsed, await copy.text(), copy.signal.aborted],
+      reuse: err(() => new Request(r)),
+      defaults: (() => { const d = new Request("https://h.test"); return [d.method, d.signal instanceof AbortSignal, d.signal.aborted, d.bodyUsed]; })(),
+      invalid: [
+        err(() => new Request("/relative")), err(() => new Request("https://u:p@h.test/")),
+        err(() => new Request("https://h.test", { method: "CONNECT" })), err(() => new Request("https://h.test", { method: "bad method" })),
+        err(() => new Request("https://h.test", { body: "x" })), err(() => new Request("https://h.test", { method: "HEAD", body: "x" })),
+        err(() => new Request("https://h.test", { redirect: "nope" })), err(() => new Request("https://h.test", { signal: {} })),
+        err(() => new Request()),
+      ],
+      proto: Object.getPrototypeOf(Request.prototype) === Object.prototype,
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "r": ["https://h.test/p?q#frag", "POST", "text/plain;charset=UTF-8", "1", "manual", "cors", "same-origin", "default", "about:client", "", false, "half", null],
+            "methods": ["GET", "DELETE", "patch", "OPTIONS", "MiXeD"],
+            "clone": ["hi", true, true, "stop"],
+            "copy": ["2", null, true, "hi", true],
+            "reuse": "TypeError",
+            "defaults": ["GET", true, false, false],
+            "invalid": ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError", "TypeError"],
+            "proto": true,
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_and_its_classes_compile_on_first_use() {
+    let env = Env::new();
+    // The driver handles a plain return value, a descriptor and structuredClone
+    // without compiling them.
+    env.write(
+        "server/untouched.js",
+        r#"export default () => { structuredClone({ a: [1] }); return { headers: { a: "1" }, body: ["fetch", "Headers", "Request", "Response"].map((n) => typeof Object.getOwnPropertyDescriptor(globalThis, n).get) }; };"#,
+    );
+    assert_eq!(
+        env.ok("server/untouched.js", json!({})).await,
+        json!({ "headers": { "a": "1" }, "body": ["function", "function", "function", "function"] })
+    );
+    let v = run(
+        &env,
+        r#"
+    const before = Object.getOwnPropertyDescriptor(globalThis, "Response");
+    const h = new Headers({ a: "1" });
+    const after = ["fetch", "Headers", "Request", "Response"].map((n) => "value" in Object.getOwnPropertyDescriptor(globalThis, n));
+    const same = [ctx.fetch === fetch, new Response("x") instanceof Response, h instanceof Headers];
+    globalThis.Request = 1;
+    return { lazy: [typeof before.get, before.enumerable], after, same, replaced: Request === 1, keys: Object.keys(globalThis).includes("Headers") };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({ "lazy": ["function", false], "after": [false, true, false, false], "same": [true, true, true], "replaced": true, "keys": false })
+    );
+}
