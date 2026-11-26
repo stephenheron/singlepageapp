@@ -52,7 +52,7 @@ pub fn upsert_agents_block(existing: &str, body: &str) -> String {
     }
     let parts = [before.trim_end(), &block, after.trim_start()];
     let kept: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
-    kept.join("\n\n") + "\n"
+    kept.join("\n\n").trim_end().to_string() + "\n"
 }
 
 #[cfg(test)]

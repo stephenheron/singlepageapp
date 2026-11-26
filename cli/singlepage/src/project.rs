@@ -96,6 +96,19 @@ impl Config {
     pub fn endpoint_str(&self) -> String {
         endpoint_str(&self.endpoint)
     }
+
+    /// The site's public URL: the one the server reported at `init`, else
+    /// `<site>.<endpoint host>`, which is how the server names sites.
+    pub fn site_url(&self) -> anyhow::Result<Url> {
+        if let Some(u) = &self.url {
+            return Url::parse(u).with_context(|| format!("invalid site URL in {CONFIG}: {u}"));
+        }
+        let mut url = self.endpoint.clone();
+        let host = format!("{}.{}", self.site, url.host_str().unwrap_or_default());
+        url.set_host(Some(&host))
+            .with_context(|| format!("cannot make a site URL from {host:?}"))?;
+        Ok(url)
+    }
 }
 
 /// Read `singlepage.json`; an error if it is missing or incomplete.
@@ -118,15 +131,49 @@ pub fn load_config() -> anyhow::Result<Config> {
     })
 }
 
-/// Write a new `singlepage.json`.
-pub fn write_config(endpoint: &Url, site: &str, url: &str) -> anyhow::Result<()> {
-    let config = serde_json::json!({
-        "endpoint": endpoint_str(endpoint),
-        "site": site,
-        "url": url,
-        "cron": {},
-    });
-    write_file(CONFIG, &to_pretty_json(&config))
+/// What `singlepage.json` says about this directory, for `init`.
+pub enum ExistingConfig {
+    /// No config: a new project.
+    None,
+    /// A config naming a site: an initialised project.
+    Project(Config),
+    /// A config without a site yet (written by hand, e.g. with a `cron`
+    /// map): `init` creates the site and adds to it.
+    Partial(serde_json::Map<String, serde_json::Value>),
+}
+
+pub fn existing_config() -> anyhow::Result<ExistingConfig> {
+    let Some(text) = read_text(CONFIG)? else {
+        return Ok(ExistingConfig::None);
+    };
+    let map: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_str(&text).with_context(|| format!("cannot parse {CONFIG}"))?;
+    match map.get("site") {
+        Some(serde_json::Value::String(s)) if !s.is_empty() => {
+            Ok(ExistingConfig::Project(load_config()?))
+        }
+        None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => {
+            Ok(ExistingConfig::Partial(map))
+        }
+        Some(other) => bail!("{CONFIG}: \"site\" must be a string, not {other}"),
+    }
+}
+
+/// Write `singlepage.json` for a newly created site, keeping every other key
+/// of `existing`.
+pub fn write_config(
+    mut existing: serde_json::Map<String, serde_json::Value>,
+    endpoint: &Url,
+    site: &str,
+    url: &str,
+) -> anyhow::Result<()> {
+    existing.insert("endpoint".into(), endpoint_str(endpoint).into());
+    existing.insert("site".into(), site.into());
+    existing.insert("url".into(), url.into());
+    existing
+        .entry("cron")
+        .or_insert_with(|| serde_json::Value::Object(Default::default()));
+    write_file(CONFIG, &to_pretty_json(&existing))
 }
 
 /// `.singlepage.credentials.json`. Unknown keys are kept.

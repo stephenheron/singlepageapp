@@ -130,17 +130,10 @@ pub fn dns_instructions(domain: &str, target: &str, server_ips: &[String]) -> St
 
 /// The site's own host name: the CNAME target for custom domains.
 fn site_host(cfg: &Config) -> anyhow::Result<String> {
-    match &cfg.url {
-        Some(u) => url::Url::parse(u)
-            .ok()
-            .and_then(|u| u.host_str().map(str::to_string))
-            .with_context(|| format!("invalid site URL in {CONFIG}: {u}")),
-        None => Ok(format!(
-            "{}.{}",
-            cfg.site,
-            cfg.endpoint.host_str().unwrap_or("<BASE_DOMAIN>")
-        )),
-    }
+    let url = cfg.site_url()?;
+    url.host_str()
+        .map(str::to_string)
+        .with_context(|| format!("the site URL in {CONFIG} has no host: {url}"))
 }
 
 pub fn describe_check(check: &Check) -> String {

@@ -7,8 +7,8 @@ use serde::Deserialize;
 use crate::docs::{self, AGENTS_FILE, SKILL_DIR, SKILL_FILE, SkillVars};
 use crate::http::{Api, Body, Token};
 use crate::project::{
-    self, ADMIN_TOKEN_VAR, CONFIG, CREDS, Config, Credentials, ENV_FILE, SCAFFOLD_DIRS,
-    ensure_gitignored, load_config, load_creds, save_creds, write_file,
+    self, ADMIN_TOKEN_VAR, CONFIG, CREDS, Config, Credentials, ENV_FILE, ExistingConfig,
+    SCAFFOLD_DIRS, ensure_gitignored, load_config, load_creds, save_creds, write_file,
 };
 use crate::ui::prompt;
 
@@ -36,12 +36,10 @@ fn write_agent_docs(vars: &SkillVars) -> anyhow::Result<()> {
 }
 
 fn write_agent_docs_for(cfg: &Config) -> anyhow::Result<()> {
-    // Configs written before `url` was saved fall back to the endpoint.
-    let endpoint = cfg.endpoint_str();
     write_agent_docs(&SkillVars {
         site: &cfg.site,
-        url: cfg.url.as_deref().unwrap_or(&endpoint),
-        endpoint: &endpoint,
+        url: cfg.site_url()?.as_str(),
+        endpoint: &cfg.endpoint_str(),
     })
 }
 
@@ -63,13 +61,23 @@ const ENV_TEMPLATE: &str = "\
 ";
 
 pub async fn init(endpoint: Option<String>) -> anyhow::Result<()> {
+    let config = match project::existing_config()? {
+        ExistingConfig::Project(cfg) => return refresh_project(&cfg, endpoint.as_deref()),
+        ExistingConfig::Partial(map) => map,
+        ExistingConfig::None => serde_json::Map::new(),
+    };
     let mut creds = load_creds()?;
     let admin = require_admin(&creds, "creating a site")?;
 
     let endpoint = match endpoint {
         Some(e) => e,
-        None => prompt(&format!("Single Page API endpoint [{DEFAULT_ENDPOINT}]:"))
-            .unwrap_or_else(|| DEFAULT_ENDPOINT.to_string()),
+        None => {
+            let default = match config.get("endpoint") {
+                Some(serde_json::Value::String(e)) if !e.is_empty() => e.clone(),
+                _ => DEFAULT_ENDPOINT.to_string(),
+            };
+            prompt(&format!("Single Page API endpoint [{default}]:")).unwrap_or(default)
+        }
     };
     let endpoint = project::parse_endpoint(&endpoint)?;
 
@@ -88,7 +96,7 @@ pub async fn init(endpoint: Option<String>) -> anyhow::Result<()> {
         .await?
         .json()?;
 
-    project::write_config(&endpoint, &site.name, &site.url)?;
+    project::write_config(config, &endpoint, &site.name, &site.url)?;
     creds.admin_token = Some(admin);
     creds.deploy_key = Some(site.deploy_key);
     save_creds(&creds)?;
@@ -120,6 +128,31 @@ pub async fn init(endpoint: Option<String>) -> anyhow::Result<()> {
     println!("  Agent guide   {SKILL_FILE}, {AGENTS_FILE}");
     println!();
     println!("Run `singlepage watch` to deploy.");
+    Ok(())
+}
+
+/// `init` in an initialised project: no new site, no config changes; just
+/// bring the agent guide up to date.
+fn refresh_project(cfg: &Config, endpoint: Option<&str>) -> anyhow::Result<()> {
+    if let Some(e) = endpoint
+        && project::parse_endpoint(e).ok().as_ref() != Some(&cfg.endpoint)
+    {
+        bail!(
+            "this project is already set up for site \"{}\" on {}; to move it, edit \"endpoint\" in {CONFIG}",
+            cfg.site,
+            cfg.endpoint_str()
+        );
+    }
+    write_agent_docs_for(cfg)?;
+    println!(
+        "✓ Already set up for site \"{}\" on {}. Refreshed the agent guide.",
+        cfg.site,
+        cfg.endpoint_str()
+    );
+    println!("  {SKILL_FILE}, {AGENTS_FILE}");
+    if project::deploy_key(&load_creds()?).is_none() {
+        println!("  No deploy key here yet: run `singlepage rotate-key` to issue one.");
+    }
     Ok(())
 }
 

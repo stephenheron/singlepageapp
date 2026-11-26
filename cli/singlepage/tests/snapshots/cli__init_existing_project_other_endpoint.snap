@@ -1,0 +1,13 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage init --endpoint https://other.example.com
+exit: 1
+stdout: (empty)
+stderr:
+  | error: this project is already set up for site "s" on http://localhost:PORT; to move it, edit "endpoint" in singlepage.json
+requests:
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"s"}

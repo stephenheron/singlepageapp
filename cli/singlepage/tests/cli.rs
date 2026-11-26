@@ -395,6 +395,56 @@ fn init_existing_project() {
 }
 
 /// `.env` holds the site's secrets; operator tokens there are not used.
+/// A second `init` keeps the project as it is and refreshes the guide.
+#[test]
+fn init_existing_project_without_deploy_key() {
+    snap!(
+        cli(&["init"])
+            .config("cloned")
+            .file("AGENTS.md", "# Notes\n")
+    );
+}
+
+#[test]
+fn init_existing_project_other_endpoint() {
+    snap!(
+        cli(&["init", "--endpoint", "https://other.example.com"])
+            .admin()
+            .config("s")
+    );
+}
+
+/// A hand-written config without a site: the site is created and the
+/// config's other keys are kept.
+#[test]
+fn init_partial_config() {
+    snap!(
+        cli(&["init"])
+            .dir("partial")
+            .stdin("\n")
+            .admin()
+            .file(
+                "singlepage.json",
+                r#"{"cron":{"cleanup":"0 * * * *"},"endpoint":"http://localhost:PORT","note":[1,2]}"#
+            )
+            .route(Route::new(
+                "POST",
+                "/api/sites",
+                201,
+                site_created("partial", "dk-5")
+            ))
+    );
+}
+
+#[test]
+fn init_invalid_config() {
+    snap!(
+        cli(&["init"])
+            .admin()
+            .file("singlepage.json", "{\"site\": ")
+    );
+}
+
 #[test]
 fn init_ignores_tokens_in_dotenv() {
     snap!(

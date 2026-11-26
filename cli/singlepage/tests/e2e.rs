@@ -82,6 +82,23 @@ fn init_writes_files_and_creates_a_reachable_site() {
     // regen-docs works on the result, without the server.
     let r = p.run(&["regen-docs"], "", &[]);
     assert_eq!(r.code, Some(0), "{r:?}");
+
+    // A second init keeps the project: no new site, the config (with the
+    // cron map the user added) untouched, the guide refreshed.
+    let mut cfg = cfg;
+    cfg["cron"] = serde_json::json!({ "tick": "* * * * *" });
+    p.write("singlepage.json", &cfg.to_string());
+    std::fs::remove_file(p.path("AGENTS.md")).expect("rm");
+    let r = p.run(&["init"], "", &[("SINGLEPAGE_APP_TOKEN", ADMIN)]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("Already set up"), "{r:?}");
+    assert_eq!(p.read("singlepage.json"), cfg.to_string());
+    assert!(p.read("AGENTS.md").contains(&p.name));
+    let second = format!("/api/sites/{}-1/domains", p.name);
+    assert_eq!(
+        server.api("GET", &second, ADMIN, b"").map(|r| r.0),
+        Some(404)
+    );
 }
 
 #[test]

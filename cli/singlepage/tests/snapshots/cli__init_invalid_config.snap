@@ -1,0 +1,13 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage init
+exit: 1
+stdout: (empty)
+stderr:
+  | error: cannot parse singlepage.json: EOF while parsing a value at line 1 column 9
+requests:
+files:
+  singlepage.json:
+    | {"site":
