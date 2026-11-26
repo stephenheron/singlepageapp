@@ -1,0 +1,127 @@
+{
+  "server/axios.ts": {
+    "get": "function",
+    "uri": "https://example.com/api/x?a=1&b=2",
+    "isCancel": true
+  },
+  "server/buffer.ts": {
+    "bytes": [
+      104,
+      233,
+      108,
+      108,
+      111,
+      32,
+      128
+    ],
+    "back": "héllo €",
+    "sjis": "あい",
+    "b64": "aMOpbGxv",
+    "hex": "61620101",
+    "isBuf": true
+  },
+  "server/builtins.ts": {
+    "join": "/a/c/d.txt",
+    "ext": ".gz",
+    "rel": "../c/d",
+    "events": [
+      1,
+      2
+    ],
+    "fmt": "n=42 {\"a\":1}",
+    "inspect": "{ a: [ 1, { b: 2 } ] }",
+    "promisify": "function",
+    "url": "8080",
+    "nodeURL": "1",
+    "qs": "a=1&a=2&b=c%20d",
+    "qsParse": {
+      "a": [
+        "1",
+        "2"
+      ],
+      "b": "c d"
+    },
+    "decoder": "€",
+    "assertMsg": "nope",
+    "stream": "abc"
+  },
+  "server/dates.ts": {
+    "dayjs": "2024-03-01 12:00",
+    "fns": "2024-03-01",
+    "diff": 90
+  },
+  "server/dotenv.js": {
+    "A": "1",
+    "B": "two words",
+    "C": "x\ny"
+  },
+  "server/ids.ts": {
+    "nanoid": 21,
+    "custom": true,
+    "v4": 4,
+    "v5": "9342d47a-1bab-5709-9869-c840b2eac501"
+  },
+  "server/jose.ts": {
+    "token": "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4iLCJzdWIiOiJ1MSJ9.BMWjgrm5rd4vIUI4i4pUdPHjUVXd01j5mnczQbVpRIA",
+    "sub": "u1",
+    "b64": "aGk_"
+  },
+  "server/jwt.ts": {
+    "error": "Error(\"invalid 'instanceof' right operand\")"
+  },
+  "server/lodash.js": {
+    "chunk": [
+      [
+        1,
+        2
+      ],
+      [
+        3,
+        4
+      ],
+      [
+        5
+      ]
+    ],
+    "group": {
+      "3": [
+        "one",
+        "two"
+      ],
+      "5": [
+        "three"
+      ]
+    },
+    "tmpl": "hi ada",
+    "deep": {
+      "a": {
+        "b": 1,
+        "c": 2
+      }
+    }
+  },
+  "server/superjson.ts": {
+    "s": "{\"json\":{\"d\":\"1970-01-01T00:00:00.000Z\",\"m\":[[\"k\",1]],\"s\":[1,2],\"b\":\"10\"},\"meta\":{\"values\":{\"d\":[\"Date\"],\"m\":[\"map\"],\"s\":[\"set\"],\"b\":[\"bigint\"]},\"v\":1}}",
+    "roundtrip": true,
+    "qs": {
+      "a": {
+        "b": {
+          "c": "1"
+        }
+      },
+      "x": [
+        "2",
+        "3"
+      ]
+    },
+    "qss": "a%5B0%5D=1&a%5B1%5D=2"
+  },
+  "server/zod.ts": {
+    "ok": true,
+    "issues": [
+      "name:too_small",
+      "age:too_small",
+      "email:invalid_format"
+    ]
+  }
+}
