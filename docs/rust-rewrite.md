@@ -88,9 +88,9 @@ cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the 
    specification. `bun run test:conformance` builds the release binary and runs
    the suite against `./target/release/singlepage-server` (override with
    `CONFORMANCE_SERVER_CMD=...`; add `CONFORMANCE_SLOW=1` for the 60 s deadline
-   tests, `CONFORMANCE_NETWORK=1` for tests needing real DNS). `// QUIRK:`
-   comments mark behaviour copied from Bun that `docs/rust-cleanup.md` stage 1
-   replaces; each test is rewritten as its item lands.
+   tests, `CONFORMANCE_NETWORK=1` for tests needing real DNS). The one remaining
+   `// QUIRK:` comment (sandbox.test.ts, a TextEncoder performance limit)
+   waits for stage 3's native web APIs (`docs/rust-cleanup.md`).
 2. **Skeleton.** Workspace, config, host routing, `/up`, static serving with HTML
    injection, apex page, inject script.
 3. **Storage.** KV with classes, quota counters, logs, meta, `/__kv`, body limits.
@@ -103,7 +103,7 @@ cargo test --manifest-path cli/Cargo.toml --workspace   # CLI e2e tests use the 
    `sandbox-runtime.test.ts` scenarios before optimising.
 7. **Cron and server functions.** `/__fn` (`crates/server/src/functions.rs`),
    the sandbox host over storage (`sandbox_host.rs`) and cron on the `croner`
-   crate (`cron.rs`, local time like the Bun server). Deliberate differences
+   crate (`cron.rs`, in UTC). Deliberate differences
    are documented in those modules and pinned in the suite.
 8. **Cutover.** `Dockerfile.rust` (needs no Bun or npm; point Kamal's
    `builder.dockerfile` at it); run against a copy of the production volume;
