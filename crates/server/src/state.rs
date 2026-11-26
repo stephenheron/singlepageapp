@@ -4,7 +4,8 @@
 //! ([`DomainIndex`]), the per-site SQLite handles ([`Storage`]), the `.env`
 //! cache ([`EnvCache`]), the `/__events` subscribers ([`EventHub`], which is
 //! also storage's change listener), the token buckets ([`RateLimiter`]), the
-//! sandbox's context pools ([`Sandbox`]) and the cron [`Scheduler`]. The hook
+//! sandbox's context pools ([`Sandbox`]), the cron [`Scheduler`] and the
+//! pending page and function counters ([`Stats`]). The hook
 //! methods at the bottom are what the management API calls when files change
 //! or a site is deleted.
 
@@ -22,6 +23,7 @@ use crate::storage::{self, Storage};
 use crate::ratelimit::RateLimiter;
 use crate::sandbox_host::ServerHost;
 use crate::sites;
+use crate::stats::Stats;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -37,6 +39,7 @@ struct Inner {
     rate_limiter: RateLimiter,
     sandbox: Sandbox,
     cron: Scheduler,
+    stats: Stats,
     /// What cron ticks call back into (holds a weak reference to this state).
     cron_runner: Arc<dyn JobRunner>,
 }
@@ -78,6 +81,7 @@ impl AppState {
                 rate_limiter: RateLimiter::new(),
                 sandbox,
                 cron: Scheduler::new(),
+                stats: Stats::new(),
                 cron_runner: Arc::new(CronRunner(me.clone())),
             }),
         }
@@ -121,6 +125,11 @@ impl AppState {
     /// The cron scheduler.
     pub fn cron(&self) -> &Scheduler {
         &self.inner.cron
+    }
+
+    /// Page-load and function-call counters not yet written to storage.
+    pub fn stats(&self) -> &Stats {
+        &self.inner.stats
     }
 
     /// Schedule every site found on disk (server boot).

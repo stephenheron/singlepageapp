@@ -1186,3 +1186,122 @@ async fn shutdown_lets_an_in_flight_function_finish() {
         "server stops cleanly: {res:?}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stats_count_page_loads_and_function_calls() {
+    // Six function requests fit the bucket; the seventh is a 429.
+    let s = Server::start(
+        |_| {},
+        &[("SINGLEPAGE_RL_FN_RPS", "0.001"), ("SINGLEPAGE_RL_FN_BURST", "6")],
+    )
+    .await;
+    let (site, key) = s.create_site("counted").await;
+    let host = format!("{site}.localhost");
+    for (path, body) in [
+        ("public/index.html", "<p>home</p>"),
+        ("public/about/index.html", "<p>about</p>"),
+        ("public/style.css", "p{}"),
+        ("server/ok.js", "export default () => 'ok';"),
+        ("server/boom.js", "export default () => { throw new Error('boom'); };"),
+        ("server/busy.js", "export default (req, ctx) => ctx.json({}, { status: 503 });"),
+        ("server/gone.js", "export default (req, ctx) => ctx.json({}, { status: 404 });"),
+    ] {
+        assert_eq!(s.put_file(&site, &key, path, body.as_bytes()).await.status, 200, "{path}");
+    }
+
+    // Page loads: GET 200 and 304, by resolved file.
+    let first = s.get(&host, "/").await;
+    assert_eq!(first.status, 200);
+    let etag = first.header("etag").expect("etag").to_owned();
+    assert_eq!(s.req("GET", &host, "/", &[("If-None-Match", &etag)]).await.status, 304);
+    assert_eq!(s.get(&host, "/index.html").await.status, 200);
+    assert_eq!(s.get(&host, "/about/").await.status, 200);
+    // Not page loads: HEAD, a redirect, an asset, a missing page.
+    assert_eq!(s.req("HEAD", &host, "/", &[]).await.status, 200);
+    assert_eq!(s.get(&host, "/about").await.status, 301);
+    assert_eq!(s.get(&host, "/style.css").await.status, 200);
+    assert_eq!(s.get(&host, "/nope.html").await.status, 404);
+
+    // Function calls: 5xx are errors, a missing module and a 429 aren't calls.
+    for (path, status) in [
+        ("/__fn/ok", 200),
+        ("/__fn/ok", 200),
+        ("/__fn/boom", 500),
+        ("/__fn/busy", 503),
+        ("/__fn/gone", 404),
+        ("/__fn/missing", 404),
+        ("/__fn/ok", 429),
+    ] {
+        assert_eq!(s.get(&host, path).await.status, status, "{path}");
+    }
+
+    let auth = format!("Bearer {key}");
+    let stats = |query: &'static str| {
+        let (site, auth) = (site.clone(), auth.clone());
+        let s = &s;
+        async move {
+            let r = s
+                .req("GET", "localhost", &format!("/api/sites/{site}/stats{query}"), &[("Authorization", &auth)])
+                .await;
+            (r.status, serde_json::from_slice::<serde_json::Value>(&r.body).unwrap_or_default())
+        }
+    };
+    // Read straight away: the route flushes what is pending first.
+    let (status, hourly) = stats("?by=hour&days=1").await;
+    assert_eq!(status, 200, "{hourly}");
+    let rows: Vec<(String, String, i64, i64)> = hourly["rows"]
+        .as_array()
+        .expect("rows")
+        .iter()
+        .map(|r| {
+            assert!(r["hour"].as_str().is_some_and(|h| h.ends_with(":00Z")), "{r}");
+            assert!(r.get("day").is_none(), "{r}");
+            (
+                r["kind"].as_str().expect("kind").to_owned(),
+                r["name"].as_str().expect("name").to_owned(),
+                r["calls"].as_i64().expect("calls"),
+                r["errors"].as_i64().expect("errors"),
+            )
+        })
+        .collect();
+    let row = |k: &str, n: &str, c: i64, e: i64| (k.to_owned(), n.to_owned(), c, e);
+    assert_eq!(
+        rows,
+        [
+            row("fn", "server/boom.js", 1, 1),
+            row("fn", "server/busy.js", 1, 1),
+            row("fn", "server/gone.js", 1, 0),
+            row("fn", "server/ok.js", 2, 0),
+            row("page", "about/index.html", 1, 0),
+            row("page", "index.html", 3, 0),
+        ],
+        "{hourly}"
+    );
+    assert_eq!(hourly["from"], hourly["to"]);
+
+    let (status, daily) = stats("").await;
+    assert_eq!(status, 200);
+    let to = daily["to"].as_str().expect("to");
+    assert_eq!(daily["rows"][5]["day"], to);
+    assert_eq!(daily["rows"][5]["calls"], 3);
+    assert_eq!(daily["rows"].as_array().map(Vec::len), Some(6));
+    assert!(daily["from"].as_str().expect("from") < to);
+
+    for (query, status) in [
+        ("?days=0", 400),
+        ("?days=91", 400),
+        ("?days=x", 400),
+        ("?by=week", 400),
+        ("?days=90&by=day", 200),
+    ] {
+        assert_eq!(stats(query).await.0, status, "{query}");
+    }
+    let wrong = s
+        .req("GET", "localhost", &format!("/api/sites/{site}/stats"), &[("Authorization", "Bearer nope")])
+        .await;
+    assert_eq!(wrong.status, 401);
+    let unknown = s
+        .req("GET", "localhost", "/api/sites/nobody/stats", &[("Authorization", &auth)])
+        .await;
+    assert_eq!(unknown.status, 404);
+}

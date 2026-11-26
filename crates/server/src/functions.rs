@@ -7,7 +7,7 @@
 //! [`singlepage_sandbox::fn_relpath`]).
 
 use std::collections::{BTreeMap, HashMap};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
@@ -18,6 +18,7 @@ use url::Url;
 use crate::http::{self, Res};
 use crate::kv_route::read_body_capped;
 use crate::state::AppState;
+use crate::stats::Kind;
 
 /// Wall-clock budget per request (`SERVER_DEADLINE_MS`): allows slow outbound fetches.
 pub const SERVER_DEADLINE: Duration = Duration::from_secs(60);
@@ -25,6 +26,10 @@ pub const SERVER_DEADLINE: Duration = Duration::from_secs(60);
 /// Run the site's handler for this `/__fn` request. `user_id`
 /// is the verified visitor id (`ctx.user.id`); the `fn` rate limit has already
 /// been applied.
+///
+/// A call to an existing module is counted ([`crate::stats`]) with the time
+/// `run_module` took (waiting for a context, the run and its fetches; not
+/// reading the body) and as an error when the response is a 5xx.
 pub async fn handle_fn(
     state: &AppState,
     site: &str,
@@ -50,11 +55,19 @@ pub async fn handle_fn(
         user: Some(user_id.to_owned()),
         body: Some(body),
     };
+    let started = Instant::now();
     let result = state
         .sandbox()
         .run_module(site, &relpath, &request, opts)
         .await;
-    response_for(state, site, &relpath, result)
+    let elapsed = started.elapsed();
+    let counted = !matches!(result, RunResult::NotFound);
+    let res = response_for(state, site, &relpath, result);
+    if counted {
+        let failed = res.status().is_server_error();
+        state.stats().record(site, Kind::Fn, &relpath, elapsed, failed);
+    }
+    res
 }
 
 /// The response for a finished run. A handler result that can't be turned

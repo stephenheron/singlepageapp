@@ -13,7 +13,8 @@
 //! | [`apex`]       | Apex listing page. |
 //! | [`inject`]     | `/__inject.js` (embedded `src/inject.js`). |
 //! | [`domains`]    | Custom domains: records, index, DNS checks, sweep. |
-//! | [`storage`]    | Per-site SQLite: `site.sqlite` (meta, logs), `kv.sqlite` (KV, quotas). |
+//! | [`storage`]    | Per-site SQLite: `site.sqlite` (meta, logs, stats), `kv.sqlite` (KV, quotas). |
+//! | [`stats`]      | Hourly page-load and function-call counters, flushed to `site.sqlite`. |
 //! | [`kv_route`]   | `/__kv` and the size-limited body reader. |
 //! | [`events`]     | `/__events` WebSocket hub, storage change frames. |
 //! | [`identity`]   | Signed `sp_uid` cookie, `/__me`, `/__me/kv`. |
@@ -55,6 +56,7 @@ pub mod reserved;
 pub mod sandbox_host;
 pub mod sites;
 pub mod state;
+pub mod stats;
 pub mod static_files;
 
 use std::future::Future;
@@ -72,8 +74,9 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 
 /// Serve `state` on `listener` until `shutdown` resolves, then drain in-flight
 /// requests (server functions included) and cron runs for at most
-/// [`SHUTDOWN_GRACE`]. Also runs every site's cron schedule and the
-/// pending-domain sweep for as long as it serves; shutdown stops both.
+/// [`SHUTDOWN_GRACE`]. Also runs every site's cron schedule, the
+/// pending-domain sweep and the stats flush for as long as it serves;
+/// shutdown stops them, then writes the counts still pending.
 pub async fn serve(
     listener: tokio::net::TcpListener,
     state: AppState,
@@ -86,6 +89,7 @@ pub async fn serve(
         }
     }
     let _sweep = AbortOnDrop(domains::start_sweep(state.clone()));
+    let flusher = AbortOnDrop(stats::start_flusher(state.clone()));
     state.start_cron();
     let cron_state = state.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();
@@ -119,6 +123,9 @@ pub async fn serve(
         }
     };
     cron_state.cron().shutdown();
+    // Requests have drained (or the grace period is over): the last counts.
+    drop(flusher);
+    stats::flush(&cron_state).await;
     res
 }
 

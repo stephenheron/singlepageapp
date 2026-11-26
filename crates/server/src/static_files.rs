@@ -10,10 +10,12 @@
 //! - Single-range `Range` requests on GET (honouring `If-Range`), HTML
 //!   included: an HTML page's length, ETag and ranges are those of the page
 //!   as served, client tag included.
+//! - A GET of an HTML page answered 200 or 304 counts as a page load
+//!   ([`crate::stats`]), named by the file under `public/`.
 
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
 use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
@@ -25,6 +27,7 @@ use url::Url;
 use crate::http::{self, Res};
 use crate::mime;
 use crate::state::AppState;
+use crate::stats::Kind;
 
 /// Tag inserted into every served HTML page (its `src` is [`crate::inject::INJECT_PATH`]).
 pub const INJECT_TAG: &str = r#"<script type="module" src="/__inject.js"></script>"#;
@@ -124,7 +127,7 @@ pub async fn serve_static(state: &AppState, site: &str, method: &Method, headers
         }
         Err(BadPath::NulByte) => return http::error(StatusCode::BAD_REQUEST, "path contains a NUL byte"),
     };
-    let path = state.site_dir(site).join("public").join(rel);
+    let path = state.site_dir(site).join("public").join(&rel);
 
     let meta = match tokio::fs::metadata(&path).await {
         Ok(m) => m,
@@ -154,7 +157,13 @@ pub async fn serve_static(state: &AppState, site: &str, method: &Method, headers
                     last_modified: modified,
                     cache_control: HeaderValue::from_static("no-cache"),
                 };
-                rep.respond_bytes(page, method, headers)
+                let res = rep.respond_bytes(page, method, headers);
+                // A page load: a GET that showed the page (a 304 still did).
+                if method == Method::GET && matches!(res.status(), StatusCode::OK | StatusCode::NOT_MODIFIED) {
+                    let name = rel.to_string_lossy();
+                    state.stats().record(site, Kind::Page, &name, Duration::ZERO, false);
+                }
+                res
             }
             Err(e) => http::internal_error(&format!("reading {}: {e}", path.display())),
         };

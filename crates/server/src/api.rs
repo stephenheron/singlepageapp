@@ -40,6 +40,7 @@ use crate::releases;
 use crate::sites;
 use crate::state::AppState;
 use crate::static_files::decode_text;
+use crate::stats::{self, By};
 
 /// A matched API route. Path captures are still percent-encoded (each
 /// handler decodes its own).
@@ -66,6 +67,8 @@ pub enum ApiRoute {
     /// `POST …/promote`, `POST …/rollback`, `GET|POST …/releases`,
     /// `GET …/releases/<id>`
     Releases { name: String, action: ReleaseAction },
+    /// `GET /api/sites/<name>/stats`
+    Stats { name: String },
 }
 
 /// What a [`ApiRoute::Releases`] request does.
@@ -152,6 +155,7 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
             name,
             action: ReleaseAction::Get((*id).to_owned()),
         }),
+        ["stats"] if method == Method::GET => Some(ApiRoute::Stats { name }),
         _ => None,
     }
 }
@@ -176,6 +180,7 @@ pub async fn handle_api(
         Some(ApiRoute::Releases { name, action }) => {
             release_route(state, headers, body, &name, action).await
         }
+        Some(ApiRoute::Stats { name }) => stats_route(state, url, headers, &name).await,
         Some(ApiRoute::Domains {
             name,
             domain,
@@ -496,6 +501,7 @@ async fn delete_site(state: &AppState, headers: &HeaderMap, raw_name: &str) -> R
         let preview = sites::preview_key(&n);
         st.hook_cron_stop(&n);
         st.hook_domains_forget_site(&n);
+        st.stats().forget_site(&n);
         forget_key(&st, &n, true);
         forget_key(&st, &preview, true);
         let res = sites::remove_site_dir(&st.config().sites_dir, &n);
@@ -1350,6 +1356,111 @@ async fn release_route(
     }
 }
 
+// --- stats -----------------------------------------------------------------------
+
+/// The longest window `GET …/stats` covers: the hourly rows' retention.
+const MAX_STATS_DAYS: i64 = 90;
+const DAY_MS: i64 = 24 * stats::HOUR_MS;
+
+/// `YYYY-MM-DD` of a day number (days since 1970-01-01, UTC).
+fn utc_date(day: i64) -> String {
+    jiff::Timestamp::from_second(day * 86_400)
+        .map(|ts| ts.strftime("%Y-%m-%d").to_string())
+        .unwrap_or_default()
+}
+
+/// Page-load and function-call counts (deploy key):
+///
+/// ```text
+/// GET /api/sites/<name>/stats?days=30&by=day
+///     -> { from, to, rows: [{ day | hour, kind, name, calls, errors, total_ms }] }
+/// ```
+///
+/// The window is the last `days` (1 to 90, default 30) UTC days, today
+/// included; `from` and `to` are its first and last day. `by=day` (the
+/// default) sums each name's rows per UTC day; `by=hour` returns the hourly
+/// rows as stored. Pending counts are flushed first, so the answer is current.
+async fn stats_route(state: &AppState, url: &Url, headers: &HeaderMap, raw_name: &str) -> Res {
+    let name = match deploy_auth(state, headers, raw_name).await {
+        Ok(n) => n,
+        Err(res) => return *res,
+    };
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    let days = match param("days") {
+        None => 30,
+        Some(d) => match d.parse::<i64>() {
+            Ok(n) if (1..=MAX_STATS_DAYS).contains(&n) => n,
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("'days' must be an integer from 1 to {MAX_STATS_DAYS}"),
+                );
+            }
+        },
+    };
+    let by = match param("by").as_deref() {
+        None | Some("day") => By::Day,
+        Some("hour") => By::Hour,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "'by' must be day or hour"),
+    };
+    let today = storage::now_ms().div_euclid(DAY_MS);
+    let first = today - (days - 1);
+
+    let st = state.clone();
+    let rows = blocking(move || {
+        st.stats().flush_site(st.storage(), &name);
+        st.storage().stats(&name, first * 24, by)
+    })
+    .await;
+    let rows = match rows {
+        Ok(r) => r,
+        Err(e) => return storage_error(&e),
+    };
+
+    #[derive(Serialize)]
+    struct Row<'a> {
+        #[serde(skip_serializing_if = "Option::is_none")]
+        day: Option<&'a str>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        hour: Option<&'a str>,
+        kind: &'a str,
+        name: &'a str,
+        calls: i64,
+        errors: i64,
+        total_ms: i64,
+    }
+    #[derive(Serialize)]
+    struct Stats<'a> {
+        from: String,
+        to: String,
+        rows: Vec<Row<'a>>,
+    }
+    let rows = rows
+        .iter()
+        .map(|r| Row {
+            day: (by == By::Day).then_some(r.period.as_str()),
+            hour: (by == By::Hour).then_some(r.period.as_str()),
+            kind: &r.kind,
+            name: &r.name,
+            calls: r.calls,
+            errors: r.errors,
+            total_ms: r.total_ms,
+        })
+        .collect();
+    respond(
+        StatusCode::OK,
+        &Stats {
+            from: utc_date(first),
+            to: utc_date(today),
+            rows,
+        },
+    )
+}
+
 /// A response body as a JSON value (every type here serialises infallibly).
 fn to_json<T: Serialize>(v: &T) -> serde_json::Value {
     serde_json::to_value(v).unwrap_or(serde_json::Value::Null)
@@ -1431,6 +1542,11 @@ mod tests {
                 Some(ApiRoute::Releases { name: name(), action })
             );
         }
+        assert_eq!(
+            m(Method::GET, "/api/sites/demo/stats"),
+            Some(ApiRoute::Stats { name: name() })
+        );
+        assert_eq!(m(Method::POST, "/api/sites/demo/stats"), None);
         assert_eq!(m(Method::GET, "/api/sites/demo/promote"), None);
         assert_eq!(m(Method::DELETE, "/api/sites/demo/releases/7"), None);
         assert_eq!(m(Method::GET, "/api/nope"), None);

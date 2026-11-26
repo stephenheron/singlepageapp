@@ -6,7 +6,7 @@ owner. The code is `crates/server/src/storage/` (`mod.rs` opens files,
 
 | File | Tables | Owner | Reached by |
 | --- | --- | --- | --- |
-| `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` (last 1000 lines) | Platform | The management API, the domain index, the apex page, log appends |
+| `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` (last 1000 lines), `stats` (hourly page-load and function-call counters, 90 days) | Platform | The management API, the domain index, the apex page, log appends, the stats flush |
 | `kv.sqlite` | `kv` (key, value, class, `updated_at`), `usage` (quota counters, one row per pool) | Site, through the platform | `/__kv`, `/__me/kv`, `ctx.kv` |
 | `app.sqlite` (not built yet) | Whatever the site creates | Site | `ctx.sql` |
 
@@ -37,14 +37,61 @@ Every file is stamped with an `application_id` naming its role (`SPst` for
   stamped in one transaction, so a crash leaves either an empty file or the
   whole schema;
 - a file with the expected stamp and version is used;
-- anything else (another file's role, a newer or older version, an unstamped
-  database such as the old single-file `db.sqlite` copied into place) is
-  refused with `StorageError::Schema` naming the path and the problem. The
-  file is not modified. Requests that need it fail with 500 and the error is
-  logged; other sites are unaffected.
+- a file with the expected stamp and an earlier version is upgraded: each
+  missing step runs, in order, in one transaction together with its
+  `user_version` bump, so a crash leaves the file at a whole version and the
+  next open carries on;
+- a file at a later version the schema lists in `also_reads` is used as it
+  is (see below);
+- anything else (another file's role, a newer version, an older one with no
+  upgrade step, an unstamped database such as the old single-file
+  `db.sqlite` copied into place) is refused with `StorageError::Schema`
+  naming the path and the problem. The file is not modified. Requests that
+  need it fail with 500 and the error is logged; other sites are unaffected.
 
-There are no migrations yet. When a schema changes, the version goes up and
-an upgrade step for the previous version is added to the open path.
+Upgrading is lazy, like opening: each site (and each preview, which has its
+own `site.sqlite`) is upgraded on its first use after a deploy.
+
+| File | Version | Step from the previous version |
+| --- | --- | --- |
+| `site.sqlite` | 2 | 1 → 2 adds `stats` |
+| `kv.sqlite` | 2 | none (a version-1 file is refused) |
+
+### Changing a schema
+
+`Schema` (`storage/mod.rs`) holds the whole current `ddl` for new files and
+one `Upgrade { from, ddl }` per earlier version. A schema change bumps
+`version`, adds the new table or column to `ddl`, and adds the step; the
+storage tests check that an upgraded file ends up with the same schema as a
+new one.
+
+An image from before the change refuses upgraded files, so rolling back over
+it would break every site visited in between. A change therefore ships in two
+deploys: first a server that lists the new version in `also_reads` (it uses
+such files without upgrading or touching what's new), then the server that
+upgrades. Rolling back from the second to the first is safe. This only works
+for additive changes (a new table, a new nullable column) that the older
+server can ignore. Back up the files before the second deploy (below).
+
+### `stats`
+
+```sql
+CREATE TABLE stats (
+    hour     INTEGER NOT NULL,   -- hours since 1970-01-01T00:00Z
+    kind     TEXT NOT NULL CHECK (kind IN ('page', 'fn', 'cron')),
+    name     TEXT NOT NULL,      -- index.html, server/api/x.js
+    calls    INTEGER NOT NULL,
+    errors   INTEGER NOT NULL,   -- function calls answered 5xx
+    total_ms INTEGER NOT NULL,   -- function wall time
+    PRIMARY KEY (hour, kind, name)
+) STRICT, WITHOUT ROWID;
+```
+
+Rows exist only for hours with traffic. `strftime('%Y-%m-%dT%H:00Z', hour *
+3600, 'unixepoch')` formats an hour, and works in the operator's shell. Each
+kind has at most 500 names per hour; further names add to the row `(other)`.
+`'cron'` is allowed but not written yet. What is counted, and why, is in
+`docs/analytics.md`.
 
 Tables are `STRICT`, and `kv.class` has a `CHECK` constraint, so a value read
 back always has the declared type.
@@ -54,7 +101,7 @@ back always has the declared type.
 | Pragma | `site.sqlite` | `kv.sqlite` | Why |
 | --- | --- | --- | --- |
 | `journal_mode` | `WAL` | `WAL` | Readers (a backup, the operator's `sqlite3` shell) never block the server, and the server never blocks them. Persists in the file. |
-| `synchronous` | `NORMAL`, `FULL` for meta writes | `FULL` | KV is the user's data: every commit is on disk before the write returns. Logs are frequent and expendable: in WAL mode `NORMAL` can lose the last commits on power loss but never corrupts the file. A meta write (rotated key, removed domain) switches the connection to `FULL` for its own commit, so it can't come back after a power loss. |
+| `synchronous` | `NORMAL`, `FULL` for meta writes | `FULL` | KV is the user's data: every commit is on disk before the write returns. Logs and stats are frequent and expendable: in WAL mode `NORMAL` can lose the last commits on power loss but never corrupts the file. A meta write (rotated key, removed domain) switches the connection to `FULL` for its own commit, so it can't come back after a power loss. |
 | `busy_timeout` | 5 s | 5 s | Another process holding a lock (a backup) delays a statement instead of failing it. |
 
 ## Transactions
@@ -70,6 +117,13 @@ transaction inside a single file:
 - **KV delete.** One `DELETE ... RETURNING class` (its trigger adjusts
   `usage`).
 - **Log append.** The insert and the trim to 1000 rows in one transaction.
+- **Stats flush.** Every 10 s (and on shutdown, and before the stats API
+  reads), one transaction per site with pending counts: an upsert per
+  (hour, kind, name), the 500-name check, and the delete of rows older than
+  90 days. Requests only touch an in-memory map, so a crash loses at most the
+  last 10 s of counts. A site whose file can't be opened loses its pending
+  counts, with a line in the server log.
+- **Schema upgrade.** One transaction per step, with its version bump.
 - **Meta write.** One upsert.
 - **Site creation.** Writes `public/index.html`, creates both files, then
   stores the deploy-key hash. A crash before the hash is stored leaves a site
@@ -92,7 +146,10 @@ split doesn't stop someone filling the site pool.) Each visitor is also capped o
 (`SINGLEPAGE_MAX_USER_KV_KEYS`, `SINGLEPAGE_MAX_USER_KV_BYTES`), counted
 from that user's rows at write time. Identities are free to mint, so these
 caps bound how much one id can hold, not how much one person can. It does not count file size, which also includes indexes, free pages
-and the WAL. `logs` is bounded by row count (1000), not bytes. Neither file
+and the WAL. `logs` is bounded by row count (1000), not bytes; `stats` by
+names, hours and retention (at most about 2.2 M rows, ~100 MB, for a site
+with 500 pages and 500 functions all hit every hour; around 1 MB for a
+ten-page site). Neither file
 has a hard size cap; `app.sqlite` will (below).
 
 ## Backups

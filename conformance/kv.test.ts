@@ -411,7 +411,7 @@ describe("quotas", () => {
     const site = new Database(q.sitePath(s.name, "data", "site.sqlite"), { readonly: true });
     try {
       const tables = site.query("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
-      expect(tables).toEqual([{ name: "logs" }, { name: "meta" }]);
+      expect(tables).toEqual([{ name: "logs" }, { name: "meta" }, { name: "stats" }]);
     } finally {
       site.close();
     }

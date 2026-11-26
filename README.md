@@ -9,7 +9,7 @@ live reload — all from one process, with zero per-site DNS or config.
 <site>.<BASE_DOMAIN>  ->  sites/<site>/public/   (static files)
                           sites/<site>/server/   (server functions, /__fn/*)
                           sites/<site>/cron/      (scheduled jobs)
-                          sites/<site>/data/      (site.sqlite: meta + logs; kv.sqlite: KV)
+                          sites/<site>/data/      (site.sqlite: meta + logs + stats; kv.sqlite: KV)
 ```
 
 Locally, browsers resolve `*.localhost` to `127.0.0.1` automatically (RFC 6761),
@@ -87,6 +87,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | `singlepage preview url [--rotate]` | Print the preview's private link; `--rotate` issues a new one, so earlier links and cookies stop working. |
 | `singlepage preview reset [--from-live]` | Empty the preview (files, KV, logs); `--from-live` makes it a copy of live's code and KV. |
 | `singlepage preview delete` | Remove the preview. |
+| `singlepage stats [--days N] [--hourly] [--json]` | Page loads per page and calls, errors (5xx) and average time per server function, summed over the last N UTC days (default 30, at most 90; deploy key). `--hourly` prints one line per hour instead (loads, calls, errors) in the local time zone, for the last N × 24 hours (default 24). `--json` prints the server's response as it is. See [Stats](#stats). |
 | `singlepage rotate-key` | Issue a new deploy key for the site and save it to the credentials file; the old one stops working. Also how a checkout without the credentials file gets a key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
 | `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, cron schedules, and custom domains. Local files stay; the project is unlinked from the site (`site` and `url` are removed from `singlepage.json`, keeping `endpoint`, `cron` and the rest, and the deploy key from the credentials file), so `init` then creates a new site for it. A site that is already gone on the server is unlinked the same way. |
@@ -99,7 +100,8 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 `singlepage --help` lists the commands and `singlepage <command> --help`
 describes one. Admin commands take the admin token from the credentials file,
 else from `SINGLEPAGE_APP_TOKEN` in the environment; `watch` takes the deploy
-key from the credentials file, else `SINGLEPAGE_DEPLOY_KEY`. Only `init` saves
+key (as do `promote`, `rollback`, `releases`, `preview` and `stats`) from the
+credentials file, else `SINGLEPAGE_DEPLOY_KEY`. Only `init` saves
 the admin token; `rotate-key` and `delete` change nothing but the deploy key.
 The CLI never reads its tokens from `.env` (that file holds the site's own
 secrets). Errors go to stderr; the exit code is 0 on success, 1 when a command
@@ -446,6 +448,33 @@ don't create releases; the release list reports them as `liveDirty`, and
 `POST /api/sites/<name>/releases` records live as it is. Implemented in
 `preview.rs` and `releases.rs`; the design is in `docs/preview-slots.md`.
 
+### Stats
+
+The server counts, per site and per hour (UTC):
+
+- **page loads**: GETs of an HTML page under `public/` answered 200 or 304
+  (a revalidated page was still shown), named by the file
+  (`index.html`, `about/index.html`). HEAD, redirects, 404s and other files
+  (CSS, images, scripts) aren't counted.
+- **function calls**: requests to `/__fn/...` whose module exists, named by
+  its path (`server/api/checkout.js`), with how many failed (answered 5xx: a
+  throw, a timeout, an invalid response, or a 5xx the handler returned) and
+  their total wall time (waiting for a sandbox, the run and its outbound
+  fetches). A 404 for a missing module and a rate-limited 429 aren't calls.
+
+Page loads mean **pages served, bots and crawlers included**: counting
+happens on the server, which can't tell a person from a crawler, and nothing
+about the visitor (no cookie, IP or user agent) is recorded. The preview's
+traffic isn't counted. Names that don't exist are never counted, and an hour
+keeps at most 500 names per kind (more go to one `(other)` row). Rows are kept
+for 90 days.
+
+Counts are kept in memory and written to the site's `site.sqlite` every 10
+seconds, on shutdown, and before the stats API answers; a crash loses at most
+the last 10 seconds. Read them with `singlepage stats` or
+`GET /api/sites/<name>/stats`. Implemented in `stats.rs`; the design is in
+`docs/analytics.md`.
+
 ### Deploy keys & isolation
 
 Two secret types, strictly scoped:
@@ -453,8 +482,8 @@ Two secret types, strictly scoped:
 - **Admin token** (`SINGLEPAGE_APP_TOKEN`) — site creation (`POST /api/sites`),
   site deletion, and deploy-key rotation only. It **cannot** write files.
 - **Per-site deploy key** — file uploads/deletes for one site
-  (`PUT/DELETE /api/sites/<name>/files`), its preview, promote, rollback and
-  releases. Site A's key can't touch site B. Only
+  (`PUT/DELETE /api/sites/<name>/files`), its preview, promote, rollback,
+  releases and stats. Site A's key can't touch site B. Only
   the SHA-256 hash is stored server-side; the raw key is shown once on issue.
 
 ## API & configuration reference
@@ -481,6 +510,7 @@ Two secret types, strictly scoped:
 | `GET /api/sites/<name>/releases` | deploy key | `{ current, liveDirty, releases }`, newest first. |
 | `POST /api/sites/<name>/releases` | deploy key | `{ message?, git? }`: record live as it is (201). |
 | `GET /api/sites/<name>/releases/<id>` | deploy key | One release's manifest (`files`: path → `{ sha256, size }`). |
+| `GET /api/sites/<name>/stats[?days=30&by=day]` | deploy key | Page loads and function calls ([Stats](#stats)) for the last `days` UTC days, today included (1–90, default 30): `{ from, to, rows }`, `from`/`to` being the window's first and last day. Each row is `{ day, kind, name, calls, errors, total_ms }` (`kind` is `page` or `fn`; pages have `errors` and `total_ms` 0), summed per UTC day; with `by=hour`, one row per hour as stored, with `hour` (`2026-11-26T14:00Z`) in place of `day`. Average time is `total_ms / calls`. |
 
 All auth is `Authorization: Bearer <token>` (the scheme is case-insensitive).
 Upload paths are allow-listed and guarded against traversal.
@@ -679,10 +709,14 @@ ship with `kamal accessory reboot caddy`, not `kamal deploy`.
 
 Data: everything a site has lives under `sites/<site>/` on the
 `single_page_sites` volume, its state in two SQLite files in WAL mode,
-`data/site.sqlite` (deploy-key hash, custom domains, logs) and `data/kv.sqlite`
-(KV). Back them up with `sqlite3 <file> ".backup <copy>"` (or `VACUUM INTO`)
-while the server runs, not with a plain file copy. The server refuses a
-database file whose schema version it doesn't know rather than reading it.
+`data/site.sqlite` (deploy-key hash, custom domains, logs, stats) and
+`data/kv.sqlite` (KV). Back them up with `sqlite3 <file> ".backup <copy>"` (or
+`VACUUM INTO`) while the server runs, not with a plain file copy. A file at an
+earlier schema version is upgraded in place the first time the server opens it
+(each step in one transaction); one whose version it doesn't know is refused
+rather than read. An image from before an upgrade refuses the upgraded files,
+so a schema change ships after a server that already accepts the new version,
+and a rollback must not go further back than that (`docs/storage.md`).
 `docs/storage.md` has the layout, pragmas and transaction rules.
 
 ---

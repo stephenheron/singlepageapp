@@ -573,3 +573,44 @@ fn watch_deploys_to_the_preview_then_promote_and_rollback_move_live() {
     assert_eq!(r.code, Some(1), "{r:?}");
     assert!(r.stderr.contains("no preview to promote"), "{r:?}");
 }
+
+#[test]
+fn stats_shows_what_the_server_counted() {
+    let server = Server::start();
+    let p = Project::new("stats");
+    p.init(&server);
+    let site = p.name.clone();
+    let key = p.creds()["deployKey"].as_str().expect("deploy key").to_owned();
+    let put = server.api(
+        "PUT",
+        &format!("/api/sites/{site}/files?path=server%2Fhi.js"),
+        &key,
+        b"export default () => 'hi';",
+    );
+    assert_eq!(put.map(|r| r.0), Some(200));
+    for _ in 0..3 {
+        assert_eq!(server.get(&site, "/").map(|r| r.0), Some(200));
+    }
+    assert_eq!(server.get(&site, "/__fn/hi").map(|r| r.0), Some(200));
+
+    let r = p.run(&["stats"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(lines[0], "Last 30 days (UTC)", "{r:?}");
+    assert!(lines.iter().any(|l| l.starts_with("  index.html") && l.ends_with(" 3")), "{r:?}");
+    assert!(lines.iter().any(|l| l.starts_with("  server/hi.js") && l.contains(" 1  0 ")), "{r:?}");
+
+    let r = p.run(&["stats", "--json", "--days", "1"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).expect("json");
+    assert_eq!(v["from"], v["to"]);
+    assert_eq!(v["rows"].as_array().map(Vec::len), Some(2), "{v}");
+
+    let r = p.run(&["stats", "--hourly"], "", &[("TZ", "UTC")]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(lines[0], "Last 24 hours (UTC)", "{r:?}");
+    assert_eq!(lines.len(), 3 + 24, "{r:?}");
+    let last: Vec<&str> = lines[lines.len() - 1].split_whitespace().collect();
+    assert_eq!(last[2..], ["3", "1", "0"], "{r:?}");
+}

@@ -1,6 +1,6 @@
 //! The `singlepage` CLI: create a site, live-sync a project directory to its
-//! preview, promote and roll back releases, and manage its deploy key and
-//! custom domains.
+//! preview, promote and roll back releases, read its traffic stats, and
+//! manage its deploy key and custom domains.
 
 pub mod commands;
 pub mod docs;
@@ -8,6 +8,7 @@ pub mod domain;
 pub mod http;
 pub mod project;
 pub mod releases;
+pub mod stats;
 pub mod sync;
 pub mod ui;
 pub mod watch;
@@ -94,6 +95,22 @@ pub enum Command {
     /// The site's private preview.
     #[command(subcommand)]
     Preview(PreviewCommand),
+    /// Page loads and function calls (with errors and average time).
+    ///
+    /// Counted by the server per hour, kept for 90 days. Page loads are
+    /// pages served, bots and crawlers included; the preview isn't counted.
+    Stats {
+        /// How many days back, today included (1 to 90; default 30, or 1
+        /// with --hourly).
+        #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=i64::from(stats::MAX_DAYS)))]
+        days: Option<u32>,
+        /// One line per hour, in the local time zone.
+        #[arg(long)]
+        hourly: bool,
+        /// Print the server's JSON response as it is.
+        #[arg(long)]
+        json: bool,
+    },
     /// Issue a new deploy key for the site; the old one stops working.
     RotateKey,
     /// Re-render the agent guide (SKILL.md and the AGENTS.md block).
@@ -196,6 +213,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Diff { from, to } => releases::diff_releases(from, to).await,
         Command::Release { message } => releases::release(message).await,
         Command::Preview(cmd) => releases::preview(cmd).await,
+        Command::Stats { days, hourly, json } => stats::stats(days, hourly, json).await,
         Command::RotateKey => commands::rotate_key().await,
         Command::RegenDocs => commands::regen_docs(),
         Command::Delete => commands::delete().await,

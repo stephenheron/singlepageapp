@@ -1,5 +1,5 @@
-//! Storage against real SQLite files: the two-file layout, schema stamps,
-//! quota accounting, events, logs.
+//! Storage against real SQLite files: the two-file layout, schema stamps and
+//! upgrades, quota accounting, events, logs, stats.
 
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 use rusqlite::Connection;
 use singlepage_server::config::KvQuota;
 use singlepage_server::events::{KvChange, LogEntry, StorageEvents};
-use singlepage_server::storage::{ClientWrite, KvClass, Storage, StorageError};
+use singlepage_server::stats::{By, Counts, HOUR_MS, Kind, Stats, StatsRow, Tally};
+use singlepage_server::storage::{ClientWrite, KvClass, Storage, StorageError, now_ms};
 
 const DEFAULT_QUOTA: KvQuota = KvQuota {
     bytes: 5 * 1024 * 1024,
@@ -113,9 +114,9 @@ fn a_new_site_gets_two_stamped_databases() {
     st.open_site("s").expect("open");
 
     let (site_db, kv_db) = (site_db(dir.path(), "s"), kv_db(dir.path(), "s"));
-    assert_eq!(tables(&site_db), ["logs", "meta"]);
+    assert_eq!(tables(&site_db), ["logs", "meta", "stats"]);
     assert_eq!(tables(&kv_db), ["kv", "usage"]);
-    for (db, id, version) in [(&site_db, 0x5350_7374, 1), (&kv_db, 0x5350_6b76, 2)] {
+    for (db, id, version) in [(&site_db, 0x5350_7374, 2), (&kv_db, 0x5350_6b76, 2)] {
         assert_eq!(pragma(db, "application_id"), id, "{}", db.display());
         assert_eq!(pragma(db, "user_version"), version, "{}", db.display());
         let c = Connection::open(db).expect("open");
@@ -285,6 +286,119 @@ fn refuses_files_it_does_not_know() {
     seed("kv.sqlite", "");
     assert_eq!(st.kv_get("v", "k").expect("get"), None);
     assert_eq!(pragma(&data.join("kv.sqlite"), "user_version"), 2);
+}
+
+/// `site.sqlite` as version 1 created it (frozen: never change this).
+const SITE_DB_V1: &str = "CREATE TABLE meta (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL
+          ) STRICT;
+          CREATE TABLE logs (
+              id INTEGER PRIMARY KEY,
+              ts INTEGER NOT NULL,
+              source TEXT NOT NULL,
+              level TEXT NOT NULL,
+              message TEXT NOT NULL
+          ) STRICT;
+          PRAGMA application_id = 0x53507374;
+          PRAGMA user_version = 1;";
+
+/// Every table and index, as `(name, sql)` with whitespace collapsed.
+fn schema_of(db: &Path) -> Vec<(String, String)> {
+    let c = Connection::open(db).expect("open");
+    let mut stmt = c
+        .prepare("SELECT name, COALESCE(sql, '') FROM sqlite_schema ORDER BY name")
+        .expect("prepare");
+    stmt.query_map([], |r| Ok((r.get(0)?, r.get::<_, String>(1)?)))
+        .expect("query")
+        .map(|r| {
+            let (name, sql) = r.expect("row");
+            (name, sql.split_whitespace().collect::<Vec<_>>().join(" "))
+        })
+        .collect()
+}
+
+#[test]
+fn upgrades_a_version_1_site_db_in_place() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = site(dir.path(), "old").join("data");
+    std::fs::create_dir(&data).expect("mkdir");
+    let db = data.join("site.sqlite");
+    Connection::open(&db)
+        .expect("open")
+        .execute_batch(&format!(
+            "{SITE_DB_V1}
+             INSERT INTO meta VALUES ('deploy_key_hash', 'abc');
+             INSERT INTO logs (ts, source, level, message) VALUES (1, 'server/f.js', 'log', 'kept');"
+        ))
+        .expect("seed");
+
+    let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
+    assert_eq!(
+        st.meta_get("old", "deploy_key_hash").expect("meta").as_deref(),
+        Some("abc")
+    );
+    st.append_log("old", "cron", "log", "new").expect("log");
+    st.add_stats("old", &[tally(now_ms() / HOUR_MS, Kind::Page, "index.html", 1)])
+        .expect("stats");
+    assert_eq!(pragma(&db, "user_version"), 2);
+    assert_eq!(pragma(&db, "application_id"), 0x5350_7374);
+    let c = Connection::open(&db).expect("open");
+    let logs: Vec<String> = c
+        .prepare("SELECT message FROM logs ORDER BY id")
+        .expect("prepare")
+        .query_map([], |r| r.get(0))
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect();
+    assert_eq!(logs, ["kept", "new"]);
+
+    // The upgraded file has exactly the schema of a new one.
+    site(dir.path(), "new");
+    st.open_site("new").expect("open");
+    assert_eq!(schema_of(&db), schema_of(&site_db(dir.path(), "new")));
+}
+
+#[test]
+fn refuses_site_dbs_it_has_no_steps_for_and_leaves_them_untouched() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = site(dir.path(), "v").join("data");
+    std::fs::create_dir(&data).expect("mkdir");
+    let db = data.join("site.sqlite");
+    let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
+    for (seed, problem, id, version) in [
+        (
+            "PRAGMA application_id = 0x53507374; PRAGMA user_version = 3; CREATE TABLE meta (k);",
+            "schema version 3; this server reads version 2",
+            0x5350_7374,
+            3,
+        ),
+        (
+            "PRAGMA application_id = 0x53507374; PRAGMA user_version = -1; CREATE TABLE meta (k);",
+            "schema version -1; this server reads version 2",
+            0x5350_7374,
+            -1,
+        ),
+        (
+            // The kv file in the site file's place, at a version site.sqlite
+            // could upgrade from.
+            "PRAGMA application_id = 0x53506b76; PRAGMA user_version = 1; CREATE TABLE kv (k);",
+            "not a singlepage site.sqlite file (application_id 0x53506b76)",
+            0x5350_6b76,
+            1,
+        ),
+    ] {
+        let _ = std::fs::remove_file(&db);
+        Connection::open(&db).expect("open").execute_batch(seed).expect("seed");
+        st.close_site("v");
+        match st.meta_get("v", "k") {
+            Err(StorageError::Schema { problem: p, .. }) => assert_eq!(p, problem),
+            other => panic!("expected a schema error, got {other:?}"),
+        }
+        assert_eq!(pragma(&db, "application_id"), id);
+        assert_eq!(pragma(&db, "user_version"), version);
+        assert_eq!(tables(&db), [if id == 0x5350_7374 { "meta" } else { "kv" }]);
+    }
 }
 
 #[test]
@@ -606,41 +720,185 @@ fn each_visitor_has_a_byte_cap() {
         .expect("site key");
 }
 
+fn tally(hour: i64, kind: Kind, name: &str, calls: i64) -> Tally {
+    Tally {
+        hour,
+        kind,
+        name: name.to_owned(),
+        counts: Counts {
+            calls,
+            errors: 0,
+            total_ms: 0,
+        },
+    }
+}
+
+/// `(period, kind, name, calls, errors, total_ms)` of each row.
+fn stat_rows(st: &Storage, site: &str, from_hour: i64, by: By) -> Vec<(String, String, String, i64, i64, i64)> {
+    st.stats(site, from_hour, by)
+        .expect("stats")
+        .into_iter()
+        .map(|StatsRow { period, kind, name, calls, errors, total_ms }| {
+            (period, kind, name, calls, errors, total_ms)
+        })
+        .collect()
+}
+
 #[test]
-fn uses_a_version_2_site_db_without_changing_it() {
+fn stats_add_up_per_hour_and_sum_per_day() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let data = site(dir.path(), "next").join("data");
-    std::fs::create_dir(&data).expect("mkdir");
-    let db = data.join("site.sqlite");
+    site(dir.path(), "s");
+    let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
+    // 14:00 UTC yesterday, recent enough to be kept.
+    let day = now_ms() / HOUR_MS / 24 - 1;
+    let h = day * 24 + 14;
+    let fn_call = |hour, calls, errors, total_ms| Tally {
+        hour,
+        kind: Kind::Fn,
+        name: "server/api/x.js".into(),
+        counts: Counts { calls, errors, total_ms },
+    };
+    st.add_stats("s", &[tally(h, Kind::Page, "index.html", 3), fn_call(h, 2, 1, 50)])
+        .expect("add");
+    st.add_stats(
+        "s",
+        &[
+            tally(h, Kind::Page, "index.html", 2),
+            tally(h + 1, Kind::Page, "index.html", 4),
+            fn_call(h + 9, 1, 0, 7),
+            // The next day.
+            tally(h + 10, Kind::Page, "index.html", 1),
+        ],
+    )
+    .expect("add");
+
+    let date = |d: i64| {
+        let c = Connection::open_in_memory().expect("mem");
+        c.query_row("SELECT strftime('%Y-%m-%d', ? * 86400, 'unixepoch')", [d], |r| r.get::<_, String>(0))
+            .expect("date")
+    };
+    let (d0, d1) = (date(day), date(day + 1));
+    let hourly = stat_rows(&st, "s", h, By::Hour);
+    let at = |hour: i64| format!("{}T{:02}:00Z", date(hour / 24), hour % 24);
+    assert_eq!(
+        hourly,
+        [
+            (at(h), "fn".into(), "server/api/x.js".into(), 2, 1, 50),
+            (at(h), "page".into(), "index.html".into(), 5, 0, 0),
+            (at(h + 1), "page".into(), "index.html".into(), 4, 0, 0),
+            (at(h + 9), "fn".into(), "server/api/x.js".into(), 1, 0, 7),
+            (at(h + 10), "page".into(), "index.html".into(), 1, 0, 0),
+        ]
+    );
+    assert!(at(h).ends_with("T14:00Z"), "{}", at(h));
+    assert_eq!(
+        stat_rows(&st, "s", h, By::Day),
+        [
+            (d0.clone(), "fn".into(), "server/api/x.js".into(), 3, 1, 57),
+            (d0.clone(), "page".into(), "index.html".into(), 9, 0, 0),
+            (d1, "page".into(), "index.html".into(), 1, 0, 0),
+        ]
+    );
+    // The window starts at `from_hour`.
+    assert_eq!(stat_rows(&st, "s", h + 2, By::Hour).len(), 2);
+    // Day sums equal the hourly rows.
+    let total = |rows: Vec<(String, String, String, i64, i64, i64)>| {
+        rows.iter().fold((0, 0, 0), |(c, e, t), r| (c + r.3, e + r.4, t + r.5))
+    };
+    assert_eq!(total(stat_rows(&st, "s", 0, By::Day)), total(stat_rows(&st, "s", 0, By::Hour)));
+}
+
+#[test]
+fn stats_cap_names_per_hour_and_drop_old_rows() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    site(dir.path(), "s");
+    let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
+    let now = now_ms() / HOUR_MS;
+    let pages: Vec<Tally> = (0..500)
+        .map(|i| tally(now, Kind::Page, &format!("p{i}.html"), 1))
+        .collect();
+    st.add_stats("s", &pages).expect("add");
+    // Names past the cap go to (other); names that have a row keep adding to
+    // it; functions have their own 500.
+    st.add_stats(
+        "s",
+        &[
+            tally(now, Kind::Page, "late.html", 2),
+            tally(now, Kind::Page, "later.html", 3),
+            tally(now, Kind::Page, "p7.html", 1),
+            tally(now, Kind::Fn, "server/f.js", 1),
+            tally(now - 1, Kind::Page, "late.html", 1),
+        ],
+    )
+    .expect("add");
+    let rows = stat_rows(&st, "s", 0, By::Hour);
+    let find = |hour: i64, kind: &str, name: &str| {
+        rows.iter()
+            .find(|r| r.0.ends_with(&format!("T{:02}:00Z", hour % 24)) && r.1 == kind && r.2 == name)
+            .map(|r| r.3)
+    };
+    assert_eq!(rows.iter().filter(|r| r.1 == "page" && r.0.ends_with(&format!("T{:02}:00Z", now % 24))).count(), 501);
+    assert_eq!(find(now, "page", "(other)"), Some(5));
+    assert_eq!(find(now, "page", "late.html"), None);
+    assert_eq!(find(now, "page", "p7.html"), Some(2));
+    assert_eq!(find(now, "fn", "server/f.js"), Some(1));
+    assert_eq!(find(now - 1, "page", "late.html"), Some(1));
+
+    // Rows older than 90 days go with the next write.
+    let db = site_db(dir.path(), "s");
+    let old = now - 90 * 24 - 1;
     Connection::open(&db)
         .expect("open")
-        .execute_batch(
-            "CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL) STRICT;
-             CREATE TABLE logs (id INTEGER PRIMARY KEY, ts INTEGER NOT NULL, source TEXT NOT NULL,
-                                level TEXT NOT NULL, message TEXT NOT NULL) STRICT;
-             CREATE TABLE stats (hour INTEGER NOT NULL, kind TEXT NOT NULL, name TEXT NOT NULL,
-                                 calls INTEGER NOT NULL, errors INTEGER NOT NULL, total_ms INTEGER NOT NULL,
-                                 PRIMARY KEY (hour, kind, name)) STRICT, WITHOUT ROWID;
-             INSERT INTO stats VALUES (1, 'page', 'index.html', 3, 0, 0);
-             PRAGMA application_id = 0x53507374;
-             PRAGMA user_version = 2;",
+        .execute(
+            "INSERT INTO stats VALUES (?1, 'page', 'old.html', 1, 0, 0), (?2, 'page', 'kept.html', 1, 0, 0)",
+            [old, old + 2],
         )
         .expect("seed");
+    st.add_stats("s", &[tally(now, Kind::Page, "index.html", 1)]).expect("add");
+    let c = Connection::open(&db).expect("open");
+    let names: Vec<String> = c
+        .prepare("SELECT name FROM stats WHERE hour < ? ORDER BY hour")
+        .expect("prepare")
+        .query_map([now - 1], |r| r.get(0))
+        .expect("query")
+        .map(|r| r.expect("row"))
+        .collect();
+    assert_eq!(names, ["kept.html"]);
+}
+
+#[test]
+fn a_flush_credits_the_hour_a_request_was_recorded_in() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    site(dir.path(), "s");
     let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
-    st.meta_set("next", "deployed_at", "5").expect("meta");
-    st.append_log("next", "cron", "log", "hi").expect("log");
-    assert_eq!(pragma(&db, "user_version"), 2);
-    assert_eq!(tables(&db), ["logs", "meta", "stats"]);
-    let calls: i64 = Connection::open(&db)
-        .expect("open")
-        .query_row("SELECT calls FROM stats", [], |r| r.get(0))
-        .expect("row");
-    assert_eq!(calls, 3);
-    // A new file is still version 1; version 3 is still refused.
-    site(dir.path(), "new");
-    st.open_site("new").expect("open");
-    assert_eq!(pragma(&site_db(dir.path(), "new"), "user_version"), 1);
-    Connection::open(&db).expect("open").execute_batch("PRAGMA user_version = 3;").expect("bump");
-    st.close_site("next");
-    assert!(matches!(st.meta_get("next", "deployed_at"), Err(StorageError::Schema { .. })));
+    let stats = Stats::new();
+    // Recorded a millisecond before an hour ends; flushed (now) after it.
+    let hour = now_ms() / HOUR_MS - 1;
+    let before = (hour + 1) * HOUR_MS - 1;
+    let ms = std::time::Duration::from_millis;
+    stats.record_at(before, "s", Kind::Fn, "server/f.js", ms(30), true);
+    stats.record_at(before + 1, "s", Kind::Fn, "server/f.js", ms(20), false);
+    stats.record_at(before, "preview--s", Kind::Page, "index.html", ms(0), false);
+    // A site that is gone has its counts dropped, without affecting others.
+    stats.record_at(before, "ghost", Kind::Page, "index.html", ms(0), false);
+    stats.flush(&st);
+
+    let rows = stat_rows(&st, "s", 0, By::Hour);
+    assert_eq!(rows.len(), 2, "{rows:?}");
+    assert_eq!((rows[0].3, rows[0].4, rows[0].5), (1, 1, 30));
+    assert_eq!((rows[1].3, rows[1].4, rows[1].5), (1, 0, 20));
+    assert!(rows[0].0 < rows[1].0, "{rows:?}");
+    assert!(!dir.path().join("ghost").exists());
+    assert!(!dir.path().join("s/preview").exists());
+
+    // Flushing again writes nothing more; flushing one site leaves the rest.
+    stats.flush(&st);
+    stats.record_at(before, "s", Kind::Page, "index.html", ms(0), false);
+    site(dir.path(), "t");
+    stats.record_at(before, "t", Kind::Page, "index.html", ms(0), false);
+    stats.flush_site(&st, "s");
+    assert_eq!(stat_rows(&st, "s", 0, By::Hour).len(), 3);
+    assert!(stat_rows(&st, "t", 0, By::Hour).is_empty());
+    stats.flush(&st);
+    assert_eq!(stat_rows(&st, "t", 0, By::Hour).len(), 1);
 }

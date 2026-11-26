@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage stats --json --days 7
+exit: 0
+stdout:
+  | {"from":"2026-10-28","to":"2026-11-26","rows":[{"day":"2026-11-25","kind":"fn","name":"server/api/checkout.js","calls":1000,"errors":10,"total_ms":140000},{"day":"2026-11-25","kind":"page","name":"index.html","calls":8000,"errors":0,"total_ms":0},{"day":"2026-11-26","kind":"fn","name":"server/api/checkout.js","calls":102,"errors":4,"total_ms":14280},{"day":"2026-11-26","kind":"fn","name":"server/api/search.js","calls":655,"errors":0,"total_ms":14410},{"day":"2026-11-26","kind":"page","name":"about/index.html","calls":960,"errors":0,"total_ms":0},{"day":"2026-11-26","kind":"page","name":"index.html","calls":412,"errors":0,"total_ms":0}]}
+stderr: (empty)
+requests:
+  GET /api/sites/demo/stats?days=7&by=day
+    authorization: Bearer env-key
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"demo"}

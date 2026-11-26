@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage stats
+exit: 1
+stdout: (empty)
+stderr:
+  | error: unauthorized: the server rejected the deploy key; run `singlepage rotate-key` for a new one
+requests:
+  GET /api/sites/demo/stats?days=30&by=day
+    authorization: Bearer old-key
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"demo"}

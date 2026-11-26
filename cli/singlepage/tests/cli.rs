@@ -1085,3 +1085,80 @@ fn watch_retries_a_failed_initial_upload() {
             .interrupt_after("  ↑ public/index.html")
     );
 }
+
+// --- stats --------------------------------------------------------------------------
+
+fn stats_rows() -> Value {
+    json!({
+        "from": "2026-10-28",
+        "to": "2026-11-26",
+        "rows": [
+            { "day": "2026-11-25", "kind": "fn", "name": "server/api/checkout.js", "calls": 1000, "errors": 10, "total_ms": 140000 },
+            { "day": "2026-11-25", "kind": "page", "name": "index.html", "calls": 8000, "errors": 0, "total_ms": 0 },
+            { "day": "2026-11-26", "kind": "fn", "name": "server/api/checkout.js", "calls": 102, "errors": 4, "total_ms": 14280 },
+            { "day": "2026-11-26", "kind": "fn", "name": "server/api/search.js", "calls": 655, "errors": 0, "total_ms": 14410 },
+            { "day": "2026-11-26", "kind": "page", "name": "about/index.html", "calls": 960, "errors": 0, "total_ms": 0 },
+            { "day": "2026-11-26", "kind": "page", "name": "index.html", "calls": 412, "errors": 0, "total_ms": 0 }
+        ]
+    })
+}
+
+#[test]
+fn stats_by_day() {
+    snap!(
+        cli(&["stats"])
+            .config("demo")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .route(Route::new("GET", "/api/sites/demo/stats?days=30&by=day", 200, stats_rows()))
+    );
+}
+
+#[test]
+fn stats_json() {
+    snap!(
+        cli(&["stats", "--json", "--days", "7"])
+            .config("demo")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .route(Route::new("GET", "/api/sites/demo/stats?days=7&by=day", 200, stats_rows()))
+    );
+}
+
+#[test]
+fn stats_nothing_yet() {
+    snap!(
+        cli(&["stats", "--days", "1"])
+            .config("demo")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .route(Route::new(
+                "GET",
+                "/api/sites/demo/stats?days=1&by=day",
+                200,
+                json!({ "from": "2026-11-26", "to": "2026-11-26", "rows": [] })
+            ))
+    );
+}
+
+#[test]
+fn stats_server_without_stats() {
+    snap!(
+        cli(&["stats"])
+            .config("demo")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .route(Route::prefix("GET", "/api/sites/demo/stats", 404, json!({ "error": "not found" })))
+    );
+}
+
+#[test]
+fn stats_wrong_key() {
+    snap!(
+        cli(&["stats"])
+            .config("demo")
+            .env("SINGLEPAGE_DEPLOY_KEY", "old-key")
+            .route(Route::prefix("GET", "/api/sites/demo/stats", 401, json!({ "error": "unauthorized" })))
+    );
+}
+
+#[test]
+fn stats_days_out_of_range() {
+    snap!(cli(&["stats", "--days", "91"]).config("demo"));
+}

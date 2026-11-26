@@ -35,6 +35,10 @@ clap = { version = "4.6.10", features = ["derive"] }
 anyhow = "1.0.105"
 # Checks `.env` before syncing it.
 dotenvy = "0.15.7"
+# `stats --hourly`: UTC hours shown in the local time zone (the system's, or
+# TZ), read from the system's zoneinfo (bundled only where there is none,
+# i.e. Windows). The server already uses jiff, for UTC only.
+jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
 
 [dev-dependencies]
 insta = "1.49.0"
