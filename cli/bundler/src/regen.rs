@@ -40,8 +40,9 @@ use rolldown::{
 };
 use rolldown_common::{ModuleInfo, ModuleType, NormalModule};
 use rolldown_plugin::{
-    HookNoopReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin,
-    PluginContext,
+    HookLoadArgs, HookLoadOutput, HookLoadReturn, HookNoopReturn, HookResolveIdArgs,
+    HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin, PluginContext,
+    SharedLoadPluginContext,
 };
 use serde_json::Value;
 
@@ -68,11 +69,13 @@ pub fn polyfill_names() -> Vec<&'static str> {
     POLYFILL_SOURCES.iter().map(|(n, _)| *n).collect()
 }
 
-/// Records every file a build parses (for the notices) and, for the
-/// polyfills, keeps Node built-ins external.
+/// Records every file a build parses (for the notices), for the polyfills
+/// keeps Node built-ins external, and for the runtime minifies the
+/// `*.lazy.js` sources it embeds as text.
 #[derive(Debug)]
 struct Prebuild {
     external_builtins: bool,
+    minify_lazy: bool,
     inputs: Arc<Mutex<Vec<PathBuf>>>,
 }
 
@@ -116,9 +119,64 @@ impl Plugin for Prebuild {
         Ok(())
     }
 
-    fn register_hook_usage(&self) -> HookUsage {
-        HookUsage::ResolveId | HookUsage::ModuleParsed
+    async fn load(&self, _ctx: SharedLoadPluginContext, args: &HookLoadArgs<'_>) -> HookLoadReturn {
+        if !self.minify_lazy || !args.id.ends_with(".lazy.js") {
+            return Ok(None);
+        }
+        let source = std::fs::read_to_string(args.id)?;
+        let code = minify_expression(&source).map_err(|e| anyhow::anyhow!("{}: {e}", args.id))?;
+        Ok(Some(HookLoadOutput {
+            code: code.into(),
+            module_type: Some(ModuleType::Text),
+            ..Default::default()
+        }))
     }
+
+    fn register_hook_usage(&self) -> HookUsage {
+        HookUsage::ResolveId | HookUsage::ModuleParsed | HookUsage::Load
+    }
+}
+
+/// A `*.lazy.js` source (one JavaScript expression, evaluated by the runtime
+/// with an indirect eval) minified like the rest of the runtime: comments and
+/// whitespace dropped, local names mangled, function and class names kept.
+fn minify_expression(source: &str) -> Result<String, String> {
+    use oxc_allocator::Allocator;
+    use oxc_codegen::{Codegen, CodegenOptions};
+    use oxc_minifier::{MangleOptions, MangleOptionsKeepNames, Minifier, MinifierOptions};
+    use oxc_parser::Parser;
+    use oxc_span::SourceType;
+
+    // As a module's default export, so the minifier keeps the expression.
+    const PREFIX: &str = "export default ";
+    let wrapped = format!("{PREFIX}{source}");
+    let allocator = Allocator::default();
+    let parsed = Parser::new(&allocator, &wrapped, SourceType::mjs()).parse();
+    if let Some(e) = parsed.diagnostics.first() {
+        return Err(format!("does not parse: {e}"));
+    }
+    let mut program = parsed.program;
+    let options = MinifierOptions {
+        mangle: Some(MangleOptions {
+            keep_names: MangleOptionsKeepNames {
+                function: true,
+                class: true,
+            },
+            ..Default::default()
+        }),
+        ..Default::default()
+    };
+    let ret = Minifier::new(options).minify(&allocator, &mut program);
+    let code = Codegen::new()
+        .with_options(CodegenOptions::minify())
+        .with_scoping(ret.scoping)
+        .with_private_member_mappings(ret.class_private_mappings)
+        .build(&program)
+        .code;
+    code.trim_end()
+        .strip_prefix(PREFIX.trim_end())
+        .map(|c| c.trim_start().strip_suffix(';').unwrap_or(c).to_owned())
+        .ok_or_else(|| format!("unexpected minifier output: {code:.80}"))
 }
 
 fn require_installed(dir: &Path, repo: &Path) -> Result<(), String> {
@@ -157,6 +215,7 @@ fn prebuild(
     let inputs = Arc::new(Mutex::new(Vec::new()));
     let plugin = Prebuild {
         external_builtins,
+        minify_lazy: !external_builtins,
         inputs: inputs.clone(),
     };
     let code = rt.block_on(crate::build::build(
@@ -470,4 +529,44 @@ fn license_text(dir: &Path) -> Option<String> {
     let section: Vec<&str> = lines.take_while(|l| !l.starts_with('#')).collect();
     let text = section.join("\n").trim().to_string();
     (!text.is_empty()).then(|| format!("(from the package's README)\n\n{text}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lazy_sources_minify_to_one_expression() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .join(RUNTIME_DIR);
+        let mut seen = 0;
+        for entry in std::fs::read_dir(&dir).expect("runtime dir") {
+            let path = entry.expect("entry").path();
+            if !path.to_string_lossy().ends_with(".lazy.js") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).expect("source");
+            let out =
+                minify_expression(&source).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+            assert!(
+                out.len() < source.len() * 2 / 3,
+                "{}: {} of {}",
+                path.display(),
+                out.len(),
+                source.len()
+            );
+            assert!(
+                !out.contains("//") || out.contains("://"),
+                "{}",
+                path.display()
+            );
+            seen += 1;
+        }
+        assert!(seen >= 3);
+        assert_eq!(
+            minify_expression("(() => { const longName = 1; return longName; })").as_deref(),
+            Ok("(()=>1)")
+        );
+    }
 }

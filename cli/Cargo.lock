@@ -3655,7 +3655,12 @@ name = "singlepage-bundler"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "oxc_allocator",
+ "oxc_codegen",
+ "oxc_minifier",
+ "oxc_parser",
  "oxc_resolver",
+ "oxc_span",
  "rolldown",
  "rolldown_common",
  "rolldown_error",
