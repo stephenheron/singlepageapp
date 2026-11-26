@@ -2,7 +2,9 @@
 //! A site's subdomain label must be slug-shaped ([`is_slug`]), the only names
 //! site creation ever produces; anything else is not a site host.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use axum::http::{HeaderValue, Method, StatusCode, header};
 use url::Url;
@@ -23,6 +25,66 @@ pub fn is_slug(name: &str) -> bool {
 /// here (see [`AppState::site_dir`]); callers pass slug-shaped names only.
 pub fn site_dir(sites_dir: &Path, key: &str) -> PathBuf {
     sites_dir.join(key)
+}
+
+/// The sites in `sites_dir`: its slug-shaped subdirectories, sorted.
+/// Symlinks, stray files and other names (such as an interrupted
+/// deletion's leftovers) are not sites. A missing or unreadable directory
+/// has none.
+pub fn list(sites_dir: &Path) -> Vec<String> {
+    let mut names: Vec<String> = std::fs::read_dir(sites_dir)
+        .map(|rd| {
+            rd.filter_map(Result::ok)
+                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|n| is_slug(n))
+                .collect()
+        })
+        .unwrap_or_default();
+    names.sort();
+    names
+}
+
+/// Prefix of a site directory being deleted. Never slug-shaped, so the
+/// directory stops being a site the moment it is renamed.
+const DELETING_PREFIX: &str = ".deleting-";
+
+/// Delete a site's directory (files and databases) as one step: rename it
+/// aside, then remove the renamed tree. A crash during the removal leaves a
+/// leftover that is no longer a site, rather than a site with some of its
+/// files or one of its databases gone; [`purge_deleted`] clears it at the
+/// next start. A missing directory is not an error.
+pub fn remove_site_dir(sites_dir: &Path, name: &str) -> io::Result<()> {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let aside = sites_dir.join(format!(
+        "{DELETING_PREFIX}{name}-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    match std::fs::rename(site_dir(sites_dir, name), &aside) {
+        Ok(()) => std::fs::remove_dir_all(&aside),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// Remove what interrupted deletions left in `sites_dir` (server start).
+pub fn purge_deleted(sites_dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(sites_dir) else {
+        return;
+    };
+    for entry in entries.filter_map(Result::ok) {
+        let deleting = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(DELETING_PREFIX));
+        if deleting
+            && entry.file_type().is_ok_and(|t| t.is_dir())
+            && let Err(e) = std::fs::remove_dir_all(entry.path())
+        {
+            eprintln!("[sites] removing {}: {e}", entry.path().display());
+        }
+    }
 }
 
 /// `host.split(":")[0]`.
@@ -158,6 +220,29 @@ mod tests {
             Some("shop".into())
         );
         assert_eq!(site_from_host(&s, Some("shop.localhost")), None);
+    }
+
+    #[test]
+    fn listing_and_deleting_sites() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        for d in ["b-site", "a", "Not_A_Slug", ".deleting-old-1-0/data"] {
+            std::fs::create_dir_all(root.join(d)).expect("mkdir");
+        }
+        std::fs::write(root.join("stray"), "").expect("write");
+        assert_eq!(list(root), ["a", "b-site"]);
+        assert!(list(&root.join("missing")).is_empty());
+
+        std::fs::write(root.join("a/kept.txt"), "x").expect("write");
+        remove_site_dir(root, "a").expect("remove");
+        remove_site_dir(root, "a").expect("already gone");
+        assert!(!root.join("a").exists());
+        assert_eq!(list(root), ["b-site"]);
+
+        purge_deleted(root);
+        assert!(!root.join(".deleting-old-1-0").exists());
+        assert!(root.join("Not_A_Slug").exists());
+        assert!(root.join("b-site").exists());
     }
 
     #[test]

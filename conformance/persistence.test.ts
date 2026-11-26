@@ -117,6 +117,23 @@ describe("pre-existing sites directories", () => {
     }
   });
 
+  test("an interrupted site deletion is finished at start", async () => {
+    const dir = freshDir();
+    // A site directory renamed aside by DELETE /api/sites/<name>, not yet removed.
+    mkdirSync(join(dir, ".deleting-gone-1-0", "public"), { recursive: true });
+    writeFileSync(join(dir, ".deleting-gone-1-0", "public", "index.html"), "<title>Gone</title>");
+    mkdirSync(join(dir, "kept", "public"), { recursive: true });
+    const srv = await startServer({ sitesDir: dir });
+    try {
+      expect(existsSync(join(dir, ".deleting-gone-1-0"))).toBe(false);
+      const html = await (await srv.fetch(null, "/")).text();
+      expect(html).toContain("kept");
+      expect(html).not.toContain("Gone");
+    } finally {
+      await srv.stop();
+    }
+  });
+
   test("a site with no database can't be deployed to until a key is rotated in", async () => {
     const dir = freshDir();
     mkdirSync(join(dir, "nodb", "public"), { recursive: true });

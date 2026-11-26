@@ -418,7 +418,8 @@ describe("DELETE /api/sites/<name>", () => {
 
     expect(await ws.waitClosed()).toEqual({ code: 4000, reason: "site deleted" });
     expect(existsSync(srv.sitePath(s.name))).toBe(false);
-    expect(readdirSync(srv.sitesDir)).not.toContain(s.name);
+    // Both databases went with the directory, and nothing was left beside it.
+    expect(readdirSync(srv.sitesDir).filter((n) => n.includes(s.name))).toEqual([]);
     expect((await srv.fetch(s.name, "/page.txt")).status).toBe(404);
     expect(await (await srv.fetch(s.name, "/__kv/k")).json()).toEqual({ error: "unknown site" });
     expect(await (await srv.fn(s.name, "/f")).json()).toEqual({ error: "unknown site" });

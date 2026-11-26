@@ -228,15 +228,8 @@ impl Scheduler {
         config_path: impl Fn(&str) -> std::path::PathBuf,
         runner: &Arc<dyn JobRunner>,
     ) {
-        let Ok(entries) = std::fs::read_dir(sites_dir) else {
-            return; // no sites dir: nothing to schedule
-        };
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|t| t.is_dir())
-                && let Some(site) = entry.file_name().to_str()
-            {
-                self.reschedule(site, &config_path(site), runner);
-            }
+        for site in crate::sites::list(sites_dir) {
+            self.reschedule(&site, &config_path(&site), runner);
         }
     }
 

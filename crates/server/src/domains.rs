@@ -346,16 +346,7 @@ impl DomainIndex {
     /// `data/site.sqlite` are skipped so no database is created as a side
     /// effect.
     pub fn load(&self, storage: &Storage, sites_dir: &std::path::Path) {
-        let Ok(entries) = std::fs::read_dir(sites_dir) else {
-            return; // no sites dir yet
-        };
-        let mut sites: Vec<String> = entries
-            .filter_map(Result::ok)
-            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-            .filter_map(|e| e.file_name().into_string().ok())
-            .collect();
-        sites.sort();
-        for site in sites {
+        for site in crate::sites::list(sites_dir) {
             match storage.meta_get_if_exists(&site, META_KEY) {
                 Ok(Some(raw)) => {
                     let records = parse_records(&site, &raw);

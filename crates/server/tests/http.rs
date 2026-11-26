@@ -716,6 +716,13 @@ async fn site_lifecycle() {
         (200, r#"{"ok":true,"name":"my-cool-site","deleted":true}"#)
     );
     assert!(!sites.join("my-cool-site").exists());
+    // Nothing is left beside it (the directory was renamed aside, then removed).
+    let mut left: Vec<String> = std::fs::read_dir(&sites)
+        .expect("ls")
+        .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+        .collect();
+    left.sort();
+    assert_eq!(left, ["bom", "my-cool-site-1", "other"]);
     assert_eq!(s.get(host, "/__kv/k").await.text(), r#"{"error":"unknown site"}"#);
     assert_eq!(s.get(host, "/hello.txt").await.status, 404);
     let r = s.put_file(&name, &new_key, "public/x", b"x").await;

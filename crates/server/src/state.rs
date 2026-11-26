@@ -42,8 +42,9 @@ struct Inner {
 }
 
 impl AppState {
-    /// Build the state and load the custom-domain index from disk (eagerly,
-    /// so the first request after a restart routes like the last one before).
+    /// Build the state: clear what interrupted site deletions left behind,
+    /// then load the custom-domain index from disk (eagerly, so the first
+    /// request after a restart routes like the last one before).
     /// DNS uses the real resolver, behind `SINGLEPAGE_UNSAFE_TEST_DNS` if set.
     pub fn new(config: Config) -> AppState {
         let resolver = domains::default_resolver(&config.unsafe_test_dns);
@@ -55,6 +56,7 @@ impl AppState {
         let events = EventHub::new(config.event_limits);
         let storage = Storage::new(config.sites_dir.clone(), config.kv_quota, events.clone());
         let env = EnvCache::new(config.sites_dir.clone());
+        sites::purge_deleted(&config.sites_dir);
         let domains = DomainIndex::new(&config.base_domain, config.public_ips.clone(), resolver);
         domains.load(&storage, &config.sites_dir);
         // Sandbox limits are SandboxConfig's defaults, except the global

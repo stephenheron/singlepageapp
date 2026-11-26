@@ -384,15 +384,11 @@ async fn delete_site(state: &AppState, headers: &HeaderMap, raw_name: &str) -> R
         st.hook_close_site_sockets(&n);
         st.hook_domains_forget_site(&n);
         st.storage().close_site(&n);
-        let dir = st.site_dir(&n);
-        let res = match std::fs::remove_dir_all(&dir) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
-            other => other,
-        };
-        // A request that reopened the databases while the files were going
-        // away holds unlinked files; forget them so a recreated site is
-        // fresh. (Opening never recreates the site directory, so nothing
-        // reappears.)
+        let res = sites::remove_site_dir(&st.config().sites_dir, &n);
+        // A request that reopened the databases before the directory was
+        // renamed holds files that are now gone; forget them so a recreated
+        // site is fresh. (Opening never recreates the site directory, so
+        // nothing reappears.)
         st.storage().close_site(&n);
         res.map_err(StorageError::Io)
     })

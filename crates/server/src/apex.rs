@@ -7,6 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::http::{HeaderMap, StatusCode};
 
 use crate::http::{self, Res};
+use crate::sites;
 use crate::storage;
 use crate::state::AppState;
 use crate::static_files::decode_text;
@@ -44,18 +45,7 @@ pub async fn apex_response(state: &AppState, headers: &HeaderMap, https: bool) -
 
 fn collect_cards(state: &AppState, scheme: &str, authority: &str) -> Vec<SiteCard> {
     let base = &state.config().base_domain;
-    // Missing/unreadable sites dir: an empty list. Symlinks are not listed
-    // (a Dirent for a symlink is not a directory).
-    let names: Vec<String> = std::fs::read_dir(&state.config().sites_dir)
-        .map(|rd| {
-            rd.filter_map(Result::ok)
-                .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .collect()
-        })
-        .unwrap_or_default();
-
-    let mut cards: Vec<SiteCard> = names
+    let mut cards: Vec<SiteCard> = sites::list(&state.config().sites_dir)
         .into_iter()
         .map(|name| {
             // A site with an active primary custom domain is listed under it
