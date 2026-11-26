@@ -6,7 +6,7 @@
 //! 404; malformed percent-encoding is a 400 (see
 //! [`singlepage_sandbox::fn_relpath`]).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::time::Duration;
 
 use axum::body::Body;
@@ -16,7 +16,6 @@ use serde_json::value::RawValue;
 use url::Url;
 
 use crate::http::{self, Res};
-use crate::js::JsonValue;
 use crate::kv_route::read_body_capped;
 use crate::state::AppState;
 use crate::static_files::decode_text;
@@ -106,60 +105,42 @@ async fn read_text_body(method: &Method, body: Body, cap: u64) -> String {
     }
 }
 
-/// `marshalRequest`: the JSON text of the plain request object handed to user
-/// code, `{ method, path, query, headers, body }`.
-///
-/// - `path` is the still-encoded pathname.
-/// - `query` is the parsed search params; for a repeated name the last value
-///   wins, in the position of the first.
-/// - `headers` is what `req.headers.forEach` yields: lower-cased names in
-///   sorted order, repeated headers joined with `", "`, except `set-cookie`,
-///   which comes last and keeps only its last value. Bun decodes header bytes
-///   as Latin-1.
+/// The `req` object handed to user code.
+#[derive(serde::Serialize)]
+struct Request<'a> {
+    method: &'a str,
+    /// The still-encoded pathname.
+    path: &'a str,
+    /// Decoded query parameters; for a repeated name the last value wins.
+    query: BTreeMap<String, String>,
+    /// Lower-cased names; a header sent more than once has its values joined
+    /// with `", "` (`"; "` for `cookie`). Values are decoded as UTF-8.
+    headers: BTreeMap<String, String>,
+    body: String,
+}
+
+/// The JSON text of the `req` object for this request.
 pub fn marshal_request(method: &Method, url: &Url, headers: &HeaderMap, body: String) -> String {
-    let mut query: Vec<(String, JsonValue)> = Vec::new();
-    for (k, v) in url.query_pairs() {
-        let v = JsonValue::String(v.into_owned());
-        match query.iter_mut().find(|(ek, _)| *ek == k) {
-            Some(slot) => slot.1 = v,
-            None => query.push((k.into_owned(), v)),
-        }
+    let query = url.query_pairs().into_owned().collect();
+    let mut hdrs: BTreeMap<String, String> = BTreeMap::new();
+    for (name, value) in headers {
+        let value = String::from_utf8_lossy(value.as_bytes());
+        let sep = if name == header::COOKIE { "; " } else { ", " };
+        hdrs.entry(name.as_str().to_owned())
+            .and_modify(|v| {
+                v.push_str(sep);
+                v.push_str(&value);
+            })
+            .or_insert_with(|| value.into_owned());
     }
-
-    let mut names: Vec<&str> = headers.keys().map(HeaderName::as_str).collect();
-    names.sort_unstable();
-    names.dedup();
-    let latin1 = |v: &HeaderValue| {
-        v.as_bytes()
-            .iter()
-            .map(|&b| char::from(b))
-            .collect::<String>()
+    let req = Request {
+        method: method.as_str(),
+        path: url.path(),
+        query,
+        headers: hdrs,
+        body,
     };
-    let mut hdrs: Vec<(String, JsonValue)> = Vec::new();
-    for name in names.iter().filter(|n| **n != "set-cookie") {
-        let joined = headers
-            .get_all(*name)
-            .iter()
-            .map(latin1)
-            .collect::<Vec<_>>()
-            .join(", ");
-        hdrs.push(((*name).to_owned(), JsonValue::String(joined)));
-    }
-    if let Some(last) = headers.get_all(header::SET_COOKIE).iter().next_back() {
-        hdrs.push(("set-cookie".to_owned(), JsonValue::String(latin1(last))));
-    }
-
-    JsonValue::Object(vec![
-        (
-            "method".to_owned(),
-            JsonValue::String(method.as_str().to_owned()),
-        ),
-        ("path".to_owned(), JsonValue::String(url.path().to_owned())),
-        ("query".to_owned(), JsonValue::Object(query)),
-        ("headers".to_owned(), JsonValue::Object(hdrs)),
-        ("body".to_owned(), JsonValue::String(body)),
-    ])
-    .stringify()
+    serde_json::to_string(&req).unwrap_or_default()
 }
 
 const DEFAULT_TEXT_TYPE: &str = "text/plain; charset=utf-8";
@@ -472,34 +453,32 @@ mod tests {
     #[test]
     fn marshalling() {
         let url = Url::parse(
-            "http://s.localhost/__fn/sp%20ace?b=1&a=2&2=x&1=y&a=3&c&%zz=%e9&+x=a+b&empty=",
+            "http://s.localhost/__fn/sp%20ace?b=1&a=2&a=3&c&%zz=%e9&+x=a+b&empty=",
         )
         .expect("url");
         let mut h = HeaderMap::new();
         h.append("host", HeaderValue::from_static("s.localhost"));
         h.append("x-dup", HeaderValue::from_static("1"));
         h.append("x-dup", HeaderValue::from_static("2"));
-        h.append("set-cookie", HeaderValue::from_static("a"));
-        h.append("set-cookie", HeaderValue::from_static("b"));
+        h.append("cookie", HeaderValue::from_static("a=1"));
+        h.append("cookie", HeaderValue::from_static("b=2"));
         h.append(
-            "x-lat",
+            "x-utf8",
             HeaderValue::from_bytes("café".as_bytes()).expect("hv"),
         );
-        h.append("10", HeaderValue::from_static("ten"));
-        h.append("9", HeaderValue::from_static("nine"));
-        h.append("connection", HeaderValue::from_static("close"));
-        let json = marshal_request(&Method::POST, &url, &h, "hi".to_owned());
+        let req: serde_json::Value =
+            serde_json::from_str(&marshal_request(&Method::POST, &url, &h, "hi".to_owned()))
+                .expect("json");
         assert_eq!(
-            json,
-            concat!(
-                r#"{"method":"POST","path":"/__fn/sp%20ace","#,
-                r#""query":{"1":"y","2":"x","b":"1","a":"3","c":"","%zz":"�"," x":"a b","empty":""},"#,
-                r#""headers":{"9":"nine","10":"ten","connection":"close","host":"s.localhost","x-dup":"1, 2","x-lat":"cafÃ©","set-cookie":"b"},"#,
-                r#""body":"hi"}"#
-            )
-            .replace("\\ufffd", "\u{fffd}")
+            req,
+            serde_json::json!({
+                "method": "POST",
+                "path": "/__fn/sp%20ace",
+                "query": { "b": "1", "a": "3", "c": "", "%zz": "\u{fffd}", " x": "a b", "empty": "" },
+                "headers": { "host": "s.localhost", "x-dup": "1, 2", "cookie": "a=1; b=2", "x-utf8": "café" },
+                "body": "hi",
+            })
         );
-        // Key order is fixed and nothing is added.
         let json = marshal_request(
             &Method::GET,
             &Url::parse("http://s.localhost/__fn").expect("url"),

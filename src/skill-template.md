@@ -141,7 +141,11 @@ await fn.get("greet", { name: "ada" });      // GET  /__fn/greet?name=ada
 await fn.post("users", { email });           // POST /__fn/users  (JSON body)
 ```
 
-- `req` — `{ method, path, query, headers, body }` (`body` is a string).
+- `req` — `{ method, path, query, headers, body }`. `path` keeps its
+  percent-encoding; `query` is an object of decoded parameters (a repeated
+  name keeps its last value); `headers` is an object with lower-cased names (a
+  header sent more than once has its values joined with `", "`); `body` is the
+  request body as a string (`""` for GET and HEAD).
 - `ctx`:
   - `ctx.kv` — the same store with full access, including `private` keys and
     `set(key, value, { class })`.

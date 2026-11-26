@@ -161,19 +161,17 @@ describe("the req object", () => {
     expect(req.body).toBe("hi�");
   });
 
-  test("query and header details: key order, repeats, decoding", async () => {
-    const r = await srv.raw(s.name, "GET", "/__fn/echo?b=1&a=2&2=x&1=y&a=3&c&%zz=%e9&+x=a+b", {
-      headers: { "X-Dup": "1", "x-dup": "2", "Set-Cookie": "a", "set-cookie": "b", "X-Lat": "caf\u00e9", "10": "ten", "9": "nine" },
+  test("query and header details: repeats and decoding", async () => {
+    const r = await srv.raw(s.name, "GET", "/__fn/echo?b=1&a=2&a=3&c&%zz=%e9&+x=a+b", {
+      headers: { "X-Dup": "1", "x-dup": "2", Cookie: "a=1", cookie: "b=2", "X-Utf8": "caf\u00e9" },
     });
     const { req } = JSON.parse(r.text);
-    // JS object order: array-index keys first; a repeated name keeps its first position.
-    expect(JSON.stringify(req.query)).toBe(JSON.stringify({ 1: "y", 2: "x", b: "1", a: "3", c: "", "%zz": "�", " x": "a b" }));
-    // Sorted names (index-like first), repeats comma-joined, set-cookie last with
-    // only its last value, header bytes decoded as Latin-1.
-    expect(Object.keys(req.headers)).toEqual(["9", "10", "connection", "host", "x-dup", "x-lat", "set-cookie"]);
+    // Decoded parameters; a repeated name keeps its last value.
+    expect(req.query).toEqual({ b: "1", a: "3", c: "", "%zz": "\ufffd", " x": "a b" });
+    // Lower-cased names; repeats joined (cookies with "; "); values read as UTF-8.
     expect(req.headers["x-dup"]).toBe("1, 2");
-    expect(req.headers["set-cookie"]).toBe("b");
-    expect(req.headers["x-lat"]).toBe("cafÃ©");
+    expect(req.headers.cookie).toBe("a=1; b=2");
+    expect(req.headers["x-utf8"]).toBe("caf\u00e9");
   });
 
   test("GET bodies are ignored; other bodies are read (BOM dropped, chunked too)", async () => {

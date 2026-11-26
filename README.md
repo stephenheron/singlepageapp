@@ -248,7 +248,11 @@ request body, and the rest of `crypto.subtle`; these throw a clear error. Timers
 are capped at the call's deadline: a `setInterval` left running is stopped then,
 so a pooled context doesn't stay busy.
 
-- **`req`** — `{ method, path, query, headers, body }`.
+- **`req`** — `{ method, path, query, headers, body }`: the still-encoded
+  path, an object of decoded query parameters (last value wins for a repeated
+  name), an object of headers (lower-cased names, repeated headers joined with
+  `", "`, cookies with `"; "`, values read as UTF-8) and the body as text
+  (empty for GET and HEAD).
 - **`ctx`** — `{ kv, console, fetch, json, text, html, user, env }`. `ctx.fetch`
   (the same function as the global `fetch`) is guarded against SSRF
   (loopback/private/link-local hosts blocked, every redirect re-checked, 5 MB
