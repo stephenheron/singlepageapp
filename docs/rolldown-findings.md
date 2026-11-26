@@ -1,5 +1,10 @@
 # Spike findings: Rolldown as the CLI bundler
 
+Historical: the spike's code (`spikes/rolldown-bundler`) became
+`cli/bundler` and was then deleted with the Bun implementation; its corpus
+lives on in `cli/bundler/tests/fixtures/corpus`. Paths below are as they were
+at the time.
+
 Question: can the `singlepage` CLI's bundler move to Rust by embedding Rolldown
 as a library in place of `Bun.build`?
 

@@ -1,7 +1,10 @@
 # Plan: preview slots and releases (preview → promote → live, with history)
 
-Status: proposal, not started. Scope is the platform (`src/`) and the `singlepage`
-CLI only.
+Status: proposal, not started. Scope is the platform and the `singlepage`
+CLI only. Written against the Bun implementation (`src/*.ts`), since deleted:
+the module names below map onto `crates/server/src/` (`sites.rs`, `kv.rs`,
+`env.rs`, `functions.rs`, `identity.rs`, `cron.rs`, `api.rs`), the sandbox
+onto `crates/sandbox/`, and `src/cli.ts` onto `cli/singlepage/`.
 
 ## Problem
 

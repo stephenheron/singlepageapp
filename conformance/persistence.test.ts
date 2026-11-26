@@ -1,6 +1,6 @@
 // The on-disk compatibility contract: a server started on an existing sites
 // directory (including one written by an older version) must pick up its state.
-// Sites dirs are pre-seeded by the test with bun:sqlite, never via src/.
+// Sites dirs are pre-seeded by the test with bun:sqlite, never via the server.
 import { test, expect, afterAll, describe } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";

@@ -1,6 +1,6 @@
 // Web APIs inside the sandbox, the SSRF-guarded fetch, and the raw __host_*
-// functions deployed bundles call directly. Ported from src/sandbox-runtime.test.ts
-// and src/sandbox.test.ts, run through /__fn against a real server.
+// functions deployed bundles call directly (first ported from the Bun server's
+// sandbox tests), run through /__fn against a real server.
 //
 // fetch reaches a local target server through SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";

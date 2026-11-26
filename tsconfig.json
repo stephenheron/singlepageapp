@@ -26,5 +26,7 @@
     "noUnusedLocals": false,
     "noUnusedParameters": false,
     "noPropertyAccessFromIndexSignature": false
-  }
+  },
+  // The TypeScript in the repo: the conformance suite (run by bun test).
+  "include": ["conformance"]
 }

@@ -1,5 +1,5 @@
-//! Port of src/bundle.test.ts, run in the Rust sandbox, plus the behaviours
-//! the Rust bundler adds or pins. Needs no network or npm install: packages
+//! Bundling scenarios (first ported from the Bun CLI's bundle tests), run in
+//! the Rust sandbox, plus the behaviours the Rust bundler adds or pins. Needs no network or npm install: packages
 //! are fakes written into a temp project's node_modules.
 #![allow(clippy::unwrap_used)]
 

@@ -1,4 +1,4 @@
 [test]
-# Plain `bun test` runs only the unit tests under src/. The black-box
-# conformance suite is run explicitly: `bun run test:conformance`.
-root = "src"
+# The only bun tests are the black-box conformance suite, which needs the
+# release server binary: run it with `bun run test:conformance`.
+root = "conformance"
