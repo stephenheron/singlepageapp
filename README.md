@@ -343,6 +343,12 @@ these only need setting to tune the shared-host limits.
 | `SINGLEPAGE_RL_WRITE_RPS` | `20` | Sustained requests/sec per client for `/__kv` + `/__me/kv` writes. |
 | `SINGLEPAGE_RL_WRITE_BURST` | `60` | Burst allowance for those writes. |
 
+**Sandbox capacity**
+
+| Var | Default | Purpose |
+| --- | --- | --- |
+| `SINGLEPAGE_MAX_CONTEXTS` | sized from memory (8–256) | Max sandbox contexts (one thread each) across all sites; a positive integer, may exceed 256. By default half the memory detected at startup (cgroup limit or RAM, Linux only) is divided by 16 MiB per context, clamped to 8–256; 256 when memory is unknown. |
+
 The per-value KV cap (256 KB) is a fixed constant (`MAX_KV_VALUE_BYTES`), not
 env-tunable.
 

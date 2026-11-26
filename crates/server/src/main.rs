@@ -35,6 +35,7 @@ async fn main() -> ExitCode {
     println!("Serving sites from {}", config.sites_dir.display());
     println!("Listening on http://{}:{port}", config.base_domain);
     println!("Try http://test-site.{}:{port}/", config.base_domain);
+    println!("{}", config.max_contexts);
 
     let state = AppState::new(config);
     match serve(listener, state, shutdown_signal()).await {

@@ -18,6 +18,7 @@ use sha2::{Digest, Sha256};
 use axum::http::HeaderMap;
 
 use crate::js;
+use crate::memory::{self, ContextCap};
 use crate::node_path;
 
 /// Default global request-body cap: 25 MiB (`MAX_REQUEST_BODY_BYTES`).
@@ -83,6 +84,10 @@ pub struct Config {
     /// comma-separated `host:port` entries the sandbox fetch SSRF guard lets
     /// through (so a test can fetch from a local server).
     pub unsafe_test_fetch_hosts: Vec<String>,
+    /// The sandbox's global context cap (`SandboxConfig::max_contexts_total`):
+    /// `SINGLEPAGE_MAX_CONTEXTS` if set, otherwise sized from the memory
+    /// detected at startup (see [`memory`]).
+    pub max_contexts: ContextCap,
 }
 
 /// Default pending-domain sweep interval (`SWEEP_MS` in `domains.ts`).
@@ -254,6 +259,24 @@ impl Config {
             &get("SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS")?.unwrap_or_default(),
         );
 
+        let max_contexts_raw = get("SINGLEPAGE_MAX_CONTEXTS")?;
+        let max_contexts_override = match max_contexts_raw.as_deref() {
+            None => None,
+            Some(raw) => {
+                Some(
+                    memory::parse_max_contexts(raw).ok_or_else(|| ConfigError::Invalid {
+                        var: "SINGLEPAGE_MAX_CONTEXTS",
+                        value: raw.to_owned(),
+                        expected: "a positive integer",
+                    })?,
+                )
+            }
+        };
+        let max_contexts = match max_contexts_override {
+            Some(n) => ContextCap::resolve(Some(n), None),
+            None => ContextCap::resolve(None, memory::detect_memory_bytes()),
+        };
+
         Ok(Config {
             port,
             base_domain,
@@ -280,6 +303,7 @@ impl Config {
             unsafe_test_dns,
             domain_sweep,
             unsafe_test_fetch_hosts,
+            max_contexts,
         })
     }
 
@@ -470,6 +494,35 @@ mod tests {
         ])
         .expect("config");
         assert_eq!(c.unsafe_test_fetch_hosts, vec!["127.0.0.1:8080", "[::1]:9"]);
+    }
+
+    #[test]
+    fn max_contexts_override() {
+        let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t")]).expect("config");
+        assert_ne!(c.max_contexts.source, memory::ContextCapSource::Env);
+        let c = cfg(&[
+            ("SINGLEPAGE_APP_TOKEN", "t"),
+            ("SINGLEPAGE_MAX_CONTEXTS", "1000"),
+        ])
+        .expect("config");
+        assert_eq!(
+            c.max_contexts,
+            ContextCap {
+                value: 1000,
+                source: memory::ContextCapSource::Env
+            }
+        );
+        for bad in ["", "0", "-4", "1.5", "1e2", " 8", "eight"] {
+            let err = cfg(&[
+                ("SINGLEPAGE_APP_TOKEN", "t"),
+                ("SINGLEPAGE_MAX_CONTEXTS", bad),
+            ])
+            .expect_err(bad);
+            assert_eq!(
+                err.to_string(),
+                format!("SINGLEPAGE_MAX_CONTEXTS={bad:?} is invalid: expected a positive integer")
+            );
+        }
     }
 
     #[test]

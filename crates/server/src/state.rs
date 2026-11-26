@@ -58,9 +58,11 @@ impl AppState {
         let env = EnvCache::new(config.sites_dir.clone());
         let domains = DomainIndex::new(&config.base_domain, config.public_ips.clone(), resolver);
         domains.load(&storage, &config.sites_dir);
-        // Sandbox limits are the Bun sandbox's (SandboxConfig's defaults).
+        // Sandbox limits are the Bun sandbox's (SandboxConfig's defaults),
+        // except the global context cap, which is sized to the host.
         let sandbox_config = SandboxConfig {
             unsafe_test_fetch_hosts: config.unsafe_test_fetch_hosts.clone(),
+            max_contexts_total: config.max_contexts.value,
             ..SandboxConfig::default()
         };
         let host = ServerHost::new(config.sites_dir.clone(), storage.clone(), env.clone());
