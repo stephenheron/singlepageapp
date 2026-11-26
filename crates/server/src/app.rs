@@ -15,6 +15,7 @@ use crate::http::{self, Res};
 use crate::identity::{self, Identity};
 use crate::ratelimit::{self, Category};
 use crate::reserved::{self, Reserved};
+use crate::proxy::{self, Client};
 use crate::state::AppState;
 use crate::{apex, api, events, functions, inject, kv_route, sites, static_files};
 
@@ -62,6 +63,11 @@ async fn route(state: &AppState, req: Request) -> Res {
     let Some((host, url)) = parsed else {
         return http::error(StatusCode::BAD_REQUEST, "invalid Host header");
     };
+    let peer = parts
+        .extensions
+        .get::<ConnectInfo<SocketAddr>>()
+        .map(|ConnectInfo(a)| *a);
+    let client = proxy::client(&parts.headers, peer, &state.config().trusted_proxies);
     let method = &parts.method;
     let headers = &parts.headers;
     let pathname = url.path();
@@ -73,7 +79,7 @@ async fn route(state: &AppState, req: Request) -> Res {
 
     // Management API, before host-based routing.
     if pathname.starts_with("/api/") {
-        return api::handle_api(state, method, &url, headers, body).await;
+        return api::handle_api(state, method, &url, headers, client.https, body).await;
     }
 
     // On-demand TLS gate for Caddy (`ask`): host-agnostic, so before site routing.
@@ -93,7 +99,7 @@ async fn route(state: &AppState, req: Request) -> Res {
         // No subdomain: the apex listing page, or a host that isn't ours.
         let hostname = sites::strip_port(host);
         return if hostname == state.config().base_domain || hostname.is_empty() {
-            apex::apex_response(state, headers).await
+            apex::apex_response(state, headers, client.https).await
         } else {
             http::error(StatusCode::NOT_FOUND, "unknown host")
         };
@@ -119,41 +125,29 @@ async fn route(state: &AppState, req: Request) -> Res {
     // The visitor identity (signed `sp_uid` cookie): a visitor without a
     // valid one gets a new id, and its cookie goes on whatever the site's
     // routes answer, errors included.
-    let identity = match identity::resolve_identity(&state.config().auth_secret, headers, &site) {
+    let secret = &state.config().auth_secret;
+    let identity = match identity::resolve_identity(secret, headers, &site, client.https) {
         Ok(i) => i,
         Err(e) => return http::internal_error(&format!("identity: {e}")),
     };
-    let peer = parts
-        .extensions
-        .get::<ConnectInfo<SocketAddr>>()
-        .map(|ConnectInfo(a)| *a);
-    let res = site_route(state, &site, method, &url, headers, peer, body, &identity).await;
+    let res = site_route(state, &site, method, &url, headers, client, body, &identity).await;
     identity::with_cookie(res, &identity)
 }
 
-/// The per-client token bucket for `category` (`rateLimited`): `Some(429)`
-/// when this client IP has exhausted it on this site.
-fn rate_limited(
-    state: &AppState,
-    category: Category,
-    headers: &HeaderMap,
-    peer: Option<SocketAddr>,
-    site: &str,
-) -> Option<Res> {
+/// The per-client token bucket for `category`: `Some(429)` when this client
+/// IP has exhausted it on this site.
+fn rate_limited(state: &AppState, category: Category, client: Client, site: &str) -> Option<Res> {
     let limits = &state.config().rate_limits;
     let limit = match category {
         Category::Fn => limits.r#fn,
         Category::Write => limits.write,
     };
-    let key = format!(
-        "{}:{}:{site}",
-        category.as_str(),
-        ratelimit::client_ip(headers, peer)
-    );
+    let ip = client.ip.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
+    let key = format!("{}:{ip}:{site}", category.as_str());
     (!state.rate_limiter().allow(&key, limit)).then(ratelimit::limited_response)
 }
 
-/// Routes that answer on a resolved site host (`withCookie(...)` in the TS).
+/// Routes that answer on an existing site's host.
 #[allow(clippy::too_many_arguments)]
 async fn site_route(
     state: &AppState,
@@ -161,7 +155,7 @@ async fn site_route(
     method: &Method,
     url: &Url,
     headers: &HeaderMap,
-    peer: Option<SocketAddr>,
+    client: Client,
     body: Body,
     identity: &Identity,
 ) -> Res {
@@ -170,10 +164,10 @@ async fn site_route(
     let is_write = method == Method::PUT || method == Method::DELETE;
     match reserved::classify(pathname) {
         Some(Reserved::Me) => {
-            // `startsWith("/__me/kv")`, so `/__me/kvx` writes count too (as in the TS).
+            // Writes anywhere under `/__me/kv` draw from the write bucket.
             if is_write
                 && pathname.starts_with("/__me/kv")
-                && let Some(limited) = rate_limited(state, Category::Write, headers, peer, site)
+                && let Some(limited) = rate_limited(state, Category::Write, client, site)
             {
                 return limited;
             }
@@ -181,7 +175,7 @@ async fn site_route(
         }
         Some(Reserved::Kv) => {
             if is_write
-                && let Some(limited) = rate_limited(state, Category::Write, headers, peer, site)
+                && let Some(limited) = rate_limited(state, Category::Write, client, site)
             {
                 return limited;
             }
@@ -192,7 +186,7 @@ async fn site_route(
         Some(Reserved::Fn) => {
             // Each request drives a sandbox run: every method is limited,
             // before the site's existence is checked.
-            if let Some(limited) = rate_limited(state, Category::Fn, headers, peer, site) {
+            if let Some(limited) = rate_limited(state, Category::Fn, client, site) {
                 return limited;
             }
             functions::handle_fn(state, site, method, url, headers, body, &identity.id).await

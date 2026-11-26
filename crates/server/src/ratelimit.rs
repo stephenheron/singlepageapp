@@ -1,30 +1,27 @@
-//! In-process token-bucket rate limiter (`src/ratelimit.ts`), keyed
-//! `<category>:<client ip>:<site>`. A per-process backstop against one visitor
+//! In-process token-bucket rate limiter, keyed `<category>:<client ip>:<site>`
+//! (the client IP from [`crate::proxy`]). A per-process backstop against one visitor
 //! hammering the expensive routes, not a distributed quota. Applied (in
 //! [`crate::app`]) to every `/__fn` request (`fn`) and to PUT/DELETE on `/__kv`
-//! and `/__me/kv` (`write`), exactly where `index.ts` applies it.
+//! and `/__me/kv` (`write`).
 //!
 //! Buckets are created full, refill continuously at `rps` up to `burst`, and
 //! cost one token per request.
 //!
-//! Memory: as in the TS, buckets idle for 10 minutes (by then they have
+//! Memory: buckets idle for 10 minutes (by then they have
 //! refilled, so dropping them is lossless) are pruned at most every 5 minutes.
-//! Unlike the TS, the map is also hard-bounded: past [`MAX_BUCKETS`] entries or
-//! [`MAX_KEY_BYTES`] of keys (a client controls the `X-Forwarded-For` text that
-//! ends up in a key), the idle buckets go first and then the least recently
+//! The map is also hard-bounded: past [`MAX_BUCKETS`] entries or
+//! [`MAX_KEY_BYTES`] of keys, the idle buckets go first and then the least recently
 //! used eighth. An evicted client starts again with a full bucket, so under
 //! that pressure the limiter errs towards allowing.
 
 use std::collections::HashMap;
-use std::net::SocketAddr;
 use std::sync::Mutex;
 use std::time::Instant;
 
-use axum::http::{HeaderMap, StatusCode, header};
+use axum::http::{StatusCode, header};
 
 use crate::config::RateLimit;
 use crate::http::{self, Res};
-use crate::js;
 
 const PRUNE_INTERVAL_MS: f64 = 5.0 * 60_000.0;
 const IDLE_MS: f64 = 10.0 * 60_000.0;
@@ -176,57 +173,7 @@ impl RateLimiter {
     }
 }
 
-/// `isInternal`: loopback/private hops skipped when reading X-Forwarded-For.
-/// Plain string prefixes, as in the TS.
-pub fn is_internal(ip: &str) -> bool {
-    // `/^172\.(1[6-9]|2\d|3[01])\./`
-    let private_172 = ip
-        .strip_prefix("172.")
-        .and_then(|rest| rest.split_once('.'))
-        .is_some_and(|(second, _)| {
-            second.len() == 2
-                && second.bytes().all(|b| b.is_ascii_digit())
-                && second.parse::<u8>().is_ok_and(|n| (16..=31).contains(&n))
-        });
-    ip.is_empty()
-        || ip == "::1"
-        || ip.starts_with("127.")
-        || ip.starts_with("::ffff:127.")
-        || ip.starts_with("10.")
-        || ip.starts_with("192.168.")
-        || private_172
-        || ip.starts_with("fc")
-        || ip.starts_with("fd")
-}
-
-/// `clientIp`: the rightmost non-internal `X-Forwarded-For` entry (what Caddy
-/// saw; anything a client prepends is ignored), else the socket address, else
-/// `"local"`.
-pub fn client_ip(headers: &HeaderMap, peer: Option<SocketAddr>) -> String {
-    let values: Vec<String> = headers
-        .get_all(header::HeaderName::from_static("x-forwarded-for"))
-        .iter()
-        .map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect())
-        .collect();
-    if !values.is_empty() {
-        // `Headers.get` joins repeated headers with ", ".
-        let joined = values.join(", ");
-        if let Some(ip) = joined
-            .split(',')
-            .map(js::trim)
-            .rev()
-            .find(|p| !is_internal(p))
-        {
-            return ip.to_owned();
-        }
-    }
-    match peer {
-        Some(addr) => addr.ip().to_canonical().to_string(),
-        None => "local".to_owned(),
-    }
-}
-
-/// The 429 the TS sends: JSON body, `retry-after: 1`.
+/// The 429: the JSON error, `retry-after: 1`.
 pub fn limited_response() -> Res {
     let mut res = http::json(
         StatusCode::TOO_MANY_REQUESTS,
@@ -242,7 +189,6 @@ pub fn limited_response() -> Res {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use axum::http::HeaderValue;
 
     fn lim(rps: f64, burst: u32) -> RateLimit {
         RateLimit { rps, burst }
@@ -312,70 +258,6 @@ mod tests {
         let g = rl.buckets.lock().expect("lock");
         assert!(g.key_bytes <= MAX_KEY_BYTES);
         assert_eq!(g.key_bytes, g.map.keys().map(String::len).sum::<usize>());
-    }
-
-    #[test]
-    fn internal_hops() {
-        for ip in [
-            "",
-            "::1",
-            "127.0.0.1",
-            "::ffff:127.0.0.1",
-            "10.0.0.5",
-            "192.168.1.1",
-            "172.16.0.1",
-            "172.31.255.255",
-            "fd00::1",
-            "fc00::1",
-            "fdxyz",
-        ] {
-            assert!(is_internal(ip), "{ip:?}");
-        }
-        for ip in [
-            "203.0.113.1",
-            "172.15.0.1",
-            "172.32.0.1",
-            "172.1.0.1",
-            "172.160.0.1",
-            "::ffff:10.0.0.1",
-            "fe80::1",
-            "2001:db8::1",
-            "1.2.3.4",
-            "172.16",
-        ] {
-            assert!(!is_internal(ip), "{ip:?}");
-        }
-    }
-
-    #[test]
-    fn client_ip_rules() {
-        let peer: SocketAddr = "[::ffff:127.0.0.1]:5000".parse().expect("addr");
-        let ip = |xff: &[&str], peer: Option<SocketAddr>| {
-            let mut h = HeaderMap::new();
-            for v in xff {
-                h.append("x-forwarded-for", HeaderValue::from_str(v).expect("hv"));
-            }
-            client_ip(&h, peer)
-        };
-        assert_eq!(ip(&[], Some(peer)), "127.0.0.1");
-        assert_eq!(ip(&[], None), "local");
-        assert_eq!(ip(&["203.0.113.5"], Some(peer)), "203.0.113.5");
-        assert_eq!(ip(&["198.51.100.7, 203.0.113.5"], None), "203.0.113.5");
-        assert_eq!(
-            ip(
-                &["203.0.113.5, 10.0.0.5, 127.0.0.1, 192.168.1.1, 172.16.0.1"],
-                None
-            ),
-            "203.0.113.5"
-        );
-        assert_eq!(ip(&["10.1.1.1"], Some(peer)), "127.0.0.1");
-        assert_eq!(ip(&["127.0.0.1, 192.168.0.9", " "], None), "local");
-        assert_eq!(ip(&["fd00::1"], None), "local");
-        // Repeated headers are joined: the last header's last entry wins.
-        assert_eq!(ip(&["203.0.113.1", "203.0.113.2"], None), "203.0.113.2");
-        assert_eq!(ip(&[" 2001:DB8::1 "], None), "2001:DB8::1");
-        let v4: SocketAddr = "192.0.2.1:1".parse().expect("addr");
-        assert_eq!(ip(&[], Some(v4)), "192.0.2.1");
     }
 
     #[test]

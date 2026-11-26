@@ -17,7 +17,8 @@
 //! | [`kv_route`]   | `kv.ts`              | `/__kv` and the size-limited body reader. |
 //! | [`events`]     | `events.ts`          | `/__events` WebSocket hub, storage change frames. |
 //! | [`identity`]   | `identity.ts`        | Signed `sp_uid` cookie, `/__me`, `/__me/kv`. |
-//! | [`ratelimit`]  | `ratelimit.ts`       | Token buckets, client IP. |
+//! | [`ratelimit`]  | `ratelimit.ts`       | Token buckets. |
+//! | [`proxy`]      | —                    | Client IP and scheme behind trusted proxies. |
 //! | [`env`]        | `env.ts`             | Per-site `.env` (`ctx.env`), mtime-cached. |
 //! | [`api`]        | `api.ts`             | Management API, custom-domain routes included. |
 //! | [`reserved`]   | —                    | Reserved route classes (`/__me`, `/__kv`, `/__fn`). |
@@ -46,6 +47,7 @@ pub mod kv;
 pub mod kv_route;
 pub mod memory;
 pub mod mime;
+pub mod proxy;
 pub mod ratelimit;
 pub mod reserved;
 pub mod sandbox_host;

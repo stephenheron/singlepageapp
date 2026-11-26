@@ -26,7 +26,7 @@ tokio-util = { version = "0.7", features = ["io"] }
 # WHATWG URL parsing: the Bun server routes on `new URL(req.url)`, so pathname
 # normalisation, host validation and query decoding must match the spec parser.
 url = "2.5.9"
-# Local time zone for the apex page's `Date#toLocaleString()` tooltip (honours TZ).
+# Timestamps: the apex page's deploy times and cron schedules.
 jiff = "1.0.3"
 # Per-site SQLite databases (`data/db.sqlite`), SQLite compiled in so the
 # image doesn't depend on the system library's version or build options.
@@ -58,6 +58,7 @@ croner = { version = "5.0.1", default-features = false, features = ["std", "jiff
 mime_guess = "2.0.5"
 # Last-Modified / If-Modified-Since dates on static files.
 httpdate = "1.0.3"
+ipnet = "2.12"
 
 [dev-dependencies]
 tempfile = "3.27.0"

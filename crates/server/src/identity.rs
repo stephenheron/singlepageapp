@@ -100,21 +100,10 @@ pub fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
     })
 }
 
-/// `isHttps`: the first `x-forwarded-proto` entry is exactly `https`. (Without
-/// the header, `new URL(req.url).protocol` is always `http:` here: TLS ends at
-/// the proxy.)
-pub fn is_https(headers: &HeaderMap) -> bool {
-    header_joined(
-        headers,
-        header::HeaderName::from_static("x-forwarded-proto"),
-        ", ",
-    )
-    .is_some_and(|v| v.split(',').next().unwrap_or("").trim() == "https")
-}
-
-/// `buildSetCookie`.
-pub fn build_set_cookie(headers: &HeaderMap, value: &str) -> String {
-    let secure = if is_https(headers) { "; Secure" } else { "" };
+/// The `Set-Cookie` value for a signed id; `Secure` when the client is on
+/// HTTPS ([`crate::proxy::Client::https`]).
+pub fn build_set_cookie(value: &str, https: bool) -> String {
+    let secure = if https { "; Secure" } else { "" };
     format!(
         "{COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE_SECONDS}{secure}"
     )
@@ -153,6 +142,7 @@ pub fn resolve_identity(
     secret: &str,
     headers: &HeaderMap,
     site: &str,
+    https: bool,
 ) -> Result<Identity, getrandom::Error> {
     let cookies = header_joined(headers, header::COOKIE, "; ");
     if let Some(raw) = read_cookie(cookies.as_deref(), COOKIE_NAME).filter(|v| !v.is_empty())
@@ -164,7 +154,7 @@ pub fn resolve_identity(
         });
     }
     let id = random_uuid()?;
-    let set_cookie = Some(build_set_cookie(headers, &sign(secret, site, &id)));
+    let set_cookie = Some(build_set_cookie(&sign(secret, site, &id), https));
     Ok(Identity { id, set_cookie })
 }
 
@@ -392,7 +382,7 @@ mod tests {
     fn resolve_mints_and_keeps() {
         let secret = derived();
         let mut h = HeaderMap::new();
-        let fresh = resolve_identity(&secret, &h, "demo").expect("rng");
+        let fresh = resolve_identity(&secret, &h, "demo", false).expect("rng");
         let c = fresh.set_cookie.clone().expect("minted");
         assert_eq!(
             c,
@@ -415,30 +405,18 @@ mod tests {
             header::COOKIE,
             HeaderValue::from_str(&format!("sp_uid={}", BUN_DERIVED[0].1)).expect("hv"),
         );
-        let kept = resolve_identity(&secret, &h, "demo").expect("rng");
+        let kept = resolve_identity(&secret, &h, "demo", false).expect("rng");
         assert_eq!(kept.set_cookie, None);
         assert_eq!(kept.id, "4c8075a4-a9ac-47ac-bfa9-31d2c1d85d07");
         // On another site the same cookie is replaced.
-        let other = resolve_identity(&secret, &h, "my-site-2").expect("rng");
+        let other = resolve_identity(&secret, &h, "my-site-2", false).expect("rng");
         assert!(other.set_cookie.is_some());
         assert_ne!(other.id, kept.id);
     }
 
     #[test]
     fn secure_attribute() {
-        let mut h = HeaderMap::new();
-        assert!(!is_https(&h));
-        for (v, secure) in [
-            ("https", true),
-            (" https , http", true),
-            ("http", false),
-            ("HTTPS", false),
-            ("", false),
-            (",https", false),
-        ] {
-            h.insert("x-forwarded-proto", HeaderValue::from_str(v).expect("hv"));
-            assert_eq!(is_https(&h), secure, "{v:?}");
-            assert_eq!(build_set_cookie(&h, "v").ends_with("; Secure"), secure);
-        }
+        assert!(build_set_cookie("v", true).ends_with("; Max-Age=34560000; Secure"));
+        assert!(build_set_cookie("v", false).ends_with("; Max-Age=34560000"));
     }
 }

@@ -1,14 +1,12 @@
-//! Apex landing page (`apexResponse` in `src/sites.ts`): a live card grid of
-//! every site directory, newest deploy first.
+//! Apex landing page: a live card grid of every site directory, newest
+//! deploy first.
 
-use std::cmp::Ordering;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::http::{HeaderMap, StatusCode};
 
 use crate::http::{self, Res};
-use crate::js;
 use crate::kv;
 use crate::state::AppState;
 use crate::static_files::decode_text;
@@ -21,12 +19,12 @@ pub struct SiteCard {
     pub host: String,
     pub url: String,
     pub title: String,
-    /// Epoch ms (fractional when it comes from an mtime), if known.
-    pub deployed_at: Option<f64>,
+    /// Epoch milliseconds, if known.
+    pub deployed_at: Option<i64>,
 }
 
-pub async fn apex_response(state: &AppState, headers: &HeaderMap) -> Res {
-    let (scheme, authority) = state.config().request_origin(headers);
+pub async fn apex_response(state: &AppState, headers: &HeaderMap, https: bool) -> Res {
+    let (scheme, authority) = state.config().request_origin(headers, https);
     let state = state.clone();
     // All filesystem work, so do it off the async workers.
     let cards =
@@ -86,24 +84,15 @@ fn collect_cards(state: &AppState, scheme: &str, authority: &str) -> Vec<SiteCar
 }
 
 /// Most recently deployed first; unknown deploy times sink to the bottom; ties
-/// alphabetical. (The TS tie-break is `localeCompare`; for slug-shaped names,
-/// `[a-z0-9-]`, ICU collation and byte order agree.)
+/// alphabetical.
 pub fn sort_cards(cards: &mut [SiteCard]) {
-    cards.sort_by(|a, b| {
-        if a.deployed_at != b.deployed_at {
-            let (a, b) = (a.deployed_at.unwrap_or(0.0), b.deployed_at.unwrap_or(0.0));
-            return b.partial_cmp(&a).unwrap_or(Ordering::Equal);
-        }
-        a.name.cmp(&b.name)
-    });
+    cards.sort_by(|a, b| b.deployed_at.cmp(&a.deployed_at).then_with(|| a.name.cmp(&b.name)));
 }
 
-/// `siteDeployedAt`: the `deployed_at` recorded in the site's meta table on each
-/// file write, else the newest mtime of `public/index.html` / `singlepage.json`.
-///
-/// Deliberate difference: the TS opens (so creates) `data/db.sqlite` for every
-/// directory it lists; this only reads databases that already exist.
-fn site_deployed_at(state: &AppState, name: &str) -> Option<f64> {
+/// The `deployed_at` recorded in the site's meta table on each file write,
+/// else the newest mtime of `public/index.html` / `singlepage.json`. Only
+/// databases that already exist are read (listing never creates one).
+fn site_deployed_at(state: &AppState, name: &str) -> Option<i64> {
     let meta = state
         .storage()
         .meta_get_if_exists(name, kv::DEPLOYED_AT_META)
@@ -111,29 +100,24 @@ fn site_deployed_at(state: &AppState, name: &str) -> Option<f64> {
             eprintln!("apex: reading deployed_at for {name}: {e}");
             None
         });
-    let recorded = meta.map_or(0.0, |v| js::to_number(&v));
-    if recorded.is_finite() && recorded > 0.0 {
-        return Some(recorded);
+    if let Some(ms) = meta.and_then(|v| v.parse::<i64>().ok()).filter(|&ms| ms > 0) {
+        return Some(ms);
     }
     let dir = state.site_dir(name);
-    let newest = ["public/index.html", "singlepage.json"]
+    ["public/index.html", "singlepage.json"]
         .iter()
         .filter_map(|rel| std::fs::metadata(dir.join(rel)).ok()?.modified().ok())
-        .map(mtime_ms)
-        .fold(0.0_f64, f64::max);
-    (newest != 0.0).then_some(newest)
+        .filter_map(epoch_ms)
+        .max()
 }
 
-/// `stat.mtimeMs`: fractional milliseconds since the epoch (negative before 1970).
-fn mtime_ms(t: SystemTime) -> f64 {
-    match t.duration_since(UNIX_EPOCH) {
-        Ok(d) => d.as_secs_f64() * 1000.0,
-        Err(e) => -e.duration().as_secs_f64() * 1000.0,
-    }
+/// Milliseconds since the epoch (`None` before 1970).
+fn epoch_ms(t: SystemTime) -> Option<i64> {
+    i64::try_from(t.duration_since(UNIX_EPOCH).ok()?.as_millis()).ok()
 }
 
-fn now_ms() -> f64 {
-    mtime_ms(SystemTime::now())
+fn now_ms() -> i64 {
+    epoch_ms(SystemTime::now()).unwrap_or(0)
 }
 
 /// `siteTitle`: the first `<title>…</title>` (tag case-insensitive) within the
@@ -172,7 +156,7 @@ fn find_title(head: &str) -> Option<String> {
         // `[^<]*` can only stop at the next `<`, which must open `</title>`.
         let end = lower[start..].find('<').map_or(lower.len(), |i| start + i);
         if lower[end..].starts_with(CLOSE) {
-            let title = js::trim(&head[start..end]);
+            let title = head[start..end].trim();
             return (!title.is_empty()).then(|| title.to_owned());
         }
         from = from + off + 1;
@@ -180,13 +164,12 @@ fn find_title(head: &str) -> Option<String> {
     None
 }
 
-/// `timeAgo`: compact relative time, e.g. "just now", "5 minutes ago".
-pub fn time_ago(ts: f64, now: f64) -> String {
-    let sec = js::round((now - ts) / 1000.0);
+/// Compact relative time, e.g. "just now", "5 minutes ago".
+pub fn time_ago(ts: i64, now: i64) -> String {
+    let sec = ((now - ts) as f64 / 1000.0).round();
     if sec < 45.0 {
         return "just now".to_owned();
     }
-    // The TS table's first row (60, "minute") is skipped by its loop.
     const UNITS: [(f64, &str); 4] = [
         (60.0, "hour"),
         (24.0, "day"),
@@ -202,38 +185,17 @@ pub fn time_ago(ts: f64, now: f64) -> String {
         value /= size;
         label = name;
     }
-    let n = js::round(value);
+    let n = value.round();
     let plural = if n == 1.0 { "" } else { "s" };
     format!("{n} {label}{plural} ago")
 }
 
-/// `new Date(ms).toLocaleString()` as Bun prints it: always en-US
-/// (`M/D/YYYY, h:mm:ss AM`) in the process time zone (`TZ`, else the system's).
-pub fn locale_string(ms: f64) -> String {
-    locale_string_in(ms, jiff::tz::TimeZone::system())
-}
-
-fn locale_string_in(ms: f64, tz: jiff::tz::TimeZone) -> String {
-    let ms = ms.trunc() as i64; // TimeClip
-    let Ok(ts) = jiff::Timestamp::from_millisecond(ms) else {
-        return "Invalid Date".to_owned();
-    };
-    let t = ts.to_zoned_datetime(tz);
-    let hour12 = match t.hour() % 12 {
-        0 => 12,
-        h => h,
-    };
-    let meridiem = if t.hour() < 12 { "AM" } else { "PM" };
-    format!(
-        "{}/{}/{}, {}:{:02}:{:02} {}",
-        t.month(),
-        t.day(),
-        t.year(),
-        hour12,
-        t.minute(),
-        t.second(),
-        meridiem
-    )
+/// The deploy time for the card's tooltip, in UTC (`2025-01-01 12:00 UTC`).
+pub fn utc_string(ms: i64) -> String {
+    match jiff::Timestamp::from_millisecond(ms) {
+        Ok(ts) => ts.strftime("%Y-%m-%d %H:%M UTC").to_string(),
+        Err(_) => String::new(),
+    }
 }
 
 /// `escapeHtml`: `& < > "` (not `'`).
@@ -251,8 +213,8 @@ pub fn escape_html(s: &str) -> String {
     out
 }
 
-/// The page body, byte-identical to the TS template.
-pub fn render(cards: &[SiteCard], now: f64) -> String {
+/// The page.
+pub fn render(cards: &[SiteCard], now: i64) -> String {
     let grid = if cards.is_empty() {
         r#"<p class="empty">No sites found in <code>./sites</code> yet.</p>"#.to_owned()
     } else {
@@ -262,14 +224,14 @@ pub fn render(cards: &[SiteCard], now: f64) -> String {
     format!("{PAGE_HEAD}{grid}\n</body>\n</html>")
 }
 
-fn render_card(c: &SiteCard, now: f64) -> String {
+fn render_card(c: &SiteCard, now: i64) -> String {
     let url = escape_html(&c.url);
     let title = escape_html(&c.title);
     let sub = escape_html(&c.host);
     let deployed = match c.deployed_at {
         Some(ts) => format!(
             "<span class=\"deployed\" title=\"{}\">Deployed {}</span>",
-            escape_html(&locale_string(ts)),
+            escape_html(&utc_string(ts)),
             escape_html(&time_ago(ts, now))
         ),
         None => String::new(),
@@ -375,7 +337,7 @@ mod tests {
             Some("x")
         );
         assert_eq!(find_title("<title><title>y</title>").as_deref(), Some("y"));
-        assert_eq!(find_title("<title> \u{FEFF} </title>"), None);
+        assert_eq!(find_title("<title> \t\n </title>"), None);
         assert_eq!(find_title("<title>x"), None);
         assert_eq!(find_title("<title >x</title>"), None);
         let long = format!("{}<title>late</title>", "é".repeat(4090));
@@ -386,8 +348,8 @@ mod tests {
 
     #[test]
     fn relative_times() {
-        let now = 1_000_000_000_000.0;
-        let ago = |s: f64| time_ago(now - s * 1000.0, now);
+        let now = 1_000_000_000_000;
+        let ago = |s: f64| time_ago(now - (s * 1000.0) as i64, now);
         assert_eq!(ago(0.0), "just now");
         assert_eq!(ago(44.4), "just now");
         assert_eq!(ago(-500.0), "just now");
@@ -404,7 +366,7 @@ mod tests {
 
     #[test]
     fn sorting() {
-        let card = |name: &str, at: Option<f64>| SiteCard {
+        let card = |name: &str, at: Option<i64>| SiteCard {
             name: name.into(),
             host: String::new(),
             url: String::new(),
@@ -414,9 +376,9 @@ mod tests {
         let mut v = vec![
             card("b", None),
             card("a", None),
-            card("c", Some(5.0)),
-            card("d", Some(9.5)),
-            card("e", Some(5.0)),
+            card("c", Some(5)),
+            card("d", Some(9)),
+            card("e", Some(5)),
         ];
         sort_cards(&mut v);
         let names: Vec<&str> = v.iter().map(|c| c.name.as_str()).collect();
@@ -424,22 +386,9 @@ mod tests {
     }
 
     #[test]
-    fn locale_format() {
-        use jiff::tz::{Offset, TimeZone};
-        // Expected strings are Bun 1.4's `new Date(ms).toLocaleString()` output.
-        assert_eq!(
-            locale_string_in(1735689600000.0, TimeZone::UTC),
-            "1/1/2025, 12:00:00 AM"
-        );
-        assert_eq!(
-            locale_string_in(1735732800999.9, TimeZone::UTC),
-            "1/1/2025, 12:00:00 PM"
-        );
-        let kolkata = TimeZone::fixed(Offset::from_seconds(19800).expect("offset"));
-        assert_eq!(
-            locale_string_in(1735732800000.0, kolkata),
-            "1/1/2025, 5:30:00 PM"
-        );
+    fn utc_format() {
+        assert_eq!(utc_string(1735689600000), "2025-01-01 00:00 UTC");
+        assert_eq!(utc_string(1735732800999), "2025-01-01 12:00 UTC");
     }
 
     #[test]
@@ -452,7 +401,7 @@ mod tests {
 
     #[test]
     fn empty_page_shape() {
-        let page = render(&[], 0.0);
+        let page = render(&[], 0);
         assert!(page.starts_with("<!doctype html>\n<html lang=\"en\">\n<head>\n"));
         assert!(page.ends_with(
             "  <header>\n    <h1>Sites</h1>\n  </header>\n  <p class=\"empty\">No sites found in <code>./sites</code> yet.</p>\n</body>\n</html>"

@@ -392,6 +392,26 @@ these only need setting to tune the shared-host limits.
 | `SINGLEPAGE_RL_WRITE_RPS` | `20` | Sustained requests/sec per client for `/__kv` + `/__me/kv` writes. |
 | `SINGLEPAGE_RL_WRITE_BURST` | `60` | Burst allowance for those writes. |
 
+**Reverse proxies** (who the client is)
+
+| Var | Default | Purpose |
+| --- | --- | --- |
+| `SINGLEPAGE_TRUSTED_PROXIES` | `127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7` | Comma-separated IPs or CIDR ranges whose `X-Forwarded-For` / `X-Forwarded-Proto` are believed. Empty trusts nobody. |
+
+A request's client address (the rate-limit key) is the TCP peer, unless the
+peer is a trusted proxy: then `X-Forwarded-For` is read from the right, past
+every trusted hop, and the first untrusted address is the client (the leftmost
+if all are trusted; an entry that isn't an address stops the walk). Addresses
+are compared parsed, so `2001:DB8::1` and `2001:db8:0::1` are one client and an
+IPv4-mapped address is its IPv4 form. `X-Forwarded-Proto: https` (which sets
+the cookie's `Secure` flag and the scheme of URLs the server builds) is
+likewise only believed from a trusted peer. The default covers the Kamal
+deployment (Caddy → kamal-proxy → app over loopback and the Docker network) and
+is safe without a proxy: a client on the public internet is never in those
+ranges, so it can't pick its own address. If the server is reachable directly
+from a private network you don't control, narrow the list to the proxy's
+address.
+
 **Sandbox capacity**
 
 | Var | Default | Purpose |

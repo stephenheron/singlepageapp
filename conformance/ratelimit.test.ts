@@ -24,7 +24,10 @@ async function expect429(r: Response): Promise<void> {
   expect(await r.json()).toEqual({ error: "rate limited" });
 }
 
-/** Distinct client identity per test via X-Forwarded-For (rightmost public entry). */
+/**
+ * Distinct client identity per test via X-Forwarded-For: the suite connects
+ * from loopback, which the default SINGLEPAGE_TRUSTED_PROXIES trusts.
+ */
 let ipN = 0;
 const freshIp = () => `203.0.113.${++ipN}`;
 
@@ -128,7 +131,7 @@ describe("isolation and client identity", () => {
     expect((await srv.fn(b.name, "/x", { headers: xff })).status).toBe(404);
   });
 
-  test("buckets are per client IP (rightmost non-internal X-Forwarded-For entry)", async () => {
+  test("buckets are per client IP (rightmost untrusted X-Forwarded-For entry)", async () => {
     const site = await srv.createSite("rl-ip");
     const ip = freshIp();
     for (let i = 0; i < BURST; i++) await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": ip } });
@@ -137,16 +140,38 @@ describe("isolation and client identity", () => {
     expect((await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": freshIp() } })).status).toBe(404);
     // Prepending a spoofed address doesn't escape the bucket: the rightmost public entry is used.
     await expect429(await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": `198.51.100.77, ${ip}` } }));
-    // Trailing internal hops (the proxy chain) are skipped.
+    // Trailing trusted hops (the proxy chain) are skipped.
     await expect429(await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": `${ip}, 10.0.0.5, 127.0.0.1, 192.168.1.1, 172.16.0.1` } }));
   });
 
-  test("with only internal X-Forwarded-For entries, the socket address is used", async () => {
-    const site = await srv.createSite("rl-socket");
-    // These all fall back to the socket address (127.0.0.1 here), so they share a bucket.
-    const headers = [{ "x-forwarded-for": "10.1.1.1" }, { "x-forwarded-for": "127.0.0.1, 192.168.0.9" }, {}];
+  test("when every X-Forwarded-For hop is trusted, the leftmost is the client", async () => {
+    const site = await srv.createSite("rl-trusted-chain");
+    const headers = [{ "x-forwarded-for": "10.1.1.1" }, { "x-forwarded-for": "10.1.1.1, 192.168.0.9" }, { "x-forwarded-for": "10.1.1.1, 127.0.0.1" }];
     for (const h of headers) expect((await srv.fn(site.name, "/x", { headers: h })).status).toBe(404);
-    await expect429(await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": "fd00::1" } }));
+    await expect429(await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": "10.1.1.1" } }));
+    // Without the header the peer (127.0.0.1) is its own client.
+    expect((await srv.fn(site.name, "/x")).status).toBe(404);
+  });
+
+  test("addresses are compared parsed, not as text", async () => {
+    const site = await srv.createSite("rl-parsed");
+    for (const ip of ["2001:db8::7", "2001:DB8:0:0::7", "2001:0db8::0007"]) {
+      expect((await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": ip } })).status).toBe(404);
+    }
+    await expect429(await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": "2001:db8:0000::7" } }));
+    // An IPv4-mapped IPv6 address is the IPv4 client.
+    const v4 = freshIp();
+    for (let i = 0; i < BURST; i++) await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": v4 } });
+    await expect429(await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": `::ffff:${v4}` } }));
+  });
+
+  test("an entry that isn't an address stops the walk at the hop before it", async () => {
+    const site = await srv.createSite("rl-junk");
+    // "junk" is not an address: the client is 127.0.0.1 (the peer) each time.
+    for (let i = 0; i < BURST; i++) {
+      expect((await srv.fn(site.name, "/x", { headers: { "x-forwarded-for": `${freshIp()}, junk` } })).status).toBe(404);
+    }
+    await expect429(await srv.fn(site.name, "/x"));
   });
 
   test("static files, /__inject.js, /up and the API are never limited", async () => {
@@ -158,6 +183,53 @@ describe("isolation and client identity", () => {
       expect((await srv.fetch(site.name, "/up", { headers: xff })).status).toBe(200);
     }
     for (let i = 0; i < 5; i++) expect((await srv.putFile(site.name, site.deployKey, "public/x.txt", "x")).status).toBe(200);
+  });
+});
+
+describe("untrusted peers (SINGLEPAGE_TRUSTED_PROXIES empty)", () => {
+  let direct: TestServer;
+  beforeAll(async () => {
+    direct = await startServer({
+      env: { SINGLEPAGE_TRUSTED_PROXIES: "", SINGLEPAGE_RL_FN_RPS: "0.0001", SINGLEPAGE_RL_FN_BURST: String(BURST) },
+    });
+  });
+  afterAll(() => direct?.stop());
+
+  test("X-Forwarded-For is ignored: every request is the peer's", async () => {
+    const site = await direct.createSite("rl-direct");
+    for (let i = 0; i < BURST; i++) {
+      const r = await direct.fn(site.name, "/x", { headers: { "x-forwarded-for": freshIp() } });
+      expect(r.status).toBe(404);
+    }
+    await expect429(await direct.fn(site.name, "/x", { headers: { "x-forwarded-for": freshIp() } }));
+  });
+
+  test("X-Forwarded-Proto is ignored: no Secure cookie, http URLs", async () => {
+    const site = await direct.createSite("rl-direct-proto");
+    const r = await direct.fetch(site.name, "/", { headers: { "x-forwarded-proto": "https" } });
+    expect(r.headers.getSetCookie()[0]).not.toContain("Secure");
+    const created = await direct.api("POST", "/api/sites", {
+      token: direct.token,
+      json: { name: "rl-direct-url" },
+      headers: { "x-forwarded-proto": "https" },
+    });
+    expect((await created.json()).url).toStartWith("http://");
+  });
+});
+
+describe("a custom trusted range that excludes the peer", () => {
+  let other: TestServer;
+  beforeAll(async () => {
+    other = await startServer({
+      env: { SINGLEPAGE_TRUSTED_PROXIES: "10.0.0.0/8, 2001:db8::1", SINGLEPAGE_RL_FN_RPS: "0.0001", SINGLEPAGE_RL_FN_BURST: "1" },
+    });
+  });
+  afterAll(() => other?.stop());
+
+  test("a loopback peer outside the configured ranges is not believed", async () => {
+    const site = await other.createSite("rl-custom");
+    expect((await other.fn(site.name, "/x", { headers: { "x-forwarded-for": freshIp() } })).status).toBe(404);
+    await expect429(await other.fn(site.name, "/x", { headers: { "x-forwarded-for": freshIp() } }));
   });
 });
 

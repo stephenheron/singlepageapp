@@ -17,6 +17,7 @@ use sha2::{Digest, Sha256};
 use axum::http::HeaderMap;
 
 use crate::memory::{self, ContextCap};
+use crate::proxy::{DEFAULT_TRUSTED_PROXIES, TrustedProxies};
 
 /// Default global request-body cap: 25 MiB (`MAX_REQUEST_BODY_BYTES`).
 pub const DEFAULT_MAX_BODY_BYTES: u64 = 25 * 1024 * 1024;
@@ -71,6 +72,9 @@ pub struct Config {
     /// checks (trimmed, lowercased, empty entries dropped). Empty means
     /// "whatever `BASE_DOMAIN` resolves to".
     pub public_ips: Vec<String>,
+    /// `SINGLEPAGE_TRUSTED_PROXIES`: peers whose `X-Forwarded-*` headers are
+    /// believed (see [`crate::proxy`]).
+    pub trusted_proxies: TrustedProxies,
     /// TEST SUPPORT, never set in production: `SINGLEPAGE_UNSAFE_TEST_DNS`,
     /// `host=ip,ip;host=ip`. Hosts listed here resolve to exactly these
     /// addresses (`host=` to none) without touching real DNS.
@@ -221,6 +225,15 @@ impl Config {
             .map(|s| s.trim().to_lowercase())
             .filter(|s| !s.is_empty())
             .collect();
+        let proxies_raw = env
+            .get("SINGLEPAGE_TRUSTED_PROXIES")?
+            .unwrap_or_else(|| DEFAULT_TRUSTED_PROXIES.to_owned());
+        let trusted_proxies =
+            TrustedProxies::parse(&proxies_raw).map_err(|_| ConfigError::Invalid {
+                var: "SINGLEPAGE_TRUSTED_PROXIES",
+                value: proxies_raw.clone(),
+                expected: "comma-separated IP addresses or CIDR ranges",
+            })?;
         let test_dns_raw = env.get("SINGLEPAGE_UNSAFE_TEST_DNS")?.unwrap_or_default();
         let unsafe_test_dns = parse_test_dns(&test_dns_raw).map_err(|_| ConfigError::Invalid {
             var: "SINGLEPAGE_UNSAFE_TEST_DNS",
@@ -260,6 +273,7 @@ impl Config {
             rate_limits,
             auth_secret,
             public_ips,
+            trusted_proxies,
             unsafe_test_dns,
             domain_sweep,
             unsafe_test_fetch_hosts,
@@ -267,17 +281,11 @@ impl Config {
         })
     }
 
-    /// The scheme + authority the client reached us on (`requestOrigin`), for
-    /// building absolute URLs. Behind the proxy, `x-forwarded-proto` carries the
-    /// real scheme and `Host` the public authority; the listen port never leaks.
-    pub fn request_origin(&self, headers: &HeaderMap) -> (String, String) {
-        let forwarded = headers
-            .get("x-forwarded-proto")
-            .and_then(|v| v.to_str().ok())
-            .map(|v| v.split(',').next().unwrap_or("").trim())
-            .filter(|s| !s.is_empty());
-        // `new URL(req.url).protocol`: always plain http (TLS ends at the proxy).
-        let scheme = forwarded.unwrap_or("http").to_owned();
+    /// The scheme + authority the client reached us on, for building absolute
+    /// URLs: `https` when a trusted proxy says so ([`crate::proxy::Client`]),
+    /// and the `Host` header's authority (the listen port never leaks).
+    pub fn request_origin(&self, headers: &HeaderMap, https: bool) -> (String, String) {
+        let scheme = if https { "https" } else { "http" }.to_owned();
         let authority = match headers.get("host") {
             Some(h) => String::from_utf8_lossy(h.as_bytes()).into_owned(),
             None => format!("{}:{}", self.base_domain, self.port),
@@ -569,16 +577,35 @@ mod tests {
         let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t")]).expect("config");
         let mut h = HeaderMap::new();
         assert_eq!(
-            c.request_origin(&h),
+            c.request_origin(&h, false),
             ("http".into(), "localhost:3000".into())
         );
         h.insert("host", "a.example:8080".parse().expect("hv"));
-        h.insert("x-forwarded-proto", " https , http".parse().expect("hv"));
         assert_eq!(
-            c.request_origin(&h),
+            c.request_origin(&h, true),
             ("https".into(), "a.example:8080".into())
         );
-        h.insert("x-forwarded-proto", ",https".parse().expect("hv"));
-        assert_eq!(c.request_origin(&h).0, "http");
+    }
+
+    #[test]
+    fn trusted_proxies() {
+        let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t")]).expect("config");
+        assert_eq!(c.trusted_proxies, TrustedProxies::default_ranges());
+        let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_TRUSTED_PROXIES", "")])
+            .expect("config");
+        assert!(!c.trusted_proxies.contains("127.0.0.1".parse().expect("ip")));
+        let c = cfg(&[
+            ("SINGLEPAGE_APP_TOKEN", "t"),
+            ("SINGLEPAGE_TRUSTED_PROXIES", "203.0.113.0/24, 2001:db8::1"),
+        ])
+        .expect("config");
+        assert!(c.trusted_proxies.contains("203.0.113.7".parse().expect("ip")));
+        assert!(!c.trusted_proxies.contains("10.0.0.1".parse().expect("ip")));
+        let err = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_TRUSTED_PROXIES", "10.0.0.0/40")])
+            .expect_err("bad cidr");
+        assert_eq!(
+            err.to_string(),
+            r#"SINGLEPAGE_TRUSTED_PROXIES="10.0.0.0/40" is invalid: expected comma-separated IP addresses or CIDR ranges"#
+        );
     }
 }

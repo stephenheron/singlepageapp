@@ -103,11 +103,12 @@ pub async fn handle_api(
     method: &Method,
     url: &Url,
     headers: &HeaderMap,
+    https: bool,
     body: Body,
 ) -> Res {
     match match_route(method, url.path()) {
         None => error(StatusCode::NOT_FOUND, "not found"),
-        Some(ApiRoute::CreateSite) => create_site(state, headers, body).await,
+        Some(ApiRoute::CreateSite) => create_site(state, headers, https, body).await,
         Some(ApiRoute::DeleteSite { name }) => delete_site(state, headers, &name).await,
         Some(ApiRoute::RotateDeployKey { name }) => rotate_key(state, headers, &name).await,
         Some(ApiRoute::Files { name }) => files(state, method, url, headers, body, &name).await,
@@ -305,7 +306,7 @@ async fn read_body(state: &AppState, body: Body) -> Result<axum::body::Bytes, Bo
     }
 }
 
-async fn create_site(state: &AppState, headers: &HeaderMap, body: Body) -> Res {
+async fn create_site(state: &AppState, headers: &HeaderMap, https: bool, body: Body) -> Res {
     if !is_admin(state, headers) {
         return unauthorized();
     }
@@ -339,7 +340,7 @@ async fn create_site(state: &AppState, headers: &HeaderMap, body: Body) -> Res {
     };
 
     // The public URL from the origin the client reached (never the listen port).
-    let (scheme, authority) = state.config().request_origin(headers);
+    let (scheme, authority) = state.config().request_origin(headers, https);
     #[derive(Serialize)]
     struct Created {
         name: String,

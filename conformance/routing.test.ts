@@ -34,9 +34,9 @@ describe("apex page", () => {
     expect(html).toContain(`<span class="title">My &quot;Fancy&quot; &amp; Site</span>`); // trimmed, HTML-escaped
     expect(html).toContain(`<span class="sub">${a.name}.localhost</span>`);
     expect(html).toContain(`<span class="title">${b.name}</span>`); // falls back to the name
-    // QUIRK: the title attribute is the server's toLocaleString() of the deploy
-    // time (locale/timezone dependent), so only the relative text is pinned.
-    expect(html).toMatch(/<span class="deployed" title="[^"]+">Deployed just now<\/span>/);
+    // The tooltip is the deploy time in UTC.
+    const stamp = new Date().toISOString().slice(0, 10);
+    expect(html).toMatch(new RegExp(`<span class="deployed" title="${stamp} \\d\\d:\\d\\d UTC">Deployed just now</span>`));
     expect(html).toContain(`<iframe src="http://${a.name}.localhost:${srv.port}/"`);
 
     // Scheme from x-forwarded-proto; authority from Host (no internal port leak).
