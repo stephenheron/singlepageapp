@@ -32,7 +32,10 @@ Put HTML/CSS/JS in `public/`. `/` serves `public/index.html`, `/about/` serves
 `public/about/index.html`, and `/about` redirects to `/about/`. Files are
 served for GET and HEAD only, with the content type of their extension, and
 browsers revalidate them on every load (ETag + `Cache-Control: no-cache`), so a
-deploy shows up on the next reload without cache-busting file names.
+deploy shows up on the next reload without cache-busting file names. A missing
+file is a 404 with the JSON body `{"error":"not found"}`; every error from the
+platform's own routes (`/__kv`, `/__me`, `/__fn`, static files) has that
+`{"error": "..."}` shape. (There is no custom 404 page.)
 
 Every served HTML page (`.html` or `.htm`) automatically includes a small client
 module (the tag goes before `</body>`, or at the end) that you can import:
