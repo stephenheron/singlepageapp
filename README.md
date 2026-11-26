@@ -593,8 +593,17 @@ Every deploy after that (the `source` step is needed once per new shell):
 
 ```sh
 set -a; source .kamal/secrets; set +a
-kamal deploy
+kamal release      # deploy the image CI built for HEAD (seconds)
 ```
+
+CI (`.github/workflows/image.yml`) builds the image on every push to `main`
+that touches the server and pushes it tagged with the commit SHA; it needs the
+`KAMAL_REGISTRY_USERNAME`, `KAMAL_REGISTRY_PASSWORD`,
+`SINGLEPAGE_REGISTRY_SERVER` and `SINGLEPAGE_IMAGE` repository secrets. Push,
+wait for the workflow, then `kamal release` (`kamal deploy --skip-push`), with
+a clean working tree at the pushed commit. Without CI, `kamal deploy` builds
+on the server instead: about 12 minutes on one core, and the release build
+needs 2 GB of RAM.
 
 `.kamal/secrets` holds two kinds of keys: registry/app secrets that Kamal
 resolves itself, and deployment config that `deploy.yml` reads via ERB from the

@@ -21,6 +21,14 @@ RUN --mount=type=cache,target=/usr/local/cargo/registry \
     cargo build --release --locked -p singlepage-server \
     && cp target/release/singlepage-server /usr/local/bin/singlepage-server
 
+# --- the binary -----------------------------------------------------------------
+# Only the compiled server. CI (.github/workflows/image.yml) compiles on the
+# runner, where the Rust cache persists, and replaces this stage with
+# `--build-context server-bin=<dir holding singlepage-server>`; BuildKit then
+# skips the build stage entirely.
+FROM scratch AS server-bin
+COPY --from=build /usr/local/bin/singlepage-server /singlepage-server
+
 # --- runtime --------------------------------------------------------------------
 FROM debian:trixie-slim AS release
 
@@ -33,7 +41,7 @@ RUN apt-get update \
     && mkdir -p /app/sites \
     && chown -R app:app /app
 
-COPY --from=build /usr/local/bin/singlepage-server /usr/local/bin/singlepage-server
+COPY --from=server-bin /singlepage-server /usr/local/bin/singlepage-server
 
 # The server resolves sites/ against its working directory: /app/sites, the
 # Kamal volume's mount point. A fresh volume inherits app (UID 1000) ownership.

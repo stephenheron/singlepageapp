@@ -1,7 +1,7 @@
 # Plan: rewrite the server in Rust
 
-Status: phases 1-7 and 9 done on the `rust-rewrite` branch, and the Bun
-server and CLI are deleted; cutover (phase 8) remains. The cleanup that
+Status: phases 1-9 done; production runs the Rust server (cutover
+2026-11-26), and the Bun server and CLI are deleted. The cleanup that
 followed the port is in `docs/rust-cleanup.md`. The sections below record the
 plan as made; "Must stay byte-compatible" no longer binds (see that plan).
 
@@ -116,11 +116,13 @@ in `cli/bundler/README.md` ("Checked-in artifacts").
    the sandbox host over storage (`sandbox_host.rs`) and cron on the `croner`
    crate (`cron.rs`, in UTC). Deliberate differences
    are documented in those modules and pinned in the suite.
-8. **Cutover.** Pending. `Dockerfile` (needs no Bun or npm; Kamal builds it
-   by default). Per `docs/rust-cleanup.md`: build the amd64 image, delete the
-   production site, deploy, recreate the site with the Rust CLI. The Bun image
-   is no longer in the tree (only in git history), so there is no rollback to
-   it; this is a fresh install.
+8. **Cutover.** Done 2026-11-26. Production turned out to host 13 sites,
+   not one; with no migration from `data/db.sqlite`, they were snapshotted
+   (`VACUUM INTO`) and the volume tarred to an offline backup, moved off the
+   volume to `/root/single-page-bun-sites-2026-11-26` on the droplet, and the
+   Rust image deployed to an empty volume. Sites are recreated with the Rust
+   CLI as needed. Images are now built by CI (`.github/workflows/image.yml`)
+   and deployed with `kamal release`; building on the droplet needs 2 GB of RAM.
 9. **CLI.** Done: `cli/singlepage`, its own workspace, with the Rolldown
    bundler from the spike (`cli/bundler`); Rolldown upgrades are gated on the
    corpus test's recorded results (`cli/bundler/README.md`).

@@ -97,7 +97,10 @@ accessories:
       - data:/data # persist issued certs + ACME account across redeploys
       - config:/config
 
-# Convenience: `kamal shell`, `kamal logs-tail`.
+# Convenience: `kamal shell`, `kamal logs-tail`, and `kamal release`, which
+# deploys the image CI built for HEAD (.github/workflows/image.yml) without
+# building. Plain `kamal deploy` still builds on the droplet (see Builder).
 aliases:
+  release: deploy --skip-push
   shell: app exec --interactive --reuse "bash"
   logs-tail: app logs --follow

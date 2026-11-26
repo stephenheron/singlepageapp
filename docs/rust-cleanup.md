@@ -1,6 +1,6 @@
 # Plan: make the Rust port idiomatic (drop Bun-compatibility behaviour)
 
-Status: **in progress** (started 2026-11-26; see Progress). Decisions below
+Status: **done** (2026-11-26; see Progress). Decisions below
 are taken (2026-11-25). Follows `docs/rust-rewrite.md`.
 
 ## Progress
@@ -14,7 +14,7 @@ are taken (2026-11-25). Follows `docs/rust-rewrite.md`.
 - [x] Stage 3: host-call format (design note: `docs/host-calls.md`).
 - [x] Stage 3: native web APIs in the sandbox (design note:
   `docs/sandbox-web-apis.md`).
-- [ ] Cutover.
+- [x] Cutover (2026-11-26; `docs/rust-rewrite.md` phase 8).
 
 The port was done at behavioural parity with the Bun server, so it reproduces a
 lot of behaviour that only existed because the original was JavaScript on Bun.
@@ -224,7 +224,7 @@ Known gaps to fold in while here:
 - The third-party notices (`cli/bundler/THIRD_PARTY_NOTICES`) cover the
   embedded JavaScript packages only (the sandbox runtime has none); Rust crate
   licences need `cargo-about` or similar before either binary is distributed.
-- `Dockerfile` has only been built for arm64.
+- `Dockerfile` has been built for arm64 and amd64 (production).
 
 ## Not in scope
 

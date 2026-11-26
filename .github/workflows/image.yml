@@ -1,0 +1,78 @@
+# Build the server image and push it to the registry, so a deploy only pulls:
+#
+#   kamal release        # alias for `kamal deploy --skip-push` (config/deploy.yml)
+#
+# Kamal deploys the image tagged with the local HEAD's commit SHA, so the commit
+# must be pushed and this workflow finished before you run it.
+#
+# The server is compiled on the runner (where Swatinem/rust-cache keeps the
+# dependency build between runs) and handed to the Dockerfile as its
+# `server-bin` stage, so the image build itself only copies the binary in.
+#
+# Repository settings:
+#   secrets   KAMAL_REGISTRY_USERNAME, KAMAL_REGISTRY_PASSWORD,
+#             SINGLEPAGE_REGISTRY_SERVER, SINGLEPAGE_IMAGE (as in .kamal/secrets;
+#             secrets rather than variables so the public logs mask them)
+
+name: image
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - Cargo.toml
+      - Cargo.lock
+      - crates/**
+      - Dockerfile
+      - .dockerignore
+      - .github/workflows/image.yml
+  workflow_dispatch:
+
+concurrency:
+  group: image-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  image:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    env:
+      IMAGE: ${{ secrets.SINGLEPAGE_REGISTRY_SERVER }}/${{ secrets.SINGLEPAGE_IMAGE }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # Same toolchain as the Dockerfile's build stage.
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100"
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build the server
+        run: |
+          cargo build --release --locked -p singlepage-server
+          mkdir -p dist
+          cp target/release/singlepage-server dist/
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.SINGLEPAGE_REGISTRY_SERVER }}
+          username: ${{ secrets.KAMAL_REGISTRY_USERNAME }}
+          password: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          build-contexts: server-bin=dist
+          platforms: linux/amd64
+          push: true
+          # Kamal checks the service label before deploying an image.
+          labels: service=single-page
+          tags: |
+            ${{ env.IMAGE }}:${{ github.sha }}
+            ${{ env.IMAGE }}:latest
