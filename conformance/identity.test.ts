@@ -237,6 +237,8 @@ describe("/__me/kv", () => {
     const big = await srv.fetch(a.name, "/__me/kv/big", { method: "PUT", jar, body: "a".repeat(256 * 1024 + 1) });
     expect(big.status).toBe(413);
     expect(await big.json()).toEqual({ error: "value too large" });
+    // ...and nothing was stored.
+    expect((await srv.fetch(a.name, "/__me/kv/big", { jar })).status).toBe(404);
   });
 
   test("malformed percent-encoding in the key is 400, as for /__kv", async () => {

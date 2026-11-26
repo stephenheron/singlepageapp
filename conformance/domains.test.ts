@@ -193,6 +193,11 @@ describe("lifecycle (offline: domains stay pending)", () => {
       // primary:false on add clears that domain's flag only.
       await dom(t.name, "", { method: "POST", json: { domain: first, primary: false } });
       expect((await expectJson(await dom(t.name), 200)).domains.every((d: any) => !d.primary)).toBe(true);
+      // A new domain added with primary:false stays non-primary even with no primary.
+      const unclaimed = invalidName();
+      const ru = await expectJson(await dom(t.name, "", { method: "POST", json: { domain: unclaimed, primary: false } }), 201);
+      expect(ru.domain.primary).toBe(false);
+      expect((await expectJson(await dom(t.name), 200)).domains.every((d: any) => !d.primary)).toBe(true);
       // A non-boolean primary is ignored (default rule: primary when none is).
       const fourth = invalidName();
       const r4 = await expectJson(await dom(t.name, "", { method: "POST", json: { domain: fourth, primary: "yes" } }), 201);
