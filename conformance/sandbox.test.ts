@@ -5,7 +5,7 @@
 //
 // fetch reaches a local target server through SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
-import { createHash, createHmac } from "node:crypto";
+import { createHash, createHmac, createSign, createVerify, generateKeyPairSync } from "node:crypto";
 import { startServer, NETWORK, type TestServer, type CreatedSite } from "./harness.ts";
 
 const FIVE_MB = 5 * 1024 * 1024;
@@ -216,6 +216,76 @@ describe("web APIs", () => {
     });
   });
 
+  test("crypto.subtle verifies HS256, RS256, ES256 and ES384 JWTs signed by Node, and signs ones Node verifies", async () => {
+    const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
+    const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 });
+    const p256 = generateKeyPairSync("ec", { namedCurve: "P-256" });
+    const p384 = generateKeyPairSync("ec", { namedCurve: "P-384" });
+    const jwt = (alg: string, sign: (input: string) => Buffer) => {
+      const input = `${b64url(JSON.stringify({ alg, typ: "JWT" }))}.${b64url(JSON.stringify({ sub: alg }))}`;
+      return `${input}.${b64url(sign(input))}`;
+    };
+    const tokens = {
+      HS256: jwt("HS256", (i) => createHmac("sha256", "s3cret").update(i).digest()),
+      RS256: jwt("RS256", (i) => createSign("sha256").update(i).sign(rsa.privateKey)),
+      ES256: jwt("ES256", (i) => createSign("sha256").update(i).sign({ key: p256.privateKey, dsaEncoding: "ieee-p1363" })),
+      ES384: jwt("ES384", (i) => createSign("sha384").update(i).sign({ key: p384.privateKey, dsaEncoding: "ieee-p1363" })),
+    };
+    const keys = {
+      rsaSpki: rsa.publicKey.export({ type: "spki", format: "der" }).toString("base64"),
+      rsaPkcs8: rsa.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
+      p256Jwk: p256.publicKey.export({ format: "jwk" }),
+      p256Pkcs8: p256.privateKey.export({ type: "pkcs8", format: "der" }).toString("base64"),
+      p384Jwk: p384.publicKey.export({ format: "jwk" }),
+    };
+    const v = await run(`
+      const tokens = ${JSON.stringify(tokens)}, keys = ${JSON.stringify(keys)};
+      const enc = new TextEncoder(), s = crypto.subtle;
+      const bytes = (b64) => Uint8Array.fromBase64(b64);
+      const fromUrl = (b64) => Uint8Array.fromBase64(b64, { alphabet: "base64url" });
+      const toUrl = (buf) => new Uint8Array(buf).toBase64({ alphabet: "base64url", omitPadding: true });
+      const check = async (token, alg, key) => {
+        const [h, p, sig] = token.split(".");
+        const ok = await s.verify(alg, key, fromUrl(sig), enc.encode(h + "." + p));
+        const tampered = await s.verify(alg, key, fromUrl(sig), enc.encode(h + "." + p + "x"));
+        return [ok, tampered, JSON.parse(new TextDecoder().decode(fromUrl(p))).sub];
+      };
+      const rs = { name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" };
+      const es = { name: "ECDSA", namedCurve: "P-256" };
+      const hs = await s.importKey("raw", enc.encode("s3cret"), { name: "HMAC", hash: "SHA-256" }, false, ["verify"]);
+      const rsPub = await s.importKey("spki", bytes(keys.rsaSpki), rs, false, ["verify"]);
+      const esPub = await s.importKey("jwk", keys.p256Jwk, es, false, ["verify"]);
+      const es384 = await s.importKey("jwk", keys.p384Jwk, { name: "ECDSA", namedCurve: "P-384" }, false, ["verify"]);
+      const mine = async (alg, algorithm, key) => {
+        const input = toUrl(enc.encode(JSON.stringify({ alg }))) + "." + toUrl(enc.encode(JSON.stringify({ sub: "sandbox" })));
+        return input + "." + toUrl(await s.sign(algorithm, key, enc.encode(input)));
+      };
+      return {
+        verified: {
+          HS256: await check(tokens.HS256, "HMAC", hs),
+          RS256: await check(tokens.RS256, "RSASSA-PKCS1-v1_5", rsPub),
+          ES256: await check(tokens.ES256, { name: "ECDSA", hash: "SHA-256" }, esPub),
+          ES384: await check(tokens.ES384, { name: "ECDSA", hash: "SHA-384" }, es384),
+        },
+        signed: {
+          RS256: await mine("RS256", "RSASSA-PKCS1-v1_5", await s.importKey("pkcs8", bytes(keys.rsaPkcs8), rs, false, ["sign"])),
+          ES256: await mine("ES256", { name: "ECDSA", hash: "SHA-256" }, await s.importKey("pkcs8", bytes(keys.p256Pkcs8), es, false, ["sign"])),
+        },
+      };`);
+    expect(v.verified).toEqual({
+      HS256: [true, false, "HS256"],
+      RS256: [true, false, "RS256"],
+      ES256: [true, false, "ES256"],
+      ES384: [true, false, "ES384"],
+    });
+    const nodeVerifies = (token: string, verify: (input: string, sig: Buffer) => boolean) => {
+      const [h, p, sig] = token.split(".");
+      return verify(`${h}.${p}`, Buffer.from(sig, "base64url"));
+    };
+    expect(nodeVerifies(v.signed.RS256, (i, sig) => createVerify("sha256").update(i).verify(rsa.publicKey, sig))).toBe(true);
+    expect(nodeVerifies(v.signed.ES256, (i, sig) => createVerify("sha256").update(i).verify({ key: p256.publicKey, dsaEncoding: "ieee-p1363" }, sig))).toBe(true);
+  });
+
   test("structuredClone, queueMicrotask, performance, AbortController", async () => {
     const v = await run(`
       const a = { d: new Date(0), m: new Map([[1, { x: 1 }]]), s: new Set([1]), u: new Uint8Array([1, 2]) };
@@ -361,6 +431,7 @@ describe("__host_* functions (bytes in, bytes out)", () => {
       "__host_fetch",
       "__host_hmac",
       "__host_hmac_verify",
+      "__host_key_import",
       "__host_kv_get",
       "__host_kv_keys",
       "__host_kv_remove",
@@ -368,8 +439,10 @@ describe("__host_* functions (bytes in, bytes out)", () => {
       "__host_kv_set_class",
       "__host_log",
       "__host_random",
+      "__host_sign",
       "__host_sleep",
       "__host_uuid",
+      "__host_verify",
     ]);
   });
 

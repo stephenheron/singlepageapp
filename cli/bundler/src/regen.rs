@@ -38,7 +38,7 @@ use std::{
 use rolldown::{
     BundlerOptions, CodeSplittingMode, InputItem, OutputFormat, Platform, RawMinifyOptions,
 };
-use rolldown_common::{ModuleInfo, NormalModule};
+use rolldown_common::{ModuleInfo, ModuleType, NormalModule};
 use rolldown_plugin::{
     HookNoopReturn, HookResolveIdArgs, HookResolveIdOutput, HookResolveIdReturn, HookUsage, Plugin,
     PluginContext,
@@ -254,6 +254,9 @@ pub fn runtime_artifacts(repo: &Path) -> Result<Vec<Artifact>, String> {
         keep_names: Some(true),
         code_splitting: Some(CodeSplittingMode::Bool(false)),
         define: defines(&[("process.env.NODE_ENV", "\"production\"")]),
+        // `*.lazy.js` sources are imported as text and compiled by the
+        // runtime on first use (`crypto.subtle`), not in every context.
+        module_types: Some([("lazy.js".into(), ModuleType::Text)].into_iter().collect()),
         ..Default::default()
     };
     let (code, inputs) = prebuild(&rt, options, false, &dir)

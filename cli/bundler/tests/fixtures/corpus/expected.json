@@ -61,13 +61,53 @@
     "v4": 4,
     "v5": "9342d47a-1bab-5709-9869-c840b2eac501"
   },
+  "server/jose-es256.ts": {
+    "sub": "u1",
+    "viaSpki": "u1",
+    "fromNode": "from-node",
+    "es384": "from-node",
+    "signatureLength": 86,
+    "wrongKey": "TypeError: CryptoKey does not support this operation, its algorithm.namedCurve must be P-384",
+    "exported": "NotSupportedError"
+  },
+  "server/jose-rs256.ts": {
+    "token": "eyJhbGciOiJSUzI1NiIsImtpZCI6ImsxIn0.eyJyb2xlIjoiYWRtaW4iLCJzdWIiOiJ1MSJ9.Gsn7NwtjexzmDlsGtiQRAwIX0pxf1RpaXAF7UWdo73LKiIEO4j12SV8Iuhl9FoPB0k1gdwuwDMJYm7EFoQg_S7W39BVAIDPcZpY_Jtu34R2EvwziSyx4pvEjcZP34GvO0tXTzLqWxQjyHGmPa6bXXwajZHmiFDJ82hcPX0RibysCOh2nZKlRqNmRWSCLwpojGrzp-VNXE2wndW_hFZK0EXYCQQqc4DucX0K25crZ0QnwL6g8WhDfLBik-_Yd0V6D4rgY3ut0nT97dQ09kT-Y70ghShS9EBg3uKu9kljDXZKlxAmWlMlAaoIOBcN4n5u6AlG6GpoFO7Cvo88vHdamcA",
+    "sub": "u1",
+    "viaJwks": "u1",
+    "fromNode": "from-node",
+    "tampered": "ERR_JWS_SIGNATURE_VERIFICATION_FAILED"
+  },
   "server/jose.ts": {
     "token": "eyJhbGciOiJIUzI1NiJ9.eyJyb2xlIjoiYWRtaW4iLCJzdWIiOiJ1MSJ9.BMWjgrm5rd4vIUI4i4pUdPHjUVXd01j5mnczQbVpRIA",
     "sub": "u1",
     "b64": "aGk_"
   },
+  "server/jwt-es256.ts": {
+    "token": "eyJhbGciOiJFUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSJ9.J5MsMp3eed43HlwrCcrD_IVa1e_vyryX3eXIGRJRCWCqTVQxt-L0N7aQo4Ip18tH4tf5Oks02P_jSgE2MbhWuA",
+    "sub": "u1",
+    "fromNode": "from-node",
+    "es384": "from-node",
+    "details": [
+      "ec",
+      {
+        "namedCurve": "secp384r1"
+      }
+    ],
+    "wrongCurve": "JsonWebTokenError: invalid signature",
+    "tampered": "JsonWebTokenError: invalid signature"
+  },
+  "server/jwt-rs256.ts": {
+    "token": "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSJ9.TDhwSWjApVvSC10UzQOsEEJaakRSAz3ILkfenK-074O7gvfiXPSpZlQNDr5E8LpFr-T5CMV2p5vbqgIzyjNdeU_keNvaSu1C-7dfAbqKu2-KCeA3LYOGCdAfwDLMjHwJHv1Wca4Vev3qln1EnIB9Y2yzUzAwMh-UaIOCDk3U24RK1vSf758k4yAx25ylw_rFwlZBJi_NRaJsENUs12BY2Ndz58y6fXsC5F9AjSsqcxvSNX8zg4wL5UDcKG0SnePZ7oZpD8RfZK_A7kEVIS_pDc5KlpvSW-JU6f_MswLSCIJBl8t8i8ag__SfJAPToqL3fgBe-uvx7W6OHh8mYlNGnA",
+    "sub": "u1",
+    "fromNode": "from-node",
+    "tampered": "JsonWebTokenError: invalid signature",
+    "secretForRsa": "JsonWebTokenError: invalid algorithm",
+    "publicForHs": "JsonWebTokenError: invalid algorithm"
+  },
   "server/jwt.ts": {
-    "error": "Error(\"invalid 'instanceof' right operand\")"
+    "token": "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJ1MSIsInJvbGUiOiJhZG1pbiJ9.q_BrODh5oznsIwn99X32gqoe5GnUz_aGwjq1wAeUMKM",
+    "sub": "u1",
+    "bad": "JsonWebTokenError: invalid signature"
   },
   "server/lodash.js": {
     "chunk": [

@@ -136,6 +136,13 @@ async fn bench() {
         FIVE_MB,
         MIXED_UNIT.len()
     );
+    let keys = format!(
+        "const der = (pem) => Uint8Array.fromBase64(pem.replace(/-----[^-]+-----/g, '').replace(/\\s/g, '')); const RSA_PRIVATE = {}; const RSA_PUBLIC = {}; const EC_PRIVATE = {}; const EC_JWK = {};",
+        serde_json::Value::from(include_str!("fixtures/keys/rsa2048.pkcs8.pem")),
+        serde_json::Value::from(include_str!("fixtures/keys/rsa2048.spki.pem")),
+        serde_json::Value::from(include_str!("fixtures/keys/p256.pkcs8.pem")),
+        serde_json::Value::from(include_str!("fixtures/keys/p256.public.jwk.json")),
+    );
     let time = |setup: &str, op: &str| {
         format!("{setup} const t = Date.now(); {op}; return Date.now() - t;")
     };
@@ -254,6 +261,33 @@ async fn bench() {
                 &format!(
                     "for (let i = 0; i < 100; i++) await (await fetch('{o}/binary')).arrayBuffer()"
                 ),
+            ),
+        ),
+        (
+            "RS256 sign (2048-bit, crypto.subtle) x100",
+            time(
+                &format!(
+                    "{keys} const k = await crypto.subtle.importKey('pkcs8', der(RSA_PRIVATE), {{ name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }}, false, ['sign']); const m = new Uint8Array(200);"
+                ),
+                "for (let i = 0; i < 100; i++) await crypto.subtle.sign('RSASSA-PKCS1-v1_5', k, m)",
+            ),
+        ),
+        (
+            "RS256 verify (2048-bit, crypto.subtle) x100",
+            time(
+                &format!(
+                    "{keys} const a = {{ name: 'RSASSA-PKCS1-v1_5', hash: 'SHA-256' }}; const m = new Uint8Array(200); const s = await crypto.subtle.sign(a, await crypto.subtle.importKey('pkcs8', der(RSA_PRIVATE), a, false, ['sign']), m); const k = await crypto.subtle.importKey('spki', der(RSA_PUBLIC), a, false, ['verify']);"
+                ),
+                "for (let i = 0; i < 100; i++) await crypto.subtle.verify(a, k, s, m)",
+            ),
+        ),
+        (
+            "ES256 sign + verify (crypto.subtle) x100",
+            time(
+                &format!(
+                    "{keys} const c = {{ name: 'ECDSA', namedCurve: 'P-256' }}, a = {{ name: 'ECDSA', hash: 'SHA-256' }}; const sk = await crypto.subtle.importKey('pkcs8', der(EC_PRIVATE), c, false, ['sign']); const pk = await crypto.subtle.importKey('jwk', JSON.parse(EC_JWK), c, false, ['verify']); const m = new Uint8Array(200);"
+                ),
+                "for (let i = 0; i < 100; i++) await crypto.subtle.verify(a, pk, await crypto.subtle.sign(a, sk, m), m)",
             ),
         ),
         (

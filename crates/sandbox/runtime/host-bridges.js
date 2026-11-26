@@ -10,10 +10,15 @@
 //   __host_digest(hash, data) -> Uint8Array    SHA-1/256/384/512
 //   __host_hmac(hash, key, data) -> Uint8Array
 //   __host_hmac_verify(hash, key, data, sig) -> boolean (constant time)
+//   __host_key_import(format, data, curve?) -> { type, kty, der, spki, ... }
+//   __host_sign(scheme, hash, pkcs8, data, encoding) -> Uint8Array
+//   __host_verify(scheme, hash, spki, sig, data, encoding) -> boolean
 //
 // Hashing goes to the host too. Pure-JS hash libraries work in QuickJS but are
 // ~250x slower than native (sha256 of 1 MB: ~500 ms vs 2 ms; pbkdf2 at 100k
 // iterations: ~10 s), which is impractical for real workloads.
+
+import SUBTLE_SOURCE from "./subtle.lazy.js"; // as text (see regen.rs)
 
 const g = globalThis;
 const define = (name, value) =>
@@ -92,73 +97,27 @@ define("clearTimeout", clearTimer);
 define("clearInterval", clearTimer);
 
 // --- crypto --------------------------------------------------------------------
-// getRandomValues + randomUUID, and crypto.subtle's digest and HMAC (enough for
-// JWTs and webhook signatures). Other subtle algorithms reject clearly.
+// getRandomValues and randomUUID are small and here; crypto.subtle and
+// CryptoKey (subtle.lazy.js) are compiled on first use.
 
-const toBytes = (data) => {
-  if (data instanceof ArrayBuffer || data instanceof SharedArrayBuffer) return new Uint8Array(data);
-  if (ArrayBuffer.isView(data)) return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
-  throw new TypeError("data must be an ArrayBuffer or a typed array");
-};
-const toArrayBuffer = (bytes) => bytes.buffer.slice(bytes.byteOffset, bytes.byteOffset + bytes.byteLength);
+const indirectEval = eval;
+let webCrypto;
+const loadWebCrypto = () => webCrypto || (webCrypto = indirectEval(SUBTLE_SOURCE)());
 
-const HASHES = ["SHA-1", "SHA-256", "SHA-384", "SHA-512"];
-const algName = (alg) => String(typeof alg === "object" && alg ? alg.name : alg).toUpperCase();
-const hashName = (alg) => {
-  const name = algName(alg);
-  if (!HASHES.includes(name)) throw new DOMException(`Unsupported hash algorithm: ${name}`, "NotSupportedError");
-  return name;
-};
-
-class CryptoKey {
-  constructor(algorithm, extractable, usages, raw) {
-    this.type = "secret";
-    this.algorithm = algorithm;
-    this.extractable = extractable;
-    this.usages = usages;
-    Object.defineProperty(this, "_raw", { value: raw });
-  }
-}
-Object.defineProperty(CryptoKey.prototype, Symbol.toStringTag, { value: "CryptoKey", configurable: true });
-define("CryptoKey", CryptoKey);
-
-const notSupported = (what) =>
-  Promise.reject(new DOMException(`crypto.subtle.${what} isn't supported in server code (digest and HMAC only)`, "NotSupportedError"));
-const isHmacKey = (key) => key instanceof CryptoKey && key.algorithm.name === "HMAC";
-
-const subtle = {
-  async digest(alg, data) {
-    return toArrayBuffer(__host_digest(hashName(alg), toBytes(data)));
+// An accessor until first read; assigning it replaces it, as for a plain global.
+Object.defineProperty(g, "CryptoKey", {
+  get: () => loadWebCrypto().CryptoKey,
+  set(value) {
+    Object.defineProperty(g, "CryptoKey", { value, writable: true, configurable: true, enumerable: false });
   },
-  async importKey(format, keyData, algorithm, extractable, usages) {
-    if (format !== "raw" || algName(algorithm) !== "HMAC") return notSupported(`importKey(${format}, ${algName(algorithm)})`);
-    const raw = new Uint8Array(toBytes(keyData));
-    return new CryptoKey({ name: "HMAC", hash: { name: hashName(algorithm.hash) }, length: raw.length * 8 }, !!extractable, [...usages], raw);
-  },
-  async exportKey(format, key) {
-    if (format !== "raw" || !(key instanceof CryptoKey)) return notSupported(`exportKey(${format})`);
-    if (!key.extractable) throw new DOMException("key is not extractable", "InvalidAccessError");
-    return toArrayBuffer(key._raw);
-  },
-  async sign(alg, key, data) {
-    if (algName(alg) !== "HMAC" || !isHmacKey(key)) return notSupported(`sign(${algName(alg)})`);
-    return toArrayBuffer(__host_hmac(key.algorithm.hash.name, key._raw, toBytes(data)));
-  },
-  async verify(alg, key, signature, data) {
-    if (algName(alg) !== "HMAC" || !isHmacKey(key)) return notSupported(`verify(${algName(alg)})`);
-    return __host_hmac_verify(key.algorithm.hash.name, key._raw, toBytes(data), toBytes(signature));
-  },
-  encrypt: () => notSupported("encrypt"),
-  decrypt: () => notSupported("decrypt"),
-  generateKey: () => notSupported("generateKey"),
-  deriveKey: () => notSupported("deriveKey"),
-  deriveBits: () => notSupported("deriveBits"),
-  wrapKey: () => notSupported("wrapKey"),
-  unwrapKey: () => notSupported("unwrapKey"),
-};
+  configurable: true,
+  enumerable: false,
+});
 
 define("crypto", {
-  subtle,
+  get subtle() {
+    return loadWebCrypto().subtle;
+  },
   randomUUID: () => __host_uuid(),
   getRandomValues(array) {
     if (!ArrayBuffer.isView(array) || array instanceof Float32Array || array instanceof Float64Array || array instanceof DataView) {

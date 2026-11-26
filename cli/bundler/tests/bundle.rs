@@ -208,7 +208,7 @@ async fn node_crypto_is_the_host_backed_shim() {
             "rnd": 70000,
             "int": true,
             "eq": [true, false],
-            "unsupported": "node:crypto.createCipheriv isn't supported in server code (hashes, HMAC, random and crypto.subtle digest/HMAC are)",
+            "unsupported": "node:crypto.createCipheriv isn't supported in server code (hashes, HMAC, random, KeyObject, RSA and ECDSA signatures, and crypto.subtle are)",
         })
     );
 }

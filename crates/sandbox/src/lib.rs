@@ -20,6 +20,7 @@ mod engine;
 mod fetch;
 mod host;
 mod js;
+mod keys;
 mod paths;
 mod pool;
 pub mod ssrf;

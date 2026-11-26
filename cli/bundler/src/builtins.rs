@@ -145,9 +145,10 @@ pub(crate) fn polyfill(name: &str) -> Option<&'static str> {
 /// `node:crypto`. The obvious library, crypto-browserify, isn't practical: a
 /// working build is ~1.4 MB that takes 55-100 ms to load in each new QuickJS
 /// context and hashes ~250x slower than native (pbkdf2 at 100k iterations:
-/// ~10 s). So this thin shim maps the commonly used, synchronous API onto the
-/// sandbox's host crypto (`__host_crypto` / `__host_random`) and fails loudly
-/// for the rest instead of half-working.
+/// ~10 s). So this thin shim maps the commonly used, synchronous API (hashes,
+/// HMAC, randomness, `KeyObject`, RSA and ECDSA signatures) onto the sandbox's
+/// host crypto (the `__host_*` functions in `docs/host-calls.md`) and fails
+/// loudly for the rest instead of half-working.
 pub(crate) const NODE_CRYPTO_SHIM: &str = include_str!("../shims/node-crypto.js");
 /// Node globals that code commonly uses without importing (`Buffer`).
 /// Prepended (as an import) to every entry, so it evaluates before any of the

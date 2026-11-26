@@ -23,7 +23,12 @@ base64 = "0.23.1"
 sha1 = "0.11.0"
 sha2 = "0.11.2"
 hmac = "0.13.0"
-getrandom = "0.4.3"
+getrandom = { version = "0.4.3", features = ["sys_rng"] }
+# Public-key signatures (RS*, ES256, ES384) and the key formats they come in.
+rsa = { version = "0.10.0", default-features = false, features = ["std", "encoding", "pkcs1v15"] }
+p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa", "pkcs8", "pem"] }
+p384 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa", "pkcs8", "pem"] }
+x509-cert = { version = "0.3.1", default-features = false, features = ["std", "pem"] }
 uuid = { version = "1.29.3", features = ["v4"] }
 
 [dev-dependencies]

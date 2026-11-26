@@ -39,6 +39,7 @@ use super::{
     Session, Settlement,
 };
 use crate::crypto::{self, Hash};
+use crate::keys::{self, Curve, KeyKind, Scheme, SigFormat};
 use crate::{Reply, text};
 
 pub(crate) struct QuickJs;
@@ -465,6 +466,86 @@ fn install_crypto_natives<'js>(g: &Object<'js>, bytes: &Bytes<'js>) -> rquickjs:
             Ok(rquickjs::String::from_str(ctx, &crypto::uuid())?.into_value())
         },
     )?;
+    install_key_natives(g, bytes)
+}
+
+/// Public-key signatures (keys.rs):
+///
+/// - `__host_key_import(format, data, curve?)` -> `{ type: "public" |
+///   "private", kty: "RSA" | "EC", der, spki, modulusLength?,
+///   publicExponent?, namedCurve? }`, where `der` is PKCS#8 (private) or SPKI
+///   (public), `spki` the public half, and `publicExponent` big-endian bytes;
+///   `format` is pem, spki, pkcs8, pkcs1, sec1, jwk (UTF-8 JSON) or raw (an
+///   EC point on `curve`)
+/// - `__host_sign(scheme, hash, pkcs8, data, encoding)` -> Uint8Array
+/// - `__host_verify(scheme, hash, spki, signature, data, encoding)` -> boolean
+///
+/// `scheme` is `RSASSA-PKCS1-v1_5` or `ECDSA`, `encoding` `ieee-p1363` or
+/// `der` (ECDSA signatures only). Bad key material throws an Error; a
+/// malformed signature verifies as false.
+fn install_key_natives<'js>(g: &Object<'js>, bytes: &Bytes<'js>) -> rquickjs::Result<()> {
+    set_fn(g, "__host_key_import", {
+        let b = bytes.clone();
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let format = arg_str(&ctx, &args, 0, "key format")?;
+            let data = b.read(&ctx, args.0.get(1), "key data")?;
+            let curve = match args.0.get(2) {
+                None => None,
+                Some(v) if v.is_undefined() => None,
+                Some(v) => Some(
+                    Curve::parse(&js_string(&ctx, v, "curve")?)
+                        .map_err(|e| throw_error(&ctx, &e))?,
+                ),
+            };
+            let key = keys::import(&format, &data, curve).map_err(|e| throw_error(&ctx, &e))?;
+            let out = Object::new(ctx.clone())?;
+            out.set("type", if key.private { "private" } else { "public" })?;
+            match &key.kind {
+                KeyKind::Rsa {
+                    modulus_bits,
+                    public_exponent,
+                } => {
+                    out.set("kty", "RSA")?;
+                    out.set("modulusLength", *modulus_bits)?;
+                    out.set("publicExponent", Bytes::write(&ctx, public_exponent)?)?;
+                }
+                KeyKind::Ec(c) => {
+                    out.set("kty", "EC")?;
+                    out.set("namedCurve", c.name())?;
+                }
+            }
+            out.set("der", Bytes::write(&ctx, &key.der)?)?;
+            out.set("spki", Bytes::write(&ctx, &key.spki)?)?;
+            Ok(out.into_value())
+        }
+    })?;
+    set_fn(g, "__host_sign", {
+        let b = bytes.clone();
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let scheme = arg_scheme(&ctx, &args, 0)?;
+            let hash = arg_hash(&ctx, &args, 1)?;
+            let key = b.read(&ctx, args.0.get(2), "key")?;
+            let data = b.read(&ctx, args.0.get(3), "data")?;
+            let format = arg_sig_format(&ctx, &args, 4)?;
+            let sig =
+                keys::sign(scheme, hash, &key, &data, format).map_err(|e| throw_error(&ctx, &e))?;
+            Bytes::write(&ctx, &sig)
+        }
+    })?;
+    set_fn(g, "__host_verify", {
+        let b = bytes.clone();
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let scheme = arg_scheme(&ctx, &args, 0)?;
+            let hash = arg_hash(&ctx, &args, 1)?;
+            let key = b.read(&ctx, args.0.get(2), "key")?;
+            let sig = b.read(&ctx, args.0.get(3), "signature")?;
+            let data = b.read(&ctx, args.0.get(4), "data")?;
+            let format = arg_sig_format(&ctx, &args, 5)?;
+            let ok = keys::verify(scheme, hash, &key, &sig, &data, format)
+                .map_err(|e| throw_error(&ctx, &e))?;
+            Ok(Value::new_bool(ctx, ok))
+        }
+    })?;
     Ok(())
 }
 
@@ -635,13 +716,37 @@ fn js_string<'js>(ctx: &Ctx<'js>, v: &Value<'js>, what: &str) -> rquickjs::Resul
     }
 }
 
+/// Argument `i`, which must be a string (a TypeError naming `what` otherwise).
+fn arg_str<'js>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    i: usize,
+    what: &str,
+) -> rquickjs::Result<String> {
+    match args.0.get(i) {
+        Some(v) => js_string(ctx, v, what),
+        None => Err(throw_type(ctx, &format!("{what} must be a string"))),
+    }
+}
+
+/// Argument `i` as a signature scheme name.
+fn arg_scheme<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>, i: usize) -> rquickjs::Result<Scheme> {
+    Scheme::parse(&arg_str(ctx, args, i, "signature algorithm")?).map_err(|e| throw_error(ctx, &e))
+}
+
+/// Argument `i` as a signature encoding name.
+fn arg_sig_format<'js>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    i: usize,
+) -> rquickjs::Result<SigFormat> {
+    SigFormat::parse(&arg_str(ctx, args, i, "signature encoding")?)
+        .map_err(|e| throw_error(ctx, &e))
+}
+
 /// Argument `i` as a Web Crypto hash name.
 fn arg_hash<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>, i: usize) -> rquickjs::Result<Hash> {
-    let name = match args.0.get(i) {
-        Some(v) => js_string(ctx, v, "hash")?,
-        None => return Err(throw_type(ctx, "hash must be a string")),
-    };
-    Hash::parse(&name).map_err(|e| throw_error(ctx, &e))
+    Hash::parse(&arg_str(ctx, args, i, "hash")?).map_err(|e| throw_error(ctx, &e))
 }
 
 /// Argument `i` if it is a string convertible to UTF-8 (not one with a lone

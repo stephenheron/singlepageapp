@@ -2,8 +2,10 @@
 //! run in the real Rust sandbox, and its result must match the one recorded in
 //! `tests/fixtures/corpus/expected.json`. The recorded results were first
 //! taken from Bun's bundles of the same entries (identical to Rolldown's at the
-//! time), so they are what these packages are known to do. This gates Rolldown
-//! and polyfill upgrades (README.md).
+//! time), so they are what these packages are known to do; the JWT entries'
+//! tokens match what the same packages produce under Node, and they verify
+//! tokens Node signed (`keys.ts`). This gates Rolldown and polyfill upgrades
+//! and changes to the sandbox's crypto (README.md).
 //!
 //! Needs the fixture's packages installed (not committed):
 //!
@@ -25,12 +27,7 @@ use singlepage_sandbox::RunResult;
 
 /// Entries that fail in the sandbox, and why. The test fails if one starts
 /// working, so the entry can be removed from here.
-const KNOWN_FAILURES: &[(&str, &str)] = &[(
-    "server/jwt.ts",
-    // jsonwebtoken checks `key instanceof crypto.KeyObject`; the node:crypto
-    // shim (shims/node-crypto.js) has no KeyObject.
-    "invalid 'instanceof' right operand",
-)];
+const KNOWN_FAILURES: &[(&str, &str)] = &[];
 
 const INSTALL: &str = "bun install --frozen-lockfile --cwd cli/bundler/tests/fixtures/corpus";
 

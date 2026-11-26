@@ -390,12 +390,13 @@ async fn the_global_object_is_as_documented() {
 
 /// The host functions site code can see (the text natives are deleted by the
 /// runtime). The runtime, the prelude and the node:crypto shim call them.
-const HOST_FUNCTIONS: [&str; 14] = [
+const HOST_FUNCTIONS: [&str; 17] = [
     "__host_clear_sleep",
     "__host_digest",
     "__host_fetch",
     "__host_hmac",
     "__host_hmac_verify",
+    "__host_key_import",
     "__host_kv_get",
     "__host_kv_keys",
     "__host_kv_remove",
@@ -403,8 +404,10 @@ const HOST_FUNCTIONS: [&str; 14] = [
     "__host_kv_set_class",
     "__host_log",
     "__host_random",
+    "__host_sign",
     "__host_sleep",
     "__host_uuid",
+    "__host_verify",
 ];
 
 #[tokio::test(flavor = "multi_thread")]
@@ -500,6 +503,254 @@ async fn host_random_returns_n_bytes_up_to_64_kb() {
     let u = uuid::Uuid::parse_str(s).unwrap();
     assert_eq!(u.get_version_num(), 4);
     assert_eq!(s, s.to_lowercase());
+}
+
+/// Test keys (tests/fixtures/keys), as JS string constants.
+fn key_constants() -> String {
+    let consts = [
+        (
+            "RSA_PRIVATE",
+            include_str!("fixtures/keys/rsa2048.pkcs8.pem"),
+        ),
+        ("RSA_PUBLIC", include_str!("fixtures/keys/rsa2048.spki.pem")),
+        (
+            "RSA_JWK",
+            include_str!("fixtures/keys/rsa2048.public.jwk.json"),
+        ),
+        ("EC_PRIVATE", include_str!("fixtures/keys/p256.pkcs8.pem")),
+        ("EC_JWK", include_str!("fixtures/keys/p256.public.jwk.json")),
+        (
+            "EC_JWK_PRIVATE",
+            include_str!("fixtures/keys/p256.private.jwk.json"),
+        ),
+        ("P384_PRIVATE", include_str!("fixtures/keys/p384.pkcs8.pem")),
+    ];
+    let mut js = String::from(
+        "const der = (pem) => Uint8Array.fromBase64(pem.replace(/-----[^-]+-----/g, '').replace(/\\s/g, ''));\n",
+    );
+    for (name, text) in consts {
+        js.push_str(&format!("const {name} = {};\n", Value::from(text)));
+    }
+    js
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subtle_rsa_and_ecdsa_sign_and_verify() {
+    let t = setup().await;
+    let v = t
+        .run(&format!(
+            r#"{}
+    const enc = new TextEncoder();
+    const msg = enc.encode("hello sandbox");
+    const rs = {{ name: "RSASSA-PKCS1-v1_5", hash: "SHA-256" }};
+    const rsPriv = await crypto.subtle.importKey("pkcs8", der(RSA_PRIVATE), rs, false, ["sign"]);
+    const rsPub = await crypto.subtle.importKey("spki", der(RSA_PUBLIC), rs, true, ["verify"]);
+    const rsJwk = await crypto.subtle.importKey("jwk", JSON.parse(RSA_JWK), {{ name: "rsassa-pkcs1-v1_5", hash: {{ name: "SHA-256" }} }}, false, ["verify"]);
+    const rsSig = await crypto.subtle.sign("RSASSA-PKCS1-v1_5", rsPriv, msg);
+    const es = {{ name: "ECDSA", namedCurve: "P-256" }};
+    const esPriv = await crypto.subtle.importKey("pkcs8", der(EC_PRIVATE), es, false, ["sign"]);
+    const esJwk = await crypto.subtle.importKey("jwk", JSON.parse(EC_JWK), es, true, ["verify"]);
+    const esJwkPriv = await crypto.subtle.importKey("jwk", JSON.parse(EC_JWK_PRIVATE), es, false, ["sign"]);
+    const raw = enc.encode("");
+    const esSig = await crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-256" }}, esPriv, msg);
+    const esSig2 = await crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-256" }}, esJwkPriv, msg);
+    const p384 = await crypto.subtle.importKey("pkcs8", der(P384_PRIVATE), {{ name: "ECDSA", namedCurve: "P-384" }}, false, ["sign"]);
+    const sig384 = await crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-384" }}, p384, msg);
+    const err = async (f) => {{ try {{ await f(); return "ok"; }} catch (e) {{ return e.name + ": " + e.message; }} }};
+    const spki = new Uint8Array(await crypto.subtle.exportKey("spki", rsPub));
+    return {{
+      rsAlg: rsPub.algorithm, rsType: [rsPriv.type, rsPub.type, rsJwk.type], tag: Object.prototype.toString.call(rsPub),
+      rsLen: rsSig.byteLength,
+      rsOk: [await crypto.subtle.verify("RSASSA-PKCS1-v1_5", rsPub, rsSig, msg), await crypto.subtle.verify(rs, rsJwk, rsSig, msg)],
+      rsBad: await crypto.subtle.verify("RSASSA-PKCS1-v1_5", rsPub, rsSig, enc.encode("x")),
+      esAlg: esJwk.algorithm, esLen: esSig.byteLength,
+      esOk: [
+        await crypto.subtle.verify({{ name: "ECDSA", hash: "SHA-256" }}, esJwk, esSig, msg),
+        await crypto.subtle.verify({{ name: "ECDSA", hash: "SHA-256" }}, esJwk, esSig2, msg),
+      ],
+      esBad: await crypto.subtle.verify({{ name: "ECDSA", hash: "SHA-256" }}, esJwk, new Uint8Array(64), msg),
+      p384Len: sig384.byteLength,
+      spkiRoundTrip: spki.length === der(RSA_PUBLIC).length && spki.every((b, i) => b === der(RSA_PUBLIC)[i]),
+      errors: [
+        await err(() => crypto.subtle.importKey("spki", der(RSA_PRIVATE), rs, false, ["verify"])),
+        await err(() => crypto.subtle.importKey("pkcs8", der(RSA_PUBLIC), rs, false, ["sign"])),
+        await err(() => crypto.subtle.importKey("spki", der(RSA_PUBLIC), rs, false, ["sign"])),
+        await err(() => crypto.subtle.importKey("spki", der(RSA_PUBLIC), es, false, ["verify"])),
+        await err(() => crypto.subtle.importKey("spki", raw, rs, false, ["verify"])),
+        await err(() => crypto.subtle.importKey("jwk", {{ ...JSON.parse(RSA_JWK), alg: "RS384" }}, rs, false, ["verify"])),
+        await err(() => crypto.subtle.importKey("spki", der(RSA_PUBLIC), {{ name: "ECDSA", namedCurve: "P-521" }}, false, ["verify"])),
+        await err(() => crypto.subtle.importKey("spki", der(RSA_PUBLIC), {{ name: "RSA-PSS", hash: "SHA-256" }}, false, ["verify"])),
+        await err(() => crypto.subtle.sign("RSASSA-PKCS1-v1_5", rsPub, msg)),
+        await err(() => crypto.subtle.sign({{ name: "ECDSA", hash: "SHA-256" }}, rsPriv, msg)),
+        await err(() => crypto.subtle.exportKey("pkcs8", rsPriv)),
+        await err(() => crypto.subtle.exportKey("jwk", rsPub)),
+        await err(() => crypto.subtle.generateKey({{ name: "ECDSA", namedCurve: "P-256" }}, true, ["sign"])),
+      ],
+    }};"#,
+            key_constants()
+        ))
+        .await;
+    assert_eq!(
+        v["rsAlg"],
+        json!({ "name": "RSASSA-PKCS1-v1_5", "hash": { "name": "SHA-256" }, "modulusLength": 2048, "publicExponent": { "0": 1, "1": 0, "2": 1 } })
+    );
+    assert_eq!(v["rsType"], json!(["private", "public", "public"]));
+    assert_eq!(v["tag"], "[object CryptoKey]");
+    assert_eq!(v["rsLen"], 256);
+    assert_eq!(v["rsOk"], json!([true, true]));
+    assert_eq!(v["rsBad"], false);
+    assert_eq!(
+        v["esAlg"],
+        json!({ "name": "ECDSA", "namedCurve": "P-256" })
+    );
+    assert_eq!(v["esLen"], 64);
+    assert_eq!(v["esOk"], json!([true, true]));
+    assert_eq!(v["esBad"], false);
+    assert_eq!(v["p384Len"], 96);
+    assert_eq!(v["spkiRoundTrip"], true);
+    assert_eq!(
+        v["errors"],
+        json!([
+            "DataError: invalid or unsupported SPKI public key (RSA, P-256 or P-384)",
+            "DataError: invalid or unsupported PKCS#8 private key (RSA, P-256 or P-384; encrypted keys aren't supported)",
+            "SyntaxError: Invalid key usage: sign",
+            "DataError: the key is not a P-256 key",
+            "DataError: invalid or unsupported SPKI public key (RSA, P-256 or P-384)",
+            "DataError: JWK alg RS384 doesn't match SHA-256",
+            "NotSupportedError: Unsupported namedCurve: P-521 (P-256 or P-384)",
+            "NotSupportedError: crypto.subtle.importKey(spki, RSA-PSS) isn't supported in server code (digest, HMAC, RSASSA-PKCS1-v1_5 and ECDSA only)",
+            "InvalidAccessError: The key does not allow sign",
+            "InvalidAccessError: The key is for RSASSA-PKCS1-v1_5, not ECDSA",
+            "InvalidAccessError: key is not extractable",
+            "NotSupportedError: crypto.subtle.exportKey(jwk) of a public RSASSA-PKCS1-v1_5 key isn't supported in server code (digest, HMAC, RSASSA-PKCS1-v1_5 and ECDSA only)",
+            "NotSupportedError: crypto.subtle.generateKey(ECDSA) isn't supported in server code (digest, HMAC, RSASSA-PKCS1-v1_5 and ECDSA only)",
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn crypto_subtle_and_crypto_key_load_on_first_use() {
+    let t = setup().await;
+    let v = t
+        .run(
+            r#"
+    const before = Object.getOwnPropertyDescriptor(globalThis, "CryptoKey");
+    const same = crypto.subtle === crypto.subtle;
+    const k = await crypto.subtle.importKey("raw", new Uint8Array(8), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+    const isKey = k instanceof CryptoKey;
+    globalThis.CryptoKey = 1;
+    return { lazy: typeof before.get, enumerable: before.enumerable, same, isKey, name: CryptoKey === 1, keys: Object.keys(globalThis).includes("CryptoKey") };"#,
+        )
+        .await;
+    assert_eq!(
+        v,
+        json!({ "lazy": "function", "enumerable": false, "same": true, "isKey": true, "name": true, "keys": false })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subtle_hmac_keys_import_export_and_generate() {
+    let t = setup().await;
+    let v = t
+        .run(
+            r#"
+    const hs = { name: "HMAC", hash: "SHA-256" };
+    const k = await crypto.subtle.generateKey(hs, true, ["sign", "verify"]);
+    const jwk = await crypto.subtle.exportKey("jwk", k);
+    const back = await crypto.subtle.importKey("jwk", jwk, hs, false, ["verify"]);
+    const msg = new TextEncoder().encode("m");
+    const sig = await crypto.subtle.sign("HMAC", k, msg);
+    const err = async (f) => { try { await f(); return "ok"; } catch (e) { return e.name + ": " + e.message; } };
+    return {
+      alg: k.algorithm, jwkKeys: Object.keys(jwk).sort(), alg2: jwk.alg, kLen: Uint8Array.fromBase64(jwk.k, { alphabet: "base64url" }).length,
+      verifies: await crypto.subtle.verify("HMAC", back, sig, msg),
+      big: (await crypto.subtle.generateKey({ name: "HMAC", hash: "SHA-512" }, false, ["sign"])).algorithm.length,
+      errors: [
+        await err(() => crypto.subtle.sign("HMAC", back, msg)),
+        await err(() => crypto.subtle.importKey("jwk", { ...jwk, alg: "HS512" }, hs, false, ["sign"])),
+        await err(() => crypto.subtle.importKey("raw", new Uint8Array(4), { ...hs, length: 8 }, false, ["sign"])),
+        await err(() => crypto.subtle.importKey("raw", new Uint8Array(4), hs, false, ["encrypt"])),
+      ],
+    };"#,
+        )
+        .await;
+    assert_eq!(
+        v,
+        json!({
+            "alg": { "name": "HMAC", "hash": { "name": "SHA-256" }, "length": 512 },
+            "jwkKeys": ["alg", "ext", "k", "key_ops", "kty"], "alg2": "HS256", "kLen": 64,
+            "verifies": true, "big": 1024,
+            "errors": [
+                "InvalidAccessError: The key does not allow sign",
+                "DataError: JWK alg HS512 doesn't match SHA-256",
+                "DataError: HMAC length doesn't match the key",
+                "SyntaxError: Invalid key usage: encrypt",
+            ],
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_key_import_sign_and_verify_check_their_arguments() {
+    let t = setup().await;
+    let v = t
+        .run(&format!(
+            r#"{}
+    const err = (f) => {{ try {{ f(); return "no error"; }} catch (e) {{ return e.constructor.name + ": " + e.message; }} }};
+    const k = __host_key_import("pem", new TextEncoder().encode(EC_PRIVATE));
+    const msg = new Uint8Array([1, 2, 3]);
+    const sig = __host_sign("ECDSA", "SHA-256", k.der, msg, "der");
+    return {{
+      keys: Object.keys(k), type: k.type, kty: k.kty, curve: k.namedCurve,
+      verifies: __host_verify("ECDSA", "SHA-256", k.spki, sig, msg, "der"),
+      junkSig: __host_verify("ECDSA", "SHA-256", k.spki, new Uint8Array([48, 1]), msg, "der"),
+      errors: [
+        err(() => __host_key_import("pem", "text")),
+        err(() => __host_key_import(1, new Uint8Array(0))),
+        err(() => __host_key_import("xml", new Uint8Array(0))),
+        err(() => __host_key_import("pem", new Uint8Array(0))),
+        err(() => __host_key_import("raw", new Uint8Array(65), "P-256")),
+        err(() => __host_key_import("raw", new Uint8Array(65), 256)),
+        err(() => __host_sign("RSA-PSS", "SHA-256", k.der, msg, "der")),
+        err(() => __host_sign("ECDSA", "SHA-256", k.der, msg, "raw")),
+        err(() => __host_sign("ECDSA", "SHA-256", k.spki, msg, "der")),
+        err(() => __host_sign("ECDSA", "SHA-256", k.der, "msg", "der")),
+        err(() => __host_verify("ECDSA", "SHA-256", k.spki, sig, msg)),
+        err(() => __host_verify("RSASSA-PKCS1-v1_5", "SHA-256", k.spki, sig, msg, "der")),
+        err(() => __host_verify("ECDSA", "MD5", k.spki, sig, msg, "der")),
+      ],
+    }};"#,
+            key_constants()
+        ))
+        .await;
+    assert_eq!(
+        v["keys"],
+        json!(["type", "kty", "namedCurve", "der", "spki"])
+    );
+    assert_eq!(
+        (&v["type"], &v["kty"], &v["curve"]),
+        (&json!("private"), &json!("EC"), &json!("P-256"))
+    );
+    assert_eq!(v["verifies"], true);
+    assert_eq!(v["junkSig"], false);
+    assert_eq!(
+        v["errors"],
+        json!([
+            "TypeError: key data must be a Uint8Array",
+            "TypeError: key format must be a string",
+            "Error: unsupported key format \"xml\" (pem, spki, pkcs8, pkcs1, sec1, jwk or raw)",
+            "Error: invalid PEM key",
+            "Error: invalid P-256 point",
+            "TypeError: curve must be a string",
+            "Error: unsupported signature algorithm \"RSA-PSS\" (RSASSA-PKCS1-v1_5 or ECDSA)",
+            "Error: unsupported signature encoding \"raw\" (ieee-p1363 or der)",
+            "Error: invalid or unsupported PKCS#8 private key (RSA, P-256 or P-384; encrypted keys aren't supported)",
+            "TypeError: data must be a Uint8Array",
+            "TypeError: signature encoding must be a string",
+            "Error: RSASSA-PKCS1-v1_5 needs an RSA key",
+            "Error: unsupported hash \"MD5\" (SHA-1, SHA-256, SHA-384 or SHA-512)",
+        ])
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
