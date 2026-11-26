@@ -14,20 +14,42 @@ pub struct StubRoute {
     pub prefix: Option<String>,
     pub status: u16,
     pub body: String,
+    /// Answer this many requests, then stop matching (`None` = forever).
+    pub times: Option<usize>,
 }
 
 impl StubRoute {
-    pub fn from_json(v: &Value) -> StubRoute {
+    /// `method` on exactly `path`, answering `status` with `body` (JSON).
+    pub fn new(method: &str, path: &str, status: u16, body: Value) -> StubRoute {
         StubRoute {
-            method: v["method"].as_str().expect("method").to_string(),
-            path: v["path"].as_str().map(String::from),
-            prefix: v["prefix"].as_str().map(String::from),
-            status: v["status"].as_u64().expect("status") as u16,
-            body: match v.get("text") {
-                Some(t) => t.as_str().expect("text").to_string(),
-                None => v.get("json").map_or("{}".into(), |j| j.to_string()),
-            },
+            method: method.to_string(),
+            path: Some(path.to_string()),
+            prefix: None,
+            status,
+            body: body.to_string(),
+            times: None,
         }
+    }
+
+    /// `method` on any path starting with `prefix`.
+    pub fn prefix(method: &str, prefix: &str, status: u16, body: Value) -> StubRoute {
+        StubRoute {
+            path: None,
+            prefix: Some(prefix.to_string()),
+            ..StubRoute::new(method, "", status, body)
+        }
+    }
+
+    /// A plain-text body instead of JSON.
+    pub fn text(mut self, text: &str) -> StubRoute {
+        self.body = text.to_string();
+        self
+    }
+
+    /// Only answer the first `n` matching requests.
+    pub fn times(mut self, n: usize) -> StubRoute {
+        self.times = Some(n);
+        self
     }
 }
 
@@ -129,14 +151,18 @@ fn handle(conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             headers,
             body,
         });
-        s.routes
-            .iter()
-            .find(|r| {
-                r.method == method
-                    && (r.path.as_deref() == Some(path.as_str())
-                        || r.prefix.as_deref().is_some_and(|p| path.starts_with(p)))
-            })
-            .cloned()
+        let route = s.routes.iter_mut().find(|r| {
+            r.method == method
+                && r.times != Some(0)
+                && (r.path.as_deref() == Some(path.as_str())
+                    || r.prefix.as_deref().is_some_and(|p| path.starts_with(p)))
+        });
+        route.map(|r| {
+            if let Some(n) = r.times.as_mut() {
+                *n -= 1;
+            }
+            r.clone()
+        })
     };
     let (status, body) = route.map_or((599, r#"{"error":"no stub route"}"#.to_string()), |r| {
         (r.status, r.body)

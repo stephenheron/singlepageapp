@@ -1,0 +1,11 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage regen-docs
+exit: 1
+stdout: (empty)
+stderr:
+  | No singlepage.json found here. Run `singlepage init` first.
+requests:
+files:

@@ -1,23 +1,17 @@
-//! End-to-end: the real `singlepage` binary in a temp project against a real
-//! server, for each server in SINGLEPAGE_E2E_SERVERS (default both). With
-//! SINGLEPAGE_E2E_CLI=bun the same scenarios drive `bun src/cli.ts` instead,
-//! which checks the scenarios themselves.
+//! End-to-end: the real `singlepage` binary in a temp project against the
+//! real server.
 
 mod support;
 
 use std::time::Duration;
 
-use support::e2e::{ADMIN, Project, Server, Target, bun_cli, targets};
+use support::e2e::{ADMIN, Project, Server};
 use support::poll;
 
 const WAIT: Duration = Duration::from_secs(20);
 
-fn each_server(f: impl Fn(&Server)) {
-    for target in targets() {
-        let server = Server::start(target);
-        eprintln!("-- {target:?} server on {}", server.port);
-        f(&server);
-    }
+fn with_server(f: impl Fn(&Server)) {
+    f(&Server::start());
 }
 
 /// Poll a site path until `pred(status, body)` holds.
@@ -29,7 +23,7 @@ fn wait_site(
     pred: impl Fn(u16, &str) -> bool,
 ) -> String {
     poll(
-        &format!("{what} ({path} on {:?})", server.target),
+        &format!("{what} ({path})"),
         WAIT,
         || {
             server
@@ -42,7 +36,7 @@ fn wait_site(
 
 #[test]
 fn init_writes_files_and_creates_a_reachable_site() {
-    each_server(|server| {
+    with_server(|server| {
         let p = Project::new("init");
         let r = p.init(server);
         assert!(
@@ -76,7 +70,7 @@ fn init_writes_files_and_creates_a_reachable_site() {
         );
         assert!(p.read("AGENTS.md").contains("<!-- END singlepage -->"));
         #[cfg(unix)]
-        if !bun_cli() {
+        {
             use std::os::unix::fs::PermissionsExt as _;
             let mode = std::fs::metadata(p.path(".singlepage.credentials.json"))
                 .expect("stat")
@@ -120,7 +114,7 @@ fn init_writes_files_and_creates_a_reachable_site() {
 
 #[test]
 fn watch_syncs_files_code_and_reports_build_errors() {
-    each_server(|server| {
+    with_server(|server| {
         let p = Project::new("watch");
         p.init(server);
         let site = p.name.clone();
@@ -258,7 +252,7 @@ fn watch_syncs_files_code_and_reports_build_errors() {
 
 #[test]
 fn rotate_key_replaces_the_deploy_key() {
-    each_server(|server| {
+    with_server(|server| {
         let p = Project::new("rotate");
         p.init(server);
         let old = p.creds()["deployKey"].as_str().expect("key").to_string();
@@ -307,7 +301,7 @@ fn rotate_key_replaces_the_deploy_key() {
 
 #[test]
 fn domains_pending_flow() {
-    each_server(|server| {
+    with_server(|server| {
         let p = Project::new("dompend");
         p.init(server);
         let site = &p.name;
@@ -382,13 +376,7 @@ fn domains_pending_flow() {
 
 #[test]
 fn domains_active_flow() {
-    each_server(|server| {
-        if server.target == Target::Bun {
-            eprintln!(
-                "skip: the Bun server has no SINGLEPAGE_UNSAFE_TEST_DNS, so a domain can't activate offline"
-            );
-            return;
-        }
+    with_server(|server| {
         let p = Project::new("domact");
         p.init(server);
         let site = &p.name;
@@ -443,7 +431,7 @@ fn domains_active_flow() {
 
 #[test]
 fn delete_requires_confirmation() {
-    each_server(|server| {
+    with_server(|server| {
         let p = Project::new("delete");
         p.init(server);
         let site = p.name.clone();

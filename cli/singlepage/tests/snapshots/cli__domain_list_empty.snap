@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain list
+exit: 0
+stdout:
+  | No custom domains for "ds". Add one with `singlepage domain add <domain>`.
+stderr: (empty)
+requests:
+  GET /api/sites/ds/domains
+    authorization: Bearer admin-tok
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds"}

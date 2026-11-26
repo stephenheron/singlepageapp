@@ -1,10 +1,8 @@
-//! End-to-end support: start a real server (Rust or Bun) on an ephemeral port
-//! with a temp sites dir, run the CLI (Rust binary, or `bun src/cli.ts` with
-//! SINGLEPAGE_E2E_CLI=bun) in a temp project, and talk HTTP to sites.
+//! End-to-end support: start the real server on an ephemeral port with a
+//! temp sites dir, run the CLI in a temp project, and talk HTTP to sites.
 //!
-//! SINGLEPAGE_E2E_SERVERS (default `rust,bun`) picks the servers; the Rust
-//! one is the root workspace's `target/release/singlepage-server` (build it
-//! first, from the repo root: `cargo build --release -p singlepage-server`).
+//! The server is the root workspace's `target/release/singlepage-server`
+//! (build it first, from the repo root: `cargo build --release -p singlepage-server`).
 
 use std::io::{BufRead as _, BufReader, Read as _, Write as _};
 use std::net::TcpStream;
@@ -21,35 +19,11 @@ pub const REPO: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../..");
 pub const ADMIN: &str = "e2e-admin-token";
 /// What custom domains must resolve to (SINGLEPAGE_PUBLIC_IPS).
 pub const PUBLIC_IP: &str = "203.0.113.10";
-/// Rust server only: the static DNS map (SINGLEPAGE_UNSAFE_TEST_DNS).
+/// The server's static DNS map (SINGLEPAGE_UNSAFE_TEST_DNS).
 pub const TEST_DNS: &str =
     "shop.e2e-cli.example=203.0.113.10;two.e2e-cli.example=203.0.113.10;pend.e2e-cli.example=";
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Target {
-    Rust,
-    Bun,
-}
-
-pub fn targets() -> Vec<Target> {
-    let spec = std::env::var("SINGLEPAGE_E2E_SERVERS").unwrap_or_else(|_| "rust,bun".into());
-    spec.split(',')
-        .filter(|s| !s.is_empty())
-        .map(|s| match s.trim() {
-            "rust" => Target::Rust,
-            "bun" => Target::Bun,
-            other => panic!("unknown server {other:?} in SINGLEPAGE_E2E_SERVERS"),
-        })
-        .collect()
-}
-
-/// Is the CLI under test the Bun one (validating the scenarios themselves)?
-pub fn bun_cli() -> bool {
-    std::env::var("SINGLEPAGE_E2E_CLI").as_deref() == Ok("bun")
-}
-
 pub struct Server {
-    pub target: Target,
     pub port: u16,
     child: Child,
     _sites: tempfile::TempDir,
@@ -77,28 +51,18 @@ fn collect(r: impl std::io::Read + Send + 'static, into: Arc<Mutex<String>>) -> 
 }
 
 impl Server {
-    pub fn start(target: Target) -> Server {
+    pub fn start() -> Server {
         let sites = tempfile::tempdir().expect("sites dir");
+        let bin = Path::new(REPO).join("target/release/singlepage-server");
+        assert!(
+            bin.exists(),
+            "{} is missing: cargo build --release -p singlepage-server (in the repo root)",
+            bin.display()
+        );
         for _attempt in 0..3 {
             let port = free_port();
-            let mut cmd = match target {
-                Target::Rust => {
-                    let bin = Path::new(REPO).join("target/release/singlepage-server");
-                    assert!(
-                        bin.exists(),
-                        "{} is missing: cargo build --release -p singlepage-server (in the repo root)",
-                        bin.display()
-                    );
-                    let mut c = Command::new(bin);
-                    c.env("SINGLEPAGE_UNSAFE_TEST_DNS", TEST_DNS);
-                    c
-                }
-                Target::Bun => {
-                    let mut c = Command::new("bun");
-                    c.arg("src/index.ts").env("NODE_ENV", "production");
-                    c
-                }
-            };
+            let mut cmd = Command::new(&bin);
+            cmd.env("SINGLEPAGE_UNSAFE_TEST_DNS", TEST_DNS);
             cmd.current_dir(REPO)
                 .env("PORT", port.to_string())
                 .env("BASE_DOMAIN", "localhost")
@@ -118,7 +82,6 @@ impl Server {
             let _ = collect(child.stderr.take().expect("stderr"), log.clone());
             if poll_up(&mut child, port) {
                 return Server {
-                    target,
                     port,
                     child,
                     _sites: sites,
@@ -129,15 +92,14 @@ impl Server {
             let _ = child.wait();
             let out = log.lock().map(|l| l.clone()).unwrap_or_default();
             if !out.contains("in use") && !out.contains("EADDRINUSE") {
-                panic!("{target:?} server did not start:\n{out}");
+                panic!("server did not start:\n{out}");
             }
         }
-        panic!("{target:?} server: no free port after 3 attempts");
+        panic!("server: no free port after 3 attempts");
     }
 
-    /// The API endpoint given to `init`. A hostname, not 127.0.0.1: servers
-    /// build the site URL as `<site>.<Host>`, and `<site>.127.0.0.1` is not a
-    /// valid URL host (both CLIs then fail to print DNS instructions).
+    /// The API endpoint given to `init` (a host name: sites live on its
+    /// subdomains, `<site>.localhost`).
     pub fn endpoint(&self) -> String {
         format!("http://localhost:{}", self.port)
     }
@@ -291,13 +253,7 @@ impl Project {
     }
 
     fn command(&self, args: &[&str]) -> Command {
-        let mut c = if bun_cli() {
-            let mut c = Command::new("bun");
-            c.arg(Path::new(REPO).join("src/cli.ts"));
-            c
-        } else {
-            Command::new(env!("CARGO_BIN_EXE_singlepage"))
-        };
+        let mut c = Command::new(env!("CARGO_BIN_EXE_singlepage"));
         c.args(args)
             .current_dir(&self.dir)
             .env_clear()

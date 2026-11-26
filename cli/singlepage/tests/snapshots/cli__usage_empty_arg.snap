@@ -1,0 +1,11 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage ""
+exit: 0
+stdout:
+  | Usage: singlepage <init|watch|rotate-key|regen-docs|delete|domain>
+stderr: (empty)
+requests:
+files:

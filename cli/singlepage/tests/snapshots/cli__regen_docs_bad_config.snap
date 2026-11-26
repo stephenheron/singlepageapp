@@ -1,0 +1,13 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage regen-docs
+exit: 1
+stdout: (empty)
+stderr:
+  | singlepage.json is missing "endpoint" or "site". Run `singlepage init`.
+requests:
+files:
+  singlepage.json:
+    | {"endpoint":"x","site":""}

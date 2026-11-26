@@ -1,0 +1,14 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage init
+stdin: "http://localhost:1\n"
+exit: 1
+stdout:
+  | Single Page API endpoint [http://localhost]: 
+  | <no trailing newline>
+stderr:
+  | Could not reach http://localhost:1: Connection refused (os error 61)
+requests:
+files:

@@ -1,0 +1,31 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage rotate-key
+exit: 0
+stdout:
+  | 
+  | ✓ Rotated deploy key for "my site".
+  |   Saved to ./.singlepage.credentials.json. The previous key no longer works.
+stderr: (empty)
+requests:
+  POST /api/sites/my%20site/deploy-key
+    authorization: Bearer env-admin
+files:
+  .gitignore:
+    | .singlepage.credentials.json
+  .singlepage.credentials.json:
+    | {
+    |   "deployKey": "new-key",
+    |   "nested": {
+    |     "b": 1,
+    |     "a": [
+    |       1.5,
+    |       2e+21
+    |     ]
+    |   },
+    |   "adminToken": "env-admin"
+    | }
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT//","site":"my site"}

@@ -1,0 +1,18 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain primary example.org
+exit: 0
+stdout:
+  | ✓ example.org is now the primary domain for "ds".
+  |   It takes effect (redirects) once the domain is active.
+stderr: (empty)
+requests:
+  PATCH /api/sites/ds/domains/example.org
+    authorization: Bearer admin-tok
+    content-type: application/json
+    body: "{\"primary\":true}"
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds"}

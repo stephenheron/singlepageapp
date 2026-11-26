@@ -1,0 +1,19 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain primary --none
+exit: 0
+stdout:
+  | ✓ Cleared primary domain (was shop.example.com). No host redirects now.
+stderr: (empty)
+requests:
+  GET /api/sites/ds/domains
+    authorization: Bearer admin-tok
+  PATCH /api/sites/ds/domains/shop.example.com
+    authorization: Bearer admin-tok
+    content-type: application/json
+    body: "{\"primary\":false}"
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds"}

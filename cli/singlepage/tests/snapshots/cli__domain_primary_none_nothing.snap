@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain primary --none
+exit: 0
+stdout:
+  | "ds" has no primary domain.
+stderr: (empty)
+requests:
+  GET /api/sites/ds/domains
+    authorization: Bearer admin-tok
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds"}

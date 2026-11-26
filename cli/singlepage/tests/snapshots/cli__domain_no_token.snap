@@ -1,0 +1,13 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain list
+exit: 1
+stdout: (empty)
+stderr:
+  | An admin token is required to manage domains. Set SINGLEPAGE_APP_TOKEN and retry.
+requests:
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds"}

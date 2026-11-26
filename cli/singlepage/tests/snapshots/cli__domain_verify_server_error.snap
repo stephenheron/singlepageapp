@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain verify x.example.com
+exit: 1
+stdout: (empty)
+stderr:
+  | ✗ Server error 502
+requests:
+  POST /api/sites/ds/domains/x.example.com/verify
+    authorization: Bearer admin-tok
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds"}

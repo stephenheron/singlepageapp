@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain remove Shop.Example.com/x?
+exit: 0
+stdout:
+  | ✓ Removed Shop.Example.com/x? from "ds". Remember to delete its DNS record.
+stderr: (empty)
+requests:
+  DELETE /api/sites/ds/domains/Shop.Example.com%2Fx%3F
+    authorization: Bearer admin-tok
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds"}

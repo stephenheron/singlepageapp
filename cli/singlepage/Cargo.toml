@@ -33,6 +33,7 @@ url = "2.5.9"
 notify = "8.2.2"
 
 [dev-dependencies]
+insta = "1.49.0"
 tempfile = "3.27.0"
 
 [lints.rust]

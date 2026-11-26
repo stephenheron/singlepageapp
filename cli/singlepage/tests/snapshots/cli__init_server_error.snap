@@ -1,0 +1,18 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage init
+stdin: "http://localhost:PORT\n"
+exit: 1
+stdout:
+  | Single Page API endpoint [http://localhost]: 
+  | <no trailing newline>
+stderr:
+  | Server error 409: site exists
+requests:
+  POST /api/sites
+    authorization: Bearer admin-tok
+    content-type: application/json
+    body: "{\"name\":\"proj\"}"
+files:

@@ -1,0 +1,19 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain add shop.example.com --primary
+exit: 0
+stdout:
+  | ✓ Attached shop.example.com to "ds" (primary).
+  | ✓ shop.example.com is active — https://shop.example.com/
+  |   (The first visit takes a moment while the TLS certificate is issued.)
+stderr: (empty)
+requests:
+  POST /api/sites/ds/domains
+    authorization: Bearer admin-tok
+    content-type: application/json
+    body: "{\"domain\":\"shop.example.com\",\"primary\":true}"
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds","url":"http://ds.example.net/"}

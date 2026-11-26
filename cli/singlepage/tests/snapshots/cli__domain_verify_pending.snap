@@ -1,0 +1,21 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain verify "a b.example.com"
+exit: 0
+stdout:
+  | … a b.example.com is pending: null
+  | 
+  |   Point a b.example.com at the server with ONE of:
+  |     a b.example.com  CNAME  ds.<BASE_DOMAIN>     (subdomains like shop.example.com — preferred)
+  |   or, for a bare domain (CNAME isn't allowed there):
+  |     a b.example.com  A     <server IP>
+  |   Behind Cloudflare? Set the record to "DNS only" (grey cloud), or it won't verify.
+stderr: (empty)
+requests:
+  POST /api/sites/ds/domains/a%20b.example.com/verify
+    authorization: Bearer admin-tok
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ds"}
