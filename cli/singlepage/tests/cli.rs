@@ -992,6 +992,12 @@ fn watch_initial() {
                 "export default (req, ctx) => ctx.json({ hello: 1 });\n"
             )
             .file("cron/.gitkeep", "")
+            .route(Route::new(
+                "POST",
+                "/api/sites/ws/preview/link",
+                200,
+                json!({ "url": "http://preview--ws.localhost:3000/?__preview=tok" })
+            ))
             .route(Route::prefix(
                 "PUT",
                 "/api/sites/ws/files?path=public%2Fsub",
@@ -1008,11 +1014,12 @@ fn watch_initial() {
     );
 }
 
-/// Missing sync directories are skipped; watch keeps running.
+/// Missing sync directories are skipped; watch keeps running. (`--live`:
+/// straight to the site, no preview link.)
 #[test]
 fn watch_with_missing_dirs() {
     snap!(
-        cli(&["watch"])
+        cli(&["watch", "--live"])
             .config("ws")
             .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
             .file("public/index.html", "<h1>hi</h1>\n")
@@ -1026,6 +1033,24 @@ fn watch_with_missing_dirs() {
     );
 }
 
+/// A server without previews would put `slot=preview` uploads live, so watch
+/// stops before uploading anything.
+#[test]
+fn watch_server_without_previews() {
+    snap!(
+        cli(&["watch"])
+            .config("ws")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .file("public/index.html", "<h1>hi</h1>\n")
+            .route(Route::new(
+                "POST",
+                "/api/sites/ws/preview/link",
+                404,
+                json!({ "error": "not found" })
+            ))
+    );
+}
+
 /// An upload that fails on the first pass is retried on the next.
 #[test]
 fn watch_retries_a_failed_initial_upload() {
@@ -1036,6 +1061,12 @@ fn watch_retries_a_failed_initial_upload() {
             .file("public/index.html", "<h1>hi</h1>\n")
             .file("server/.keep", "")
             .file("cron/.keep", "")
+            .route(Route::new(
+                "POST",
+                "/api/sites/ws/preview/link",
+                200,
+                json!({ "url": "http://preview--ws.localhost:3000/?__preview=tok" })
+            ))
             .route(
                 Route::prefix(
                     "PUT",

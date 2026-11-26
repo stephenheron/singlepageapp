@@ -1,11 +1,13 @@
-//! The `singlepage` CLI: create a site, deploy and live-sync a project
-//! directory to it, and manage its deploy key and custom domains.
+//! The `singlepage` CLI: create a site, live-sync a project directory to its
+//! preview, promote and roll back releases, and manage its deploy key and
+//! custom domains.
 
 pub mod commands;
 pub mod docs;
 pub mod domain;
 pub mod http;
 pub mod project;
+pub mod releases;
 pub mod sync;
 pub mod ui;
 pub mod watch;
@@ -37,8 +39,61 @@ pub enum Command {
         #[arg(long, value_name = "URL")]
         endpoint: Option<String>,
     },
-    /// Upload the project, then keep the site in sync with local changes.
-    Watch,
+    /// Upload the project to the site's private preview, then keep it in
+    /// sync with local changes.
+    ///
+    /// `singlepage promote` then puts the preview live. .env always goes to
+    /// the site itself: live and preview share it.
+    Watch {
+        /// Sync straight to the live site instead of the preview.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Put the preview live as a new release.
+    ///
+    /// Shows the files that change and asks first. KV data and .env stay as
+    /// they are.
+    Promote {
+        /// A note for the release history.
+        #[arg(short, long)]
+        message: Option<String>,
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// Put an earlier release back live (as a new release).
+    ///
+    /// Defaults to the release before the current one. KV data and .env are
+    /// not rolled back.
+    Rollback {
+        /// The release to restore, e.g. 7 (or v7).
+        #[arg(long, value_name = "RELEASE", value_parser = parse_release)]
+        to: Option<u64>,
+        /// Don't ask for confirmation.
+        #[arg(short, long)]
+        yes: bool,
+    },
+    /// List the site's releases, newest first (`*` is live).
+    Releases {
+        #[command(subcommand)]
+        show: Option<ReleasesCommand>,
+    },
+    /// The files that differ between two releases (or one and the current).
+    Diff {
+        #[arg(value_parser = parse_release)]
+        from: u64,
+        #[arg(value_parser = parse_release)]
+        to: Option<u64>,
+    },
+    /// Record live as it is as a release (after `watch --live`).
+    Release {
+        /// A note for the release history.
+        #[arg(short, long)]
+        message: Option<String>,
+    },
+    /// The site's private preview.
+    #[command(subcommand)]
+    Preview(PreviewCommand),
     /// Issue a new deploy key for the site; the old one stops working.
     RotateKey,
     /// Re-render the agent guide (SKILL.md and the AGENTS.md block).
@@ -51,6 +106,44 @@ pub enum Command {
     /// Manage the site's custom domains.
     #[command(subcommand)]
     Domain(DomainCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum ReleasesCommand {
+    /// One release's files.
+    Show {
+        #[arg(value_parser = parse_release)]
+        release: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum PreviewCommand {
+    /// Print the preview's private link. Anyone with it can open the preview.
+    Url {
+        /// Issue a new link; earlier links and cookies stop working.
+        #[arg(long)]
+        rotate: bool,
+    },
+    /// Empty the preview (files and KV), or with --from-live make it a copy
+    /// of live.
+    Reset {
+        /// Copy live's code and KV data into the preview.
+        #[arg(long)]
+        from_live: bool,
+    },
+    /// Remove the preview. Live is untouched.
+    Delete,
+}
+
+/// A release id: `7` or `v7`.
+fn parse_release(s: &str) -> Result<u64, String> {
+    s.strip_prefix('v')
+        .unwrap_or(s)
+        .parse::<u64>()
+        .ok()
+        .filter(|&n| n >= 1)
+        .ok_or_else(|| format!("{s:?} is not a release (like 7 or v7)"))
 }
 
 #[derive(Debug, Subcommand)]
@@ -94,7 +187,15 @@ pub enum DomainCommand {
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
         Command::Init { endpoint } => commands::init(endpoint).await,
-        Command::Watch => watch::watch().await,
+        Command::Watch { live } => watch::watch(live).await,
+        Command::Promote { message, yes } => releases::promote(message, yes).await,
+        Command::Rollback { to, yes } => releases::rollback(to, yes).await,
+        Command::Releases { show } => {
+            releases::releases(show.map(|ReleasesCommand::Show { release }| release)).await
+        }
+        Command::Diff { from, to } => releases::diff_releases(from, to).await,
+        Command::Release { message } => releases::release(message).await,
+        Command::Preview(cmd) => releases::preview(cmd).await,
         Command::RotateKey => commands::rotate_key().await,
         Command::RegenDocs => commands::regen_docs(),
         Command::Delete => commands::delete().await,

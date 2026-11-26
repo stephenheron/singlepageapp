@@ -6,7 +6,7 @@ mod support;
 
 use std::time::Duration;
 
-use support::e2e::{ADMIN, Project, Server};
+use support::e2e::{ADMIN, Project, Server, http};
 use support::poll;
 
 const WAIT: Duration = Duration::from_secs(20);
@@ -118,7 +118,7 @@ fn watch_syncs_files_code_and_reports_build_errors() {
         "import { greet } from \"../shared/greet.ts\";\nexport default (req: unknown, ctx: any) => ctx.json({ msg: greet(\"ada\") });\n",
     );
 
-    let w = p.spawn(&["watch"], &[]);
+    let w = p.spawn(&["watch", "--live"], &[]);
     w.wait_for("Press Ctrl-C to stop.", 1, WAIT);
     let out = w.stdout();
     // singlepage.json, .env, public/index.html, and server/hi.ts bundled
@@ -453,4 +453,123 @@ fn delete_requires_confirmation() {
     let cfg: serde_json::Value = serde_json::from_str(&p.read("singlepage.json")).expect("config");
     assert!(cfg.get("site").is_none(), "{cfg}");
     assert_eq!(cfg["cron"], serde_json::json!({ "tick": "* * * * *" }));
+}
+
+/// GET a path on the site's preview with its access cookie.
+fn preview_get(server: &Server, site: &str, token: &str, path: &str) -> Option<(u16, String)> {
+    http(
+        server.port,
+        "GET",
+        &format!("preview--{site}.localhost:{}", server.port),
+        path,
+        &[("cookie", &format!("sp_preview={token}"))],
+        b"",
+    )
+}
+
+#[test]
+fn watch_deploys_to_the_preview_then_promote_and_rollback_move_live() {
+    let server = Server::start();
+    let p = Project::new("preview");
+    p.init(&server);
+    let site = p.name.clone();
+    // A git work tree, when git is installed: releases record its commit.
+    let git = |args: &[&str]| {
+        std::process::Command::new("git")
+            .args(["-c", "user.email=e2e@example.com", "-c", "user.name=e2e"])
+            .args(args)
+            .current_dir(p.path("."))
+            .output()
+            .is_ok_and(|o| o.status.success())
+    };
+    let has_git = git(&["init", "-q"]) && git(&["commit", "-q", "--allow-empty", "-m", "start"]);
+    p.write("public/index.html", "<h1>draft</h1>\n");
+    p.write(".env", "SECRET=shared\n");
+    p.write(
+        "server/env.js",
+        "export default (req, ctx) => ctx.json({ s: ctx.env.SECRET ?? null, p: ctx.env.SINGLEPAGE_PREVIEW ?? null });\n",
+    );
+
+    let w = p.spawn(&["watch"], &[]);
+    w.wait_for("Press Ctrl-C to stop.", 1, WAIT);
+    let out = w.stdout();
+    assert!(out.contains("to the preview of site"), "{out}");
+    let url = out
+        .lines()
+        .find_map(|l| l.strip_prefix("Preview: "))
+        .unwrap_or_else(|| panic!("no preview link: {out}"))
+        .to_owned();
+    assert!(url.starts_with(&format!("http://preview--{site}.localhost:{}/?__preview=", server.port)), "{url}");
+    let token = url.split("__preview=").nth(1).expect("token").to_owned();
+    poll("preview page", WAIT, || {
+        preview_get(&server, &site, &token, "/").filter(|(s, b)| *s == 200 && b.contains("<h1>draft</h1>"))
+    });
+    // .env went to the site, and the preview reads it.
+    poll("preview env", WAIT, || {
+        preview_get(&server, &site, &token, "/__fn/env").filter(|(_, b)| b.contains(r#""s":"shared""#))
+    });
+    assert!(
+        preview_get(&server, &site, &token, "/__fn/env").is_some_and(|(_, b)| b.contains(r#""p":"1""#))
+    );
+    assert_eq!(preview_get(&server, &site, "wrong", "/").map(|r| r.0), Some(401));
+    // Live still has the starter page.
+    let (_, live) = server.get(&site, "/").expect("live");
+    assert!(live.contains("New site created by"), "{live}");
+    let r = w.interrupt();
+    assert_eq!(r.code, Some(0), "{r:?}");
+
+    // `preview url` prints the same link.
+    let r = p.run(&["preview", "url"], "", &[]);
+    assert_eq!(r.stdout.trim(), url, "{r:?}");
+
+    // Without confirmation nothing is promoted.
+    let r = p.run(&["promote"], "", &[]);
+    assert_eq!(r.code, Some(1), "{r:?}");
+    assert!(r.stderr.contains("not promoted"), "{r:?}");
+    assert!(r.stdout.contains("  + server/env.js"), "{r:?}");
+    assert!(r.stdout.contains("  ~ public/index.html"), "{r:?}");
+
+    let r = p.run(&["promote", "-y", "-m", "first draft"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("✓ Released v2 to"), "{r:?}");
+    let (_, live) = server.get(&site, "/").expect("live");
+    assert!(live.contains("<h1>draft</h1>"), "{live}");
+    let (_, env) = server.get(&site, "/__fn/env").expect("live fn");
+    assert!(env.contains(r#""s":"shared""#) && env.contains(r#""p":null"#), "{env}");
+
+    let r = p.run(&["releases"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert!(lines[0].starts_with("   RELEASE  WHEN"), "{r:?}");
+    assert!(lines[1].starts_with("*  v2") && lines[1].contains("promote"), "{r:?}");
+    assert!(lines[1].ends_with("first draft"), "{r:?}");
+    assert!(lines[2].starts_with("   v1") && lines[2].contains("baseline"), "{r:?}");
+    if has_git {
+        assert!(lines[1].contains('+'), "the tree has uncommitted files: {r:?}");
+    }
+
+    let r = p.run(&["diff", "1", "v2"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("v1 → v2:") && r.stdout.contains("  + server/env.js"), "{r:?}");
+
+    let r = p.run(&["releases", "show", "2"], "", &[]);
+    assert!(r.stdout.contains("v2 has 3 file(s):") && r.stdout.contains("public/index.html"), "{r:?}");
+
+    let r = p.run(&["rollback", "-y"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("back to v1 (baseline"), "{r:?}");
+    assert!(r.stdout.contains("✓ Live is now v3 (restored from v1)."), "{r:?}");
+    let (_, live) = server.get(&site, "/").expect("live");
+    assert!(live.contains("New site created by"), "{live}");
+
+    let r = p.run(&["rollback", "--to", "9", "-y"], "", &[]);
+    assert_eq!(r.code, Some(1), "{r:?}");
+    assert!(r.stderr.contains("release 9 not found"), "{r:?}");
+
+    let r = p.run(&["preview", "delete"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert_eq!(preview_get(&server, &site, &token, "/").map(|r| r.0), Some(404));
+    let r = p.run(&["promote", "-y"], "", &[]);
+    assert_eq!(r.code, Some(1), "{r:?}");
+    assert!(r.stderr.contains("no preview to promote"), "{r:?}");
 }

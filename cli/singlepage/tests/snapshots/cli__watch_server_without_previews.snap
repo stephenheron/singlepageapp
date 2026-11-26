@@ -1,0 +1,19 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage watch
+exit: 1
+stdout: (empty)
+stderr:
+  | error: http://localhost:PORT doesn't support previews yet; run `singlepage watch --live` to deploy straight to the live site
+requests:
+  POST /api/sites/ws/preview/link
+    authorization: Bearer env-key
+    content-type: application/json
+    body: "{\"rotate\":false}"
+files:
+  public/index.html:
+    | <h1>hi</h1>
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"ws"}

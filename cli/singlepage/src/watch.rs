@@ -11,8 +11,9 @@ use std::time::Duration;
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as _};
 use reqwest::Method;
 
-use crate::http::{Api, Body, Token};
-use crate::project::{CREDS, DEPLOY_KEY_VAR, load_config, load_creds};
+use crate::http::{Api, Body};
+use crate::project::ENV_FILE;
+use crate::releases::{deploy_api, preview_link};
 use crate::sync::{EXTRA_FILES, Engine, Rolldown, SYNC_DIRS, Uploader};
 use crate::ui::Stdio;
 
@@ -21,16 +22,21 @@ const DEBOUNCE: Duration = Duration::from_millis(150);
 /// Periodic safety-net rescan.
 const RECONCILE_EVERY: Duration = Duration::from_millis(2000);
 
-/// Uploads with the site's deploy key.
+/// Uploads with the site's deploy key, to the preview unless `live`.
 pub struct HttpUploader {
     api: Api,
     site: String,
+    live: bool,
 }
 
 impl HttpUploader {
     async fn send(&self, method: Method, rel: &str, body: Body) -> Result<(), String> {
         let mut url = self.api.url(&[&self.site, "files"]);
         url.query_pairs_mut().append_pair("path", rel);
+        // `.env` belongs to the site: live and preview share it.
+        if !self.live && rel != ENV_FILE {
+            url.query_pairs_mut().append_pair("slot", "preview");
+        }
         let res = self
             .api
             .send(method, url, body)
@@ -80,28 +86,48 @@ impl Watches {
     }
 }
 
-pub async fn watch() -> anyhow::Result<()> {
-    let cfg = load_config()?;
-    let Some(key) = crate::project::deploy_key(&load_creds()?) else {
-        anyhow::bail!(
-            "no deploy key in {CREDS} or {DEPLOY_KEY_VAR}; run `singlepage init` (new site) or `singlepage rotate-key` (existing site) to issue one"
-        );
+pub async fn watch(live: bool) -> anyhow::Result<()> {
+    let (cfg, api) = deploy_api()?;
+    let link = if live {
+        None
+    } else {
+        // Shown after the first pass. Fetched first on purpose: a server
+        // without previews ignores `slot=preview` and would write to live.
+        match preview_link(&api, &cfg, false).await {
+            Ok(url) => Some(url),
+            Err(e) if format!("{e}").contains("404: not found") => anyhow::bail!(
+                "{} doesn't support previews yet; run `singlepage watch --live` to deploy straight to the live site",
+                cfg.endpoint_str()
+            ),
+            Err(e) => return Err(e),
+        }
     };
     let project = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
     let up = HttpUploader {
-        api: Api::new(&cfg.endpoint, Token::Deploy, key),
+        api,
         site: cfg.site.clone(),
+        live,
     };
     let engine = Engine::new(project.clone(), up, Rolldown, Stdio);
 
     // 1) The first pass uploads everything; what fails is retried later.
+    let target = if live { "site" } else { "the preview of site" };
     println!(
-        "Uploading {} file(s) to site \"{}\" on {}...",
+        "Uploading {} file(s) to {target} \"{}\" on {}...",
         engine.upload_count(),
         cfg.site,
         cfg.endpoint_str()
     );
     engine.sync_once().await;
+    match &link {
+        Some(url) => {
+            println!();
+            println!("Preview: {url}");
+            println!("  Private: only people with this link can open it.");
+            println!("  `singlepage promote` puts it live.");
+        }
+        None => println!("\nLive: {}", cfg.site_url()?),
+    }
 
     // 2) fs events are only a trigger; reconcile rescans.
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();

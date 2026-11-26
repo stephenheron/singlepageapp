@@ -6,13 +6,17 @@ $ singlepage watch
 exit: 0
 stdout (lines sorted):
   | 
+  | 
+  |   Private: only people with this link can open it.
+  |   `singlepage promote` puts it live.
   |   ↑ public/index.html
   |   ↑ server/data.json
   |   ↑ server/hello.js (bundled)
   |   ↑ server/types.d.ts
   |   ↑ singlepage.json
+  | Preview: http://preview--ws.localhost:3000/?__preview=tok
   | Stopped.
-  | Uploading 7 file(s) to site "ws" on http://localhost:PORT...
+  | Uploading 7 file(s) to the preview of site "ws" on http://localhost:PORT...
   | Watching public/, server/, cron/ and singlepage.json, .env. Press Ctrl-C to stop.
 stderr (lines sorted):
   |       SINGLEPAGE_DEPLOY_KEY
@@ -20,22 +24,26 @@ stderr (lines sorted):
   |   ✗ not syncing .env: it defines operator variables that would leak to the site:
   |   ✗ upload public/sub dir/a b.css → 413: too big
 requests (sorted, repeats collapsed):
-  PUT /api/sites/ws/files?path=public%2Findex.html
+  POST /api/sites/ws/preview/link
+    authorization: Bearer file-key
+    content-type: application/json
+    body: "{\"rotate\":false}"
+  PUT /api/sites/ws/files?path=public%2Findex.html&slot=preview
     authorization: Bearer file-key
     body: "<h1>hi</h1>\n"
-  PUT /api/sites/ws/files?path=public%2Fsub+dir%2Fa+b.css
+  PUT /api/sites/ws/files?path=public%2Fsub+dir%2Fa+b.css&slot=preview
     authorization: Bearer file-key
     body: "body{}"
-  PUT /api/sites/ws/files?path=server%2Fdata.json
+  PUT /api/sites/ws/files?path=server%2Fdata.json&slot=preview
     authorization: Bearer file-key
     body: "{\"a\":1}"
-  PUT /api/sites/ws/files?path=server%2Fhello.js
+  PUT /api/sites/ws/files?path=server%2Fhello.js&slot=preview
     authorization: Bearer file-key
     body: <bundle of server/hello.js>
-  PUT /api/sites/ws/files?path=server%2Ftypes.d.ts
+  PUT /api/sites/ws/files?path=server%2Ftypes.d.ts&slot=preview
     authorization: Bearer file-key
     body: "declare const x: number;\n"
-  PUT /api/sites/ws/files?path=singlepage.json
+  PUT /api/sites/ws/files?path=singlepage.json&slot=preview
     authorization: Bearer file-key
     body: "{\"endpoint\":\"http://localhost:PORT\",\"site\":\"ws\",\"cron\":{}}"
 files:

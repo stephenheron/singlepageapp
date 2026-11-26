@@ -2,12 +2,14 @@
 source: singlepage/tests/cli.rs
 expression: transcript
 ---
-$ singlepage watch
+$ singlepage watch --live
 exit: 0
 stdout (lines sorted):
   | 
+  | 
   |   ↑ public/index.html
   |   ↑ singlepage.json
+  | Live: http://ws.localhost:PORT/
   | Stopped.
   | Uploading 2 file(s) to site "ws" on http://localhost:PORT...
   | Watching public/, server/, cron/ and singlepage.json, .env. Press Ctrl-C to stop.

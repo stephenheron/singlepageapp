@@ -6,18 +6,26 @@ $ singlepage watch
 exit: 0
 stdout (lines sorted):
   | 
+  | 
+  |   Private: only people with this link can open it.
+  |   `singlepage promote` puts it live.
   |   ↑ public/index.html
   |   ↑ singlepage.json
+  | Preview: http://preview--ws.localhost:3000/?__preview=tok
   | Stopped.
-  | Uploading 2 file(s) to site "ws" on http://localhost:PORT...
+  | Uploading 2 file(s) to the preview of site "ws" on http://localhost:PORT...
   | Watching public/, server/, cron/ and singlepage.json, .env. Press Ctrl-C to stop.
 stderr (lines sorted):
   |   ✗ upload public/index.html → 503: try again
 requests (sorted, repeats collapsed):
-  PUT /api/sites/ws/files?path=public%2Findex.html
+  POST /api/sites/ws/preview/link
+    authorization: Bearer env-key
+    content-type: application/json
+    body: "{\"rotate\":false}"
+  PUT /api/sites/ws/files?path=public%2Findex.html&slot=preview
     authorization: Bearer env-key
     body: "<h1>hi</h1>\n"
-  PUT /api/sites/ws/files?path=singlepage.json
+  PUT /api/sites/ws/files?path=singlepage.json&slot=preview
     authorization: Bearer env-key
     body: "{\"endpoint\":\"http://localhost:PORT\",\"site\":\"ws\"}"
 files:

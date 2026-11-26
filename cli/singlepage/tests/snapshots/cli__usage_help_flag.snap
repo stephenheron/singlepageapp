@@ -13,7 +13,13 @@ stdout:
   | 
   | Commands:
   |   init        Create a site for this directory and scaffold the project
-  |   watch       Upload the project, then keep the site in sync with local changes
+  |   watch       Upload the project to the site's private preview, then keep it in sync with local changes
+  |   promote     Put the preview live as a new release
+  |   rollback    Put an earlier release back live (as a new release)
+  |   releases    List the site's releases, newest first (`*` is live)
+  |   diff        The files that differ between two releases (or one and the current)
+  |   release     Record live as it is as a release (after `watch --live`)
+  |   preview     The site's private preview
   |   rotate-key  Issue a new deploy key for the site; the old one stops working
   |   regen-docs  Re-render the agent guide (SKILL.md and the AGENTS.md block)
   |   delete      Permanently delete this project's site on the server
