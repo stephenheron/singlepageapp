@@ -16,16 +16,11 @@
 
 name: image
 
+# Every push to main, not only server changes: `kamal release` deploys the
+# image tagged with HEAD, so every commit on main needs one.
 on:
   push:
     branches: [main]
-    paths:
-      - Cargo.toml
-      - Cargo.lock
-      - crates/**
-      - Dockerfile
-      - .dockerignore
-      - .github/workflows/image.yml
   workflow_dispatch:
 
 concurrency:

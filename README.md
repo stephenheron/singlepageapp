@@ -597,7 +597,7 @@ kamal release      # deploy the image CI built for HEAD (seconds)
 ```
 
 CI (`.github/workflows/image.yml`) builds the image on every push to `main`
-that touches the server and pushes it tagged with the commit SHA; it needs the
+and pushes it tagged with the commit SHA; it needs the
 `KAMAL_REGISTRY_USERNAME`, `KAMAL_REGISTRY_PASSWORD`,
 `SINGLEPAGE_REGISTRY_SERVER` and `SINGLEPAGE_IMAGE` repository secrets. Push,
 wait for the workflow, then `kamal release` (`kamal deploy --skip-push`), with
