@@ -1,5 +1,5 @@
 //! `/__inject.js`: the shared browser client, embedded at build time from
-//! `src/client/inject.js`.
+//! `inject.js` beside this module.
 
 use std::sync::OnceLock;
 
@@ -14,7 +14,7 @@ pub const INJECT_PATH: &str = "/__inject.js";
 
 /// The client source, embedded so the binary always ships with the matching
 /// client.
-pub const INJECT_JS: &str = include_str!("../../../src/client/inject.js");
+pub const INJECT_JS: &str = include_str!("inject.js");
 
 /// GET / HEAD the client: revalidated on every use (`no-cache` plus an ETag),
 /// so a deploy of a new server version is picked up at once.

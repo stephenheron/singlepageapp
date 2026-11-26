@@ -1,8 +1,8 @@
 //! The agent guide `init` / `regen-docs` install, rendered from one template
-//! (src/skill-template.md) into a Claude skill (the
+//! (`skill-template.md` at the crate root) into a Claude skill (the
 //! whole file is ours) and a managed block in AGENTS.md (other content kept).
 
-pub const SKILL_TEMPLATE: &str = include_str!("../../../src/skill-template.md");
+pub const SKILL_TEMPLATE: &str = include_str!("../skill-template.md");
 
 pub const SKILL_DIR: &str = ".claude/skills/singlepage";
 pub const SKILL_FILE: &str = ".claude/skills/singlepage/SKILL.md";

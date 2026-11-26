@@ -11,7 +11,7 @@
 //! | [`sites`]      | Host → site resolution, `site_dir`, TLS ask gate. |
 //! | [`static_files`] | `public/` serving: HTML injection, validators, ranges. |
 //! | [`apex`]       | Apex listing page. |
-//! | [`inject`]     | `/__inject.js` (embedded `src/client/inject.js`). |
+//! | [`inject`]     | `/__inject.js` (embedded `src/inject.js`). |
 //! | [`domains`]    | Custom domains: records, index, DNS checks, sweep. |
 //! | [`kv`]         | Per-site SQLite: KV with classes and quotas, logs, meta. |
 //! | [`kv_route`]   | `/__kv` and the size-limited body reader. |

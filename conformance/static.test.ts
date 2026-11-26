@@ -382,7 +382,7 @@ describe("/__inject.js", () => {
     expect(etag).toMatch(/^"[^"]+"$/);
     expect((await get("/__inject.js", { headers: { "if-none-match": etag } })).status).toBe(304);
     // The body is the repo's shared client file, byte for byte.
-    expect(await r.text()).toBe(readFileSync(join(REPO_ROOT, "src", "client", "inject.js"), "utf8"));
+    expect(await r.text()).toBe(readFileSync(join(REPO_ROOT, "crates", "server", "src", "inject.js"), "utf8"));
   });
 
   test("takes precedence over a site file of the same name", async () => {
