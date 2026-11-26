@@ -1,34 +1,45 @@
 # syntax=docker/dockerfile:1
 
-# single-page — Bun multi-tenant web host.
-# Build context is the repo root; runtime state (sites/) lives on a Kamal volume.
+# single-page: the server (crates/server). Build context is the repo root;
+# runtime state (sites/) lives on the Kamal volume at /app/sites.
+#
+# The sandbox's JS runtime is a checked-in artifact (crates/sandbox/src/js/)
+# and the injected client is embedded from crates/server/src/inject.js, so
+# nothing here needs Bun or npm. .dockerignore keeps the context to what the
+# build reads.
 
-FROM oven/bun:1 AS base
+# --- build ----------------------------------------------------------------------
+FROM rust:1.100-slim-trixie AS build
+WORKDIR /src
+
+# QuickJS and SQLite are compiled from source by their -sys crates (cc only).
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+RUN --mount=type=cache,target=/usr/local/cargo/registry \
+    --mount=type=cache,target=/src/target \
+    cargo build --release --locked -p singlepage-server \
+    && cp target/release/singlepage-server /usr/local/bin/singlepage-server
+
+# --- runtime --------------------------------------------------------------------
+FROM debian:trixie-slim AS release
+
+# ca-certificates: sandbox fetch verifies TLS against the system roots.
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates \
+    && rm -rf /var/lib/apt/lists/* \
+    && groupadd --gid 1000 app \
+    && useradd --uid 1000 --gid 1000 --no-create-home --home-dir /app --shell /usr/sbin/nologin app \
+    && mkdir -p /app/sites \
+    && chown -R app:app /app
+
+COPY --from=build /usr/local/bin/singlepage-server /usr/local/bin/singlepage-server
+
+# The server resolves sites/ against its working directory: /app/sites, the
+# Kamal volume's mount point. A fresh volume inherits app (UID 1000) ownership.
 WORKDIR /app
-
-# --- install production dependencies in an isolated layer -------------------
-FROM base AS install
-COPY package.json bun.lock ./
-RUN bun install --frozen-lockfile --production
-
-# --- final image ------------------------------------------------------------
-FROM base AS release
-ENV NODE_ENV=production
-
-COPY --from=install /app/node_modules ./node_modules
-COPY package.json bun.lock tsconfig.json ./
-COPY src ./src
-
-# sites/ is provided at runtime by a persistent Kamal volume (see config/deploy.yml).
-# Create the mount point and hand it (plus /app) to the non-root `bun` user
-# (UID 1000, ships with the image) so a fresh volume inherits bun ownership and
-# the app can write site files + SQLite. Running as non-root limits the blast
-# radius of a sandbox escape.
-RUN mkdir -p sites && chown -R bun:bun /app
-
-# Drop root: the server only needs to read /app and write /app/sites, and binds
-# port 3000 (>1024), so it needs no privileges.
-USER bun
+# Drop root: only /app/sites needs writing and port 3000 needs no privileges.
+USER app
 
 EXPOSE 3000
-CMD ["bun", "src/index.ts"]
+CMD ["singlepage-server"]

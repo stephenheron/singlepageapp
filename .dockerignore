@@ -1,21 +1,7 @@
-# Keep the build context small and never bake runtime state into the image.
-.git
-.kamal
-.claude
-.cursor
-node_modules
-sites
-# the Rust CLI workspace (not part of the server image)
-cli
-singlepage
-out
-dist
-coverage
-*.lcov
-*.log
-.env*
-.DS_Store
-*.tsbuildinfo
-*.test.ts
-IDEAS.md
-README.md
+# Build context for the Dockerfile: only what the server build reads.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/
+crates/*/target
+crates/**/node_modules

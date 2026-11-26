@@ -1,4 +1,4 @@
-# Kamal config for single-page — a Bun multi-tenant web host.
+# Kamal config for single-page, a multi-tenant web host (the Rust server; image: Dockerfile).
 # Docs: https://kamal-deploy.org
 #
 # TLS for the dynamic *.BASE_DOMAIN subdomains is handled by a Caddy accessory
