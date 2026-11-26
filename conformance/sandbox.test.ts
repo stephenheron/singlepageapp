@@ -286,6 +286,46 @@ describe("web APIs", () => {
     expect(nodeVerifies(v.signed.ES256, (i, sig) => createVerify("sha256").update(i).verify({ key: p256.publicKey, dsaEncoding: "ieee-p1363" }, sig))).toBe(true);
   });
 
+  test("the Fetch classes, URL and AbortSignal follow the web standards", async () => {
+    const v = await run(`
+      const err = (f) => { try { f(); return "no error"; } catch (e) { return e.name; } };
+      const h = new Headers([["B", "2"], ["a", "1"], ["set-cookie", "x=1"], ["b", "3"], ["Set-Cookie", "y=2"]]);
+      const r = Response.json({ ok: true }, { status: 201 });
+      return {
+        headers: [...h], cookies: h.getSetCookie(),
+        json: [r.status, r.headers.get("content-type"), await r.json()],
+        redirect: [Response.redirect("https://h.test/x", 308).status, Response.redirect("https://h.test/x").headers.get("location")],
+        method: new Request("https://h.test", { method: "delete" }).method,
+        url: [URL.parse("nope"), URL.parse("/p", "https://h.test").href, new URLSearchParams("a=1&b=2").size],
+        abort: [AbortSignal.abort().reason.name, AbortSignal.abort("why").reason],
+        errors: [err(() => new Headers({ "bad name": "x" })), err(() => new Request("/relative")), err(() => new Request("https://h.test", { body: "x" })), err(() => new Response("x", { status: 99 })), err(() => atob("*")), err(() => structuredClone(() => 1))],
+      };`);
+    expect(v).toEqual({
+      headers: [["a", "1"], ["b", "2, 3"], ["set-cookie", "x=1"], ["set-cookie", "y=2"]],
+      cookies: ["x=1", "y=2"],
+      json: [201, "application/json", { ok: true }],
+      redirect: [308, "https://h.test/x"],
+      method: "DELETE",
+      url: [null, "https://h.test/p", 2],
+      abort: ["AbortError", "why"],
+      errors: ["TypeError", "TypeError", "TypeError", "RangeError", "InvalidCharacterError", "DataCloneError"],
+    });
+  });
+
+  test("a returned Response.json is sent with its status, type and every cookie", async () => {
+    await srv.upload(s.name, s.deployKey, "server/made.js", `export default () => {
+      const r = Response.json({ made: 1 }, { status: 201 });
+      r.headers.append("set-cookie", "a=1; Path=/");
+      r.headers.append("set-cookie", "b=2; Path=/");
+      return r;
+    };`);
+    const r = await srv.fn(s.name, "/made");
+    expect(r.status).toBe(201);
+    expect(r.headers.get("content-type")).toBe("application/json");
+    expect(r.headers.getSetCookie().filter((c) => !c.startsWith("sp_"))).toEqual(["a=1; Path=/", "b=2; Path=/"]);
+    expect(await r.json()).toEqual({ made: 1 });
+  });
+
   test("structuredClone, queueMicrotask, performance, AbortController", async () => {
     const v = await run(`
       const a = { d: new Date(0), m: new Map([[1, { x: 1 }]]), s: new Set([1]), u: new Uint8Array([1, 2]) };
