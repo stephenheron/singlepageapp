@@ -206,8 +206,8 @@ impl Config {
             |_| true,
         )?;
         let kv_quota = KvQuota {
-            bytes: env.count("SINGLEPAGE_MAX_SITE_KV_BYTES", 5 * 1024 * 1024)?,
-            rows: env.count("SINGLEPAGE_MAX_SITE_KV_ROWS", 10_000)?,
+            bytes: env.count("SINGLEPAGE_MAX_SITE_KV_BYTES", 100 * 1024 * 1024)?,
+            rows: env.count("SINGLEPAGE_MAX_SITE_KV_ROWS", 100_000)?,
             user_keys: env.count("SINGLEPAGE_MAX_USER_KV_KEYS", 100)?,
         };
         let rate_limits = RateLimits {
@@ -398,8 +398,8 @@ mod tests {
         assert_eq!(
             c.kv_quota,
             KvQuota {
-                bytes: 5242880,
-                rows: 10000,
+                bytes: 104857600,
+                rows: 100000,
                 user_keys: 100
             }
         );

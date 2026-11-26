@@ -266,14 +266,8 @@ pub async fn handle_me(
         if method != Method::GET {
             return method_not_allowed();
         }
-        let listed = blocking(move || {
-            Ok(storage
-                .kv_keys(&site)?
-                .into_iter()
-                .filter_map(|k| k.strip_prefix(&ns).map(str::to_owned))
-                .collect::<Vec<_>>())
-        })
-        .await;
+        let id = id.to_owned();
+        let listed = blocking(move || storage.kv_user_keys(&site, &id)).await;
         return match listed {
             Ok(keys) => match serde_json::to_string(&keys) {
                 Ok(b) => http::json(StatusCode::OK, b),

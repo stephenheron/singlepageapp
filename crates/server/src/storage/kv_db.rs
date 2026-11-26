@@ -293,6 +293,20 @@ impl Storage {
         self.with_kv_db(site, |conn| keys(conn, "SELECT key FROM kv ORDER BY key"))
     }
 
+    /// One user's keys (`user:<id>:*`) with the namespace stripped, sorted.
+    /// A range scan on the primary key, so it doesn't read other users' rows.
+    pub fn kv_user_keys(&self, site: &str, id: &str) -> Result<Vec<String>, StorageError> {
+        let prefix = format!("user:{id}:");
+        // The prefix ends in ':', so its keys sort before the same text ending in ';'.
+        let end = format!("user:{id};");
+        self.with_kv_db(site, |conn| {
+            let mut stmt =
+                conn.prepare_cached("SELECT key FROM kv WHERE key >= ? AND key < ? ORDER BY key")?;
+            let rows = stmt.query_map([&prefix, &end], |r| r.get::<_, String>(0))?;
+            rows.map(|k| Ok(k?.split_off(prefix.len()))).collect()
+        })
+    }
+
     /// Client-visible keys (no private, no `user:*`), sorted.
     pub fn kv_visible_keys(&self, site: &str) -> Result<Vec<String>, StorageError> {
         self.with_kv_db(site, |conn| {

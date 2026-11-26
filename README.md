@@ -459,8 +459,8 @@ these only need setting to tune the shared-host limits.
 
 | Var | Default | Purpose |
 | --- | --- | --- |
-| `SINGLEPAGE_MAX_SITE_KV_BYTES` | `5242880` (5 MB) | Max total KV bytes per site. |
-| `SINGLEPAGE_MAX_SITE_KV_ROWS` | `10000` | Max total KV keys per site. |
+| `SINGLEPAGE_MAX_SITE_KV_BYTES` | `104857600` (100 MB) | Max total KV bytes per site. |
+| `SINGLEPAGE_MAX_SITE_KV_ROWS` | `100000` | Max total KV keys per site. |
 | `SINGLEPAGE_MAX_USER_KV_KEYS` | `100` | Max keys per anonymous user (`user:<id>:*`). |
 
 **Per-client rate limits** (token bucket on the expensive/writable routes)
