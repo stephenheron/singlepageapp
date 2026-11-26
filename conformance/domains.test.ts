@@ -10,7 +10,7 @@ import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { mkdtempSync, realpathSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { startServer, NETWORK, uniq, pollUntil, type TestServer, type CreatedSite } from "./harness.ts";
+import { startServer, NETWORK, REPO_ROOT, DEFAULT_CMD, uniq, pollUntil, type TestServer, type CreatedSite } from "./harness.ts";
 
 const SERVER_IP = "203.0.113.10";
 const DNS_TIMEOUT = 30_000; // the add/verify calls do a real (failing) DNS lookup
@@ -644,4 +644,46 @@ describe("re-checks across restarts [static DNS]", () => {
     },
     DNS_TIMEOUT,
   );
+});
+
+describe("SINGLEPAGE_PUBLIC_IPS compares parsed addresses [static DNS]", () => {
+  let ipsrv: TestServer;
+  let s: CreatedSite;
+  const v6 = `${uniq("six")}.example.com`;
+  const mapped = `${uniq("map")}.example.com`;
+  beforeAll(async () => {
+    ipsrv = await startServer({
+      env: {
+        // Non-canonical forms: upper case, explicit zero groups, an IPv4-mapped address.
+        SINGLEPAGE_PUBLIC_IPS: " 2001:DB8:0:0::10 , ::ffff:203.0.113.10 ",
+        SINGLEPAGE_UNSAFE_TEST_DNS: testDns({ [v6]: [OURS_V6], [mapped]: [OURS_V4] }),
+      },
+    });
+    s = await ipsrv.createSite("dom-ips");
+  });
+  afterAll(() => ipsrv?.stop());
+
+  test("answers in canonical form match, and are reported canonically", async () => {
+    for (const domain of [v6, mapped]) {
+      const r = await ipsrv.api("POST", `/api/sites/${s.name}/domains`, { token: ipsrv.token, json: { domain } });
+      const body = await expectJson(r, 201);
+      expect(body.check.ok).toBe(true);
+      expect(body.check.expected).toEqual([OURS_V6, OURS_V4]);
+      expect(body.domain.status).toBe("active");
+    }
+  });
+
+  test("an invalid address stops the server", async () => {
+    const cmd = process.env.CONFORMANCE_SERVER_CMD ?? DEFAULT_CMD;
+    const proc = Bun.spawn(["sh", "-c", `exec ${cmd}`], {
+      cwd: REPO_ROOT,
+      env: { ...process.env, PORT: "0", SINGLEPAGE_APP_TOKEN: "t", SINGLEPAGE_PUBLIC_IPS: "203.0.113.10, example.com" },
+      stdout: "pipe",
+      stderr: "pipe",
+    });
+    expect(await proc.exited).toBe(1);
+    expect((await new Response(proc.stderr as ReadableStream).text()).trim()).toBe(
+      'SINGLEPAGE_PUBLIC_IPS="203.0.113.10, example.com" is invalid: expected comma-separated IP addresses',
+    );
+  });
 });

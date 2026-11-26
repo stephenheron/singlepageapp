@@ -70,9 +70,9 @@ pub struct Config {
     /// SHA-256 of `sp-identity:<admin token>`.
     pub auth_secret: String,
     /// `SINGLEPAGE_PUBLIC_IPS`: this server's addresses for custom-domain DNS
-    /// checks (trimmed, lowercased, empty entries dropped). Empty means
-    /// "whatever `BASE_DOMAIN` resolves to".
-    pub public_ips: Vec<String>,
+    /// checks (comma-separated; empty entries dropped). Empty means "whatever
+    /// `BASE_DOMAIN` resolves to".
+    pub public_ips: Vec<IpAddr>,
     /// `SINGLEPAGE_EVENTS_MAX_PER_SITE` / `SINGLEPAGE_EVENTS_MAX_PER_IP`:
     /// `/__events` socket caps.
     pub event_limits: EventLimits,
@@ -82,7 +82,7 @@ pub struct Config {
     /// TEST SUPPORT, never set in production: `SINGLEPAGE_UNSAFE_TEST_DNS`,
     /// `host=ip,ip;host=ip`. Hosts listed here resolve to exactly these
     /// addresses (`host=` to none) without touching real DNS.
-    pub unsafe_test_dns: HashMap<String, Vec<String>>,
+    pub unsafe_test_dns: HashMap<String, Vec<IpAddr>>,
     /// How often pending custom domains are re-checked: 10 minutes, or
     /// `SINGLEPAGE_DOMAIN_SWEEP_MS` (test support, never set in production).
     pub domain_sweep: Duration,
@@ -114,7 +114,7 @@ pub fn auth_secret(explicit: Option<&str>, app_token: &str) -> String {
 
 /// Parse `SINGLEPAGE_UNSAFE_TEST_DNS` (`host=ip,ip;host=ip`). Hosts are
 /// lowercased without a trailing dot; addresses must parse as IPs.
-pub fn parse_test_dns(raw: &str) -> Result<HashMap<String, Vec<String>>, String> {
+pub fn parse_test_dns(raw: &str) -> Result<HashMap<String, Vec<IpAddr>>, String> {
     let mut map = HashMap::new();
     for entry in raw.split(';').map(str::trim).filter(|e| !e.is_empty()) {
         let (host, ips) = entry
@@ -130,7 +130,7 @@ pub fn parse_test_dns(raw: &str) -> Result<HashMap<String, Vec<String>>, String>
             let parsed: IpAddr = ip
                 .parse()
                 .map_err(|_| format!("{ip:?} (for {host}) is not an IP address"))?;
-            list.push(parsed.to_string());
+            list.push(parsed);
         }
         map.insert(host, list);
     }
@@ -238,13 +238,18 @@ impl Config {
         };
 
         let auth_secret = auth_secret(env.get("SINGLEPAGE_AUTH_SECRET")?.as_deref(), &app_token);
-        let public_ips = env
-            .get("SINGLEPAGE_PUBLIC_IPS")?
-            .unwrap_or_default()
+        let public_ips_raw = env.get("SINGLEPAGE_PUBLIC_IPS")?.unwrap_or_default();
+        let public_ips = public_ips_raw
             .split(',')
-            .map(|s| s.trim().to_lowercase())
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .collect();
+            .map(|s| s.parse::<IpAddr>().map(|ip| ip.to_canonical()))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|_| ConfigError::Invalid {
+                var: "SINGLEPAGE_PUBLIC_IPS",
+                value: public_ips_raw.clone(),
+                expected: "comma-separated IP addresses",
+            })?;
         let proxies_raw = env
             .get("SINGLEPAGE_TRUSTED_PROXIES")?
             .unwrap_or_else(|| DEFAULT_TRUSTED_PROXIES.to_owned());
@@ -537,16 +542,22 @@ mod tests {
             ("SINGLEPAGE_DOMAIN_SWEEP_MS", "250"),
         ])
         .expect("config");
-        assert_eq!(c.public_ips, vec!["203.0.113.10", "2001:db8::1"]);
+        let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
+        assert_eq!(c.public_ips, vec![ip("203.0.113.10"), ip("2001:db8::1")]);
+        let mapped = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_PUBLIC_IPS", "::ffff:203.0.113.10")])
+            .expect("config");
+        assert_eq!(mapped.public_ips, vec![ip("203.0.113.10")]);
         assert_eq!(
             c.unsafe_test_dns.get("a.example"),
-            Some(&vec!["203.0.113.10".to_owned(), "2001:db8::1".to_owned()])
+            Some(&vec![ip("203.0.113.10"), ip("2001:db8::1")])
         );
         assert_eq!(c.unsafe_test_dns.get("none.example"), Some(&vec![]));
         assert_eq!(c.domain_sweep, Duration::from_millis(250));
         for (var, bad) in [
             ("SINGLEPAGE_UNSAFE_TEST_DNS", "a.example"),
             ("SINGLEPAGE_UNSAFE_TEST_DNS", "a.example=nope"),
+            ("SINGLEPAGE_PUBLIC_IPS", "203.0.113.10, example.com"),
+            ("SINGLEPAGE_PUBLIC_IPS", "300.1.1.1"),
             ("SINGLEPAGE_DOMAIN_SWEEP_MS", "0"),
             ("SINGLEPAGE_DOMAIN_SWEEP_MS", "soon"),
             ("SINGLEPAGE_DOMAIN_SWEEP_MS", "1.5"),

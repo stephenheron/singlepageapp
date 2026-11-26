@@ -104,19 +104,6 @@ fn not_attached(domain: &str) -> DomainError {
 
 // --- normalisation -------------------------------------------------------------
 
-/// Node's `isIPv4` (what `isIP` reports for anything without a `:`): four
-/// dot-separated decimal octets 0-255 without leading zeros.
-fn is_ipv4(s: &str) -> bool {
-    let parts: Vec<&str> = s.split('.').collect();
-    parts.len() == 4
-        && parts.iter().all(|p| {
-            !p.is_empty()
-                && p.len() <= 3
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && (p.len() == 1 || !p.starts_with('0'))
-                && p.parse::<u16>().is_ok_and(|n| n <= 255)
-        })
-}
 
 /// `/^(?!-)[a-z0-9-]{1,63}(?<!-)$/`
 fn is_label(l: &str) -> bool {
@@ -133,17 +120,17 @@ fn is_label(l: &str) -> bool {
 /// single labels, numeric TLDs, and anything under `BASE_DOMAIN` or
 /// `.localhost` (served as subdomains already).
 pub fn normalize_domain(input: &str, base_domain: &str) -> Result<String, String> {
-    let lower = crate::js::trim(input).to_lowercase();
+    let lower = input.trim().to_lowercase();
     let d = lower.strip_suffix('.').unwrap_or(&lower);
     if d.is_empty() {
         return Err("a 'domain' is required".into());
     }
     if d.chars()
-        .any(|c| matches!(c, '/' | ':' | '@' | '?' | '#') || crate::js::is_whitespace(c))
+        .any(|c| matches!(c, '/' | ':' | '@' | '?' | '#') || c.is_whitespace())
     {
         return Err("give a bare hostname (no scheme, port, or path)".into());
     }
-    if is_ipv4(d) {
+    if d.parse::<std::net::Ipv4Addr>().is_ok() {
         return Err("IP addresses can't be custom domains".into());
     }
     if d.encode_utf16().count() > 253 {
@@ -174,12 +161,12 @@ pub fn normalize_domain(input: &str, base_domain: &str) -> Result<String, String
 
 // --- DNS ---------------------------------------------------------------------
 
-/// A failed lookup's message (`err.message`).
-pub type DnsResult = Result<Vec<String>, String>;
+/// A hostname's addresses, or a failed lookup's message.
+pub type DnsResult = Result<Vec<IpAddr>, String>;
 pub type DnsFuture<'a> = Pin<Box<dyn Future<Output = DnsResult> + Send + 'a>>;
 
-/// `Resolver`: a hostname's A + AAAA addresses, lowercased (`[]` when it has
-/// none). An error is a lookup that failed, as opposed to "no records".
+/// A hostname's A + AAAA addresses (`[]` when it has none). An error is a
+/// lookup that failed, as opposed to "no records".
 pub trait Resolve: Send + Sync {
     fn lookup<'a>(&'a self, hostname: &'a str) -> DnsFuture<'a>;
 }
@@ -246,7 +233,6 @@ impl HickoryResolver {
                             hickory_resolver::proto::rr::RData::AAAA(a) => Some(IpAddr::V6(a.0)),
                             _ => None,
                         })
-                        .map(|ip| ip.to_string().to_lowercase())
                         .collect::<Vec<_>>()),
                     Err(e) if e.is_no_records_found() => Ok(Vec::new()),
                     Err(e) => Err(e.to_string()),
@@ -267,7 +253,7 @@ impl Resolve for HickoryResolver {
 /// TEST SUPPORT (`SINGLEPAGE_UNSAFE_TEST_DNS`): hosts in `map` resolve to
 /// exactly the listed addresses; everything else goes to `inner`.
 pub struct StaticDns<R> {
-    pub map: HashMap<String, Vec<String>>,
+    pub map: HashMap<String, Vec<IpAddr>>,
     pub inner: R,
 }
 
@@ -303,7 +289,7 @@ pub struct DomainIndex {
     routes: RwLock<Routes>,
     resolver: Box<dyn Resolve>,
     base_domain: String,
-    public_ips: Vec<String>,
+    public_ips: Vec<IpAddr>,
 }
 
 fn read_records(storage: &Storage, site: &str) -> Result<Vec<DomainRecord>, KvError> {
@@ -341,7 +327,7 @@ fn write_records(storage: &Storage, site: &str, records: &[DomainRecord]) -> Res
 }
 
 impl DomainIndex {
-    pub fn new(base_domain: &str, public_ips: Vec<String>, resolver: Box<dyn Resolve>) -> Self {
+    pub fn new(base_domain: &str, public_ips: Vec<IpAddr>, resolver: Box<dyn Resolve>) -> Self {
         DomainIndex {
             owners: Mutex::new(HashMap::new()),
             routes: RwLock::new(Routes::default()),
@@ -517,49 +503,51 @@ impl DomainIndex {
         self.resolver.lookup(&self.base_domain).await
     }
 
-    /// `checkDomain`: at least one address, and every address one of ours (a
-    /// stray record would let ACME validate against another machine).
+    /// At least one address, and every address one of ours (a stray record
+    /// would let ACME validate against another machine). Addresses compare
+    /// as parsed IPs (IPv4-mapped IPv6 as IPv4); they are reported in their
+    /// canonical text form.
     pub async fn check(&self, domain: &str) -> CheckResult {
         let base = &self.base_domain;
-        let fail = |ips: Vec<String>, expected: Vec<String>, error: String| CheckResult {
+        let text = |ips: &[IpAddr]| ips.iter().map(IpAddr::to_string).collect::<Vec<_>>();
+        let fail = |ips: &[IpAddr], expected: &[IpAddr], error: String| CheckResult {
             ok: false,
-            ips,
-            expected,
+            ips: text(ips),
+            expected: text(expected),
             error: Some(error),
         };
+        let canonical = |ips: Vec<IpAddr>| -> Vec<IpAddr> {
+            ips.into_iter().map(|ip| ip.to_canonical()).collect()
+        };
         let expected = match self.server_ips().await {
-            Ok(e) => e,
-            Err(e) => return fail(vec![], vec![], format!("can't resolve {base}: {e}")),
+            Ok(e) => canonical(e),
+            Err(e) => return fail(&[], &[], format!("can't resolve {base}: {e}")),
         };
         if expected.is_empty() {
             return fail(
-                vec![],
-                expected,
+                &[],
+                &expected,
                 format!(
                     "can't determine this server's IPs ({base} has no A/AAAA records; set SINGLEPAGE_PUBLIC_IPS)"
                 ),
             );
         }
         let ips = match self.resolver.lookup(domain).await {
-            Ok(ips) => ips,
-            Err(e) => return fail(vec![], expected, format!("DNS lookup failed: {e}")),
+            Ok(ips) => canonical(ips),
+            Err(e) => return fail(&[], &expected, format!("DNS lookup failed: {e}")),
         };
         if ips.is_empty() {
-            return fail(ips, expected, "no A/AAAA records yet".into());
+            return fail(&ips, &expected, "no A/AAAA records yet".into());
         }
-        let stray: Vec<&str> = ips
-            .iter()
-            .filter(|ip| !expected.contains(ip))
-            .map(String::as_str)
-            .collect();
+        let stray = text(&ips.iter().copied().filter(|ip| !expected.contains(ip)).collect::<Vec<_>>());
         if !stray.is_empty() {
             let error = format!("points at {}, not this server", stray.join(", "));
-            return fail(ips, expected, error);
+            return fail(&ips, &expected, error);
         }
         CheckResult {
             ok: true,
-            ips,
-            expected,
+            ips: text(&ips),
+            expected: text(&expected),
             error: None,
         }
     }
@@ -717,7 +705,7 @@ pub fn start_sweep(state: AppState) -> tokio::task::JoinHandle<()> {
 }
 
 /// The resolver the server uses: real DNS behind the optional test map.
-pub fn default_resolver(test_dns: &HashMap<String, Vec<String>>) -> Box<dyn Resolve> {
+pub fn default_resolver(test_dns: &HashMap<String, Vec<IpAddr>>) -> Box<dyn Resolve> {
     if test_dns.is_empty() {
         Box::new(HickoryResolver::default())
     } else {
@@ -860,7 +848,11 @@ mod tests {
     }
 
     fn ok(ips: &[&str]) -> DnsResult {
-        Ok(ips.iter().map(|s| (*s).to_owned()).collect())
+        Ok(ips.iter().map(|s| s.parse().expect("ip")).collect())
+    }
+
+    fn ips(list: &[&str]) -> Vec<IpAddr> {
+        list.iter().map(|s| s.parse().expect("ip")).collect()
     }
 
     #[tokio::test]
@@ -868,9 +860,10 @@ mod tests {
         let ours = vec!["203.0.113.10".to_owned(), "2001:db8::1".to_owned()];
         let idx = DomainIndex::new(
             "example.net",
-            ours.clone(),
+            ips(&["203.0.113.10", "2001:DB8:0::1"]),
             fixed(&[
                 ("good.example", ok(&["203.0.113.10", "2001:db8::1"])),
+                ("mapped.example", ok(&["::ffff:203.0.113.10"])),
                 (
                     "half.example",
                     ok(&["203.0.113.10", "198.51.100.1", "2001:db8::2"]),
@@ -888,6 +881,10 @@ mod tests {
                 error: None
             }
         );
+        // An IPv4-mapped answer is the IPv4 address.
+        let c = idx.check("mapped.example").await;
+        assert!(c.ok);
+        assert_eq!(c.ips, ["203.0.113.10"]);
         let c = idx.check("half.example").await;
         assert_eq!(
             c.error.as_deref(),
@@ -940,7 +937,7 @@ mod tests {
     #[tokio::test]
     async fn static_map_wins() {
         let map = HashMap::from([
-            ("a.example".to_owned(), vec!["192.0.2.7".to_owned()]),
+            ("a.example".to_owned(), ips(&["192.0.2.7"])),
             ("e.example".to_owned(), vec![]),
         ]);
         let dns = StaticDns {
@@ -970,7 +967,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let st = storage_with_site(dir.path(), "s");
         std::fs::create_dir_all(dir.path().join("t")).expect("mkdir");
-        let idx = DomainIndex::new("localhost", vec!["192.0.2.1".into()], fixed(&[]));
+        let idx = DomainIndex::new("localhost", ips(&["192.0.2.1"]), fixed(&[]));
 
         let a = idx.add(&st, "s", "a.example", None).expect("add");
         assert!(a.primary && a.status == DomainStatus::Pending && a.last_check.is_none());

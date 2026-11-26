@@ -374,7 +374,7 @@ plain-text `ok`.
 | `SINGLEPAGE_DEPLOY_KEY` | — | Fallback deploy key for the CLI (the credentials file wins). |
 | `PORT` | `3000` | Listen port. |
 | `BASE_DOMAIN` | `localhost` | Apex domain; sites are `<site>.<BASE_DOMAIN>`. |
-| `SINGLEPAGE_PUBLIC_IPS` | resolved from `BASE_DOMAIN` | Comma-separated public IPs custom domains must resolve to before activating. |
+| `SINGLEPAGE_PUBLIC_IPS` | resolved from `BASE_DOMAIN` | Comma-separated public IPs custom domains must resolve to before activating. Compared as parsed addresses (any IPv6 spelling, IPv4-mapped as IPv4); an entry that isn't an IP stops the server. |
 
 All of the following are **optional** — sensible defaults ship in the code, and
 these only need setting to tune the shared-host limits.
