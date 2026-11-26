@@ -108,7 +108,7 @@ describe("host routing", () => {
   test("unknown site: static 404 Not found (with an identity cookie)", async () => {
     const r = await srv.fetch("nosuch-site", "/");
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Not found");
+    expect(await r.json()).toEqual({ error: "not found" });
     // QUIRK: an identity cookie is minted even for a site that doesn't exist.
     expect(r.headers.getSetCookie().length).toBe(1);
   });

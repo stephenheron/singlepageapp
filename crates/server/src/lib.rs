@@ -28,7 +28,6 @@
 //! | [`js`]         | —                    | JS built-in semantics the TS code relies on. |
 //! | [`memory`]     | —                    | Host memory detection; sizes the sandbox context cap. |
 //! | [`mime`]       | —                    | Extension → Content-Type for static files. |
-//! | [`node_path`]  | `node:path`          | Lexical `path.resolve` / `join`. |
 
 pub mod apex;
 pub mod api;
@@ -47,7 +46,6 @@ pub mod kv;
 pub mod kv_route;
 pub mod memory;
 pub mod mime;
-pub mod node_path;
 pub mod ratelimit;
 pub mod reserved;
 pub mod sandbox_host;

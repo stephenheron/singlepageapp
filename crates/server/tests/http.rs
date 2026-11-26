@@ -261,8 +261,26 @@ async fn static_files_and_injection() {
         (200, Some("text/css; charset=utf-8"))
     );
     assert_eq!(r.header("content-disposition"), None);
-    assert_eq!(r.header("etag"), None);
-    assert_eq!(r.header("last-modified"), None);
+    assert_eq!(r.header("cache-control"), Some("no-cache"));
+    assert!(r.header("last-modified").is_some());
+    let etag = r.header("etag").expect("etag").to_owned();
+
+    // Revalidation: the same ETag or a date at/after Last-Modified is a 304.
+    let r = s
+        .req("GET", "demo.localhost", "/style.css", &[("If-None-Match", &etag)])
+        .await;
+    assert_eq!((r.status, r.body.len()), (304, 0));
+    assert_eq!(r.header("etag"), Some(etag.as_str()));
+    let lm = s.get("demo.localhost", "/style.css").await;
+    let lm = lm.header("last-modified").expect("last-modified").to_owned();
+    let r = s
+        .req("GET", "demo.localhost", "/style.css", &[("If-Modified-Since", &lm)])
+        .await;
+    assert_eq!(r.status, 304);
+    let r = s
+        .req("GET", "demo.localhost", "/style.css", &[("If-None-Match", "\"other\"")])
+        .await;
+    assert_eq!(r.status, 200);
 
     let r = s.get("demo.localhost", "/blob.bin").await;
     assert_eq!(r.header("content-type"), Some("application/octet-stream"));
@@ -273,26 +291,49 @@ async fn static_files_and_injection() {
     assert_eq!(r.header("content-type"), Some("text/css; charset=utf-8"));
     assert_eq!(r.header("content-length"), Some("6"));
     assert!(r.body.is_empty());
+
+    // An injected page's ETag and length describe the page as served.
+    let page = s.get("demo.localhost", "/").await;
+    let etag = page.header("etag").expect("etag").to_owned();
+    assert_eq!(page.header("content-length"), Some(page.body.len().to_string().as_str()));
+    let r = s
+        .req("GET", "demo.localhost", "/index.html", &[("If-None-Match", &etag)])
+        .await;
+    assert_eq!(r.status, 304);
+
+    // Only GET and HEAD.
+    for method in ["POST", "PUT", "DELETE", "PATCH"] {
+        let r = s.send(method, "demo.localhost", "/style.css", &[], b"x").await;
+        assert_eq!(r.status, 405, "{method}");
+        assert_eq!(r.header("allow"), Some("GET, HEAD"));
+        assert_eq!(r.text(), r#"{"error":"method not allowed"}"#);
+    }
+
+    // A directory without its slash redirects when it has an index.
+    let r = s.get("demo.localhost", "/sub?x=1").await;
+    assert_eq!((r.status, r.header("location")), (301, Some("/sub/?x=1")));
 }
 
 #[tokio::test]
 async fn not_found_forbidden_and_errors() {
     let s = Server::start(demo_site, &[]).await;
+    let not_found = r#"{"error":"not found"}"#;
+    let forbidden = r#"{"error":"forbidden"}"#;
     for (target, status, body) in [
-        ("/nope.txt", 404, "Not found"),
-        ("/sub", 404, "Not found"),         // a directory
-        ("/../.env", 404, "Not found"),     // dot segments resolve in the URL first
-        ("/%2e%2e/.env", 404, "Not found"), // ...encoded ones too
-        ("/..%2F.env", 403, "Forbidden"),   // but %2F only after decoding
-        ("/sub%2F..%2F..%2F.env", 403, "Forbidden"),
-        ("/%zz", 500, "Something went wrong!"), // decodeURIComponent throws
-        ("/a%00b", 500, "Something went wrong!"), // Bun.file rejects NUL
+        ("/nope.txt", 404, not_found),
+        ("/../.env", 404, not_found),     // dot segments resolve in the URL first
+        ("/%2e%2e/.env", 404, not_found), // ...encoded ones too
+        ("/..%2F.env", 403, forbidden),   // but %2F only after decoding
+        ("/sub%2F..%2F..%2F.env", 403, forbidden),
+        ("/%zz", 400, r#"{"error":"malformed percent-encoding in path"}"#),
+        ("/a%00b", 400, r#"{"error":"path contains a NUL byte"}"#),
     ] {
         let r = s.get("demo.localhost", target).await;
         assert_eq!((r.status, r.text().as_str()), (status, body), "{target}");
+        assert_eq!(r.header("content-type"), Some("application/json"), "{target}");
     }
     let r = s.get("missing.localhost", "/").await;
-    assert_eq!((r.status, r.text().as_str()), (404, "Not found"));
+    assert_eq!((r.status, r.text().as_str()), (404, not_found));
     let r = s.get("example.com", "/").await;
     assert_eq!((r.status, r.text().as_str()), (404, "Unknown host"));
     let r = s.get("LOCALHOST", "/").await; // the apex check is case-sensitive
@@ -344,7 +385,7 @@ async fn ranges() {
         )
         .await;
     assert_eq!(r.status, 200);
-    // Only GET honours Range; HTML is never ranged.
+    // Only GET honours Range.
     let r = s
         .req(
             "HEAD",
@@ -354,10 +395,21 @@ async fn ranges() {
         )
         .await;
     assert_eq!((r.status, r.header("content-length")), (200, Some("20")));
+    // HTML pages are ranged as served.
     let r = s
-        .req("GET", "demo.localhost", "/", &[("Range", "bytes=0-3")])
+        .req("GET", "demo.localhost", "/", &[("Range", "bytes=0-5")])
         .await;
-    assert_eq!(r.status, 200);
+    assert_eq!((r.status, r.text().as_str()), (206, "<html>"));
+    // If-Range with a stale validator sends the whole body.
+    let r = s
+        .req(
+            "GET",
+            "demo.localhost",
+            "/range.txt",
+            &[("Range", "bytes=2-5"), ("If-Range", "\"stale\"")],
+        )
+        .await;
+    assert_eq!((r.status, r.body.len()), (200, 20));
 }
 
 #[tokio::test]
@@ -476,7 +528,7 @@ async fn api_is_host_agnostic() {
         assert_eq!(r.status, 401);
     }
     // `/api` without the slash is not the API.
-    assert_eq!(s.get("demo.localhost", "/api").await.text(), "Not found");
+    assert_eq!(s.get("demo.localhost", "/api").await.text(), r#"{"error":"not found"}"#);
 }
 
 #[tokio::test]

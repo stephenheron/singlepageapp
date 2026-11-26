@@ -195,7 +195,7 @@ async fn site_route(
             }
             functions::handle_fn(state, site, method, url, headers, body, &identity.id).await
         }
-        None => static_files::serve_static(state, site, method, headers, pathname).await,
+        None => static_files::serve_static(state, site, method, headers, url).await,
     }
 }
 

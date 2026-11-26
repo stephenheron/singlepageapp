@@ -391,7 +391,7 @@ describe.skipIf(!NETWORK)("activation and canonical redirects [CONFORMANCE_NETWO
 
   test("non-GET/HEAD and reserved /__* routes are never redirected", async () => {
     const host = `${s.name}.localhost:${net.port}`;
-    expect((await net.fetch(null, "/", { method: "POST", headers: { host } })).status).toBe(200);
+    expect((await net.fetch(null, "/", { method: "POST", headers: { host } })).status).toBe(405);
     for (const p of ["/__kv", "/__me", "/__inject.js", "/__fn/x", "/__anything"]) {
       expect((await net.fetch(null, p, { headers: { host } })).status).not.toBe(301);
     }
@@ -518,7 +518,7 @@ describe("activation and canonical redirects [static DNS]", () => {
 
   test("non-GET/HEAD and reserved /__* routes are never redirected", async () => {
     const host = `${s.name}.localhost:${net.port}`;
-    expect((await net.fetch(null, "/", { method: "POST", headers: { host } })).status).toBe(200);
+    expect((await net.fetch(null, "/", { method: "POST", headers: { host } })).status).toBe(405);
     for (const p of ["/__kv", "/__me", "/__inject.js", "/__fn/x", "/__anything"]) {
       expect((await net.fetch(null, p, { headers: { host } })).status).not.toBe(301);
     }

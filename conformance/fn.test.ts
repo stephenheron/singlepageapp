@@ -64,7 +64,7 @@ describe("path mapping", () => {
   test("/__fnx is not a function route", async () => {
     const r = await srv.fetch(s.name, "/__fnx");
     expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Not found"); // a static miss
+    expect(await r.json()).toEqual({ error: "not found" }); // a static miss
   });
 
   test("encoded traversal out of the site is 404", async () => {

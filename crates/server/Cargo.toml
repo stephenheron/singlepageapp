@@ -56,6 +56,8 @@ singlepage-sandbox = { path = "../sandbox" }
 croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
 # Static file Content-Type by extension.
 mime_guess = "2.0.5"
+# Last-Modified / If-Modified-Since dates on static files.
+httpdate = "1.0.3"
 
 [dev-dependencies]
 tempfile = "3.27.0"

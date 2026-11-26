@@ -111,6 +111,19 @@ in front of static files:
 | `/__events` | WebSocket: live reload + KV change stream. |
 | `/__inject.js` | Shared client, auto-injected into every served HTML page. |
 
+Static files are served for GET and HEAD only (anything else is a 405 with
+`Allow: GET, HEAD`). `/dir/` serves `dir/index.html`, and `/dir` redirects to
+`/dir/` when that index exists. The Content-Type comes from the extension
+(`mime_guess`, with text types labelled `; charset=utf-8`; unknown extensions
+are `application/octet-stream`); nothing is sent as an attachment. Every file
+carries a strong `ETag` and `Last-Modified` with `Cache-Control: no-cache`, so
+browsers keep a copy but revalidate it (`If-None-Match` / `If-Modified-Since`
+answer 304), and a deploy is visible on the next load. Single-range `Range`
+requests (with `If-Range`) are honoured on GET. HTML pages (`.html` / `.htm`,
+any case) get the client's `<script>` tag inserted before the first `</body>`
+(matched case-insensitively) or appended; their length, ETag and ranges are
+those of the page as served.
+
 ### Custom domains
 
 A site can also be served on real domains (`shop.example.com`, `example.com`)

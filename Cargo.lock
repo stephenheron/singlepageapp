@@ -1960,6 +1960,7 @@ dependencies = [
  "hickory-resolver",
  "hmac",
  "http-body-util",
+ "httpdate",
  "jiff",
  "mime_guess",
  "rusqlite",

@@ -11,7 +11,6 @@ use axum::http::{HeaderValue, Method, StatusCode, header};
 use url::Url;
 
 use crate::http::Res;
-use crate::node_path;
 use crate::state::AppState;
 
 /// `[a-z0-9-]+`: the character set `slugify` produces, which is every real site
@@ -23,10 +22,10 @@ pub fn is_slug(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The directory backing a site key: `path.join(SITES_DIR, key)`. Every path
-/// into a site goes through here (see [`AppState::site_dir`]).
+/// The directory backing a site key. Every path into a site goes through
+/// here (see [`AppState::site_dir`]); callers pass slug-shaped names only.
 pub fn site_dir(sites_dir: &Path, key: &str) -> PathBuf {
-    node_path::join(sites_dir, key)
+    sites_dir.join(key)
 }
 
 /// `host.split(":")[0]`.

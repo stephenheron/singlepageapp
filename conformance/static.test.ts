@@ -75,11 +75,56 @@ describe("content types", () => {
     expect(new Uint8Array(await r.arrayBuffer())).toEqual(bytes);
   });
 
-  test("no caching or validator headers on static files", async () => {
+  test("static files carry validators and are revalidated on every use", async () => {
     const r = await get("/types/a.css");
-    expect(r.headers.get("cache-control")).toBeNull();
-    expect(r.headers.get("etag")).toBeNull();
-    expect(r.headers.get("last-modified")).toBeNull();
+    expect(r.headers.get("cache-control")).toBe("no-cache");
+    expect(r.headers.get("etag")).toMatch(/^"[^"]+"$/);
+    expect(new Date(r.headers.get("last-modified")!).getTime()).toBeGreaterThan(0);
+  });
+});
+
+describe("conditional requests", () => {
+  beforeAll(async () => {
+    await srv.upload(site.name, site.deployKey, "public/cond.txt", "v1");
+    await srv.upload(site.name, site.deployKey, "public/cond.html", "<body>v1</body>");
+  });
+
+  for (const file of ["/cond.txt", "/cond.html"]) {
+    test(`${file}: a matching If-None-Match is a 304 without a body`, async () => {
+      const etag = (await get(file)).headers.get("etag")!;
+      for (const inm of [etag, `W/${etag}`, `"other", ${etag}`, "*"]) {
+        for (const method of ["GET", "HEAD"]) {
+          const r = await srv.raw(site.name, method, file, { headers: { "If-None-Match": inm } });
+          expect(r.status).toBe(304);
+          expect(r.headers["etag"]).toBe(etag);
+          expect(r.headers["cache-control"]).toBe("no-cache");
+          expect(r.text).toBe("");
+        }
+      }
+      expect((await get(file, { headers: { "if-none-match": `"other"` } })).status).toBe(200);
+    });
+
+    test(`${file}: If-Modified-Since at or after Last-Modified is a 304`, async () => {
+      const lm = (await get(file)).headers.get("last-modified")!;
+      expect((await get(file, { headers: { "if-modified-since": lm } })).status).toBe(304);
+      const later = new Date(Date.parse(lm) + 60_000).toUTCString();
+      expect((await get(file, { headers: { "if-modified-since": later } })).status).toBe(304);
+      const earlier = new Date(Date.parse(lm) - 60_000).toUTCString();
+      expect((await get(file, { headers: { "if-modified-since": earlier } })).status).toBe(200);
+      // If-None-Match takes precedence over If-Modified-Since.
+      const r = await get(file, { headers: { "if-modified-since": lm, "if-none-match": `"other"` } });
+      expect(r.status).toBe(200);
+    });
+  }
+
+  test("a redeploy changes the ETag", async () => {
+    await srv.upload(site.name, site.deployKey, "public/cond-change.txt", "one");
+    const before = (await get("/cond-change.txt")).headers.get("etag")!;
+    await srv.upload(site.name, site.deployKey, "public/cond-change.txt", "two!");
+    const r = await get("/cond-change.txt", { headers: { "if-none-match": before } });
+    expect(r.status).toBe(200);
+    expect(await r.text()).toBe("two!");
+    expect(r.headers.get("etag")).not.toBe(before);
   });
 });
 
@@ -103,11 +148,13 @@ describe("index resolution and 404s", () => {
     expect(await r.text()).toBe(`<p>sub</p>${TAG}`);
   });
 
-  test("/sub (no trailing slash) is 404, not a redirect", async () => {
-    // QUIRK: a directory path without a slash isn't resolved or redirected.
+  test("/sub (no trailing slash) redirects to /sub/, keeping the query", async () => {
     const r = await get("/sub");
-    expect(r.status).toBe(404);
-    expect(await r.text()).toBe("Not found");
+    expect(r.status).toBe(301);
+    expect(r.headers.get("location")).toBe("/sub/");
+    const q = await get("/sub?a=1&b");
+    expect(q.status).toBe(301);
+    expect(q.headers.get("location")).toBe("/sub/?a=1&b");
   });
 
   test("/index.html and nested files are served directly", async () => {
@@ -115,18 +162,19 @@ describe("index resolution and 404s", () => {
     expect(await (await get("/sub/page.txt")).text()).toBe("page");
   });
 
-  test("missing files and directories are 404 Not found (text/plain)", async () => {
-    for (const p of ["/nope.txt", "/nope/", "/sub/nope.html"]) {
+  test("missing files and directories are 404 with the JSON error", async () => {
+    for (const p of ["/nope.txt", "/nope/", "/nope", "/sub/nope.html"]) {
       const r = await get(p);
       expect(r.status).toBe(404);
-      expect(await r.text()).toBe("Not found");
-      expect(r.headers.get("content-type")).toBe("text/plain;charset=utf-8");
+      expect(r.headers.get("content-type")).toBe("application/json");
+      expect(await r.json()).toEqual({ error: "not found" });
     }
   });
 
-  test("a directory with no index.html is 404", async () => {
+  test("a directory with no index.html is 404, with or without the slash", async () => {
     await srv.upload(site.name, site.deployKey, "public/noindex/a.txt", "a");
     expect((await get("/noindex/")).status).toBe(404);
+    expect((await get("/noindex")).status).toBe(404);
   });
 
   test("query strings are ignored; percent-encoded names are decoded", async () => {
@@ -145,12 +193,14 @@ describe("index resolution and 404s", () => {
     }
   });
 
-  test("any method gets the file", async () => {
-    // QUIRK: static files answer POST/PUT/DELETE like GET.
-    for (const method of ["POST", "PUT", "DELETE"]) {
-      const r = await get("/sub/page.txt", { method, body: method === "DELETE" ? undefined : "x" });
-      expect(r.status).toBe(200);
-      expect(await r.text()).toBe("page");
+  test("methods other than GET and HEAD are 405 with Allow", async () => {
+    for (const method of ["POST", "PUT", "DELETE", "PATCH", "OPTIONS"]) {
+      for (const path of ["/sub/page.txt", "/nope.txt", "/__inject.js"]) {
+        const r = await get(path, { method, body: ["DELETE", "OPTIONS"].includes(method) ? undefined : "x" });
+        expect(r.status).toBe(405);
+        expect(r.headers.get("allow")).toBe("GET, HEAD");
+        expect(await r.json()).toEqual({ error: "method not allowed" });
+      }
     }
   });
 
@@ -161,20 +211,46 @@ describe("index resolution and 404s", () => {
     expect(await r.text()).toBe("");
   });
 
-  test("Range requests are honoured for non-HTML files", async () => {
-    // QUIRK: comes from Bun's file Response.
+  test("Range requests are honoured", async () => {
     const r = await get("/sub/page.txt", { headers: { range: "bytes=1-2" } });
     expect(r.status).toBe(206);
     expect(r.headers.get("content-range")).toBe("bytes 1-2/4");
     expect(r.headers.get("accept-ranges")).toBe("bytes");
+    expect(r.headers.get("content-length")).toBe("2");
     expect(await r.text()).toBe("ag");
+    const unsat = await get("/sub/page.txt", { headers: { range: "bytes=10-" } });
+    expect(unsat.status).toBe(416);
+    expect(unsat.headers.get("content-range")).toBe("bytes */4");
   });
 
-  test("malformed percent-encoding is a 500", async () => {
-    // QUIRK: decodeURIComponent throws; Bun answers with its (production) error response.
-    const r = await srv.raw(site.name, "GET", "/%E0%A4%A");
-    expect(r.status).toBe(500);
-    expect(r.text).toBe("Something went wrong!");
+  test("If-Range: a current validator keeps the range, a stale one sends everything", async () => {
+    const full = await get("/sub/page.txt");
+    const etag = full.headers.get("etag")!;
+    const lm = full.headers.get("last-modified")!;
+    for (const ifRange of [etag, lm]) {
+      const r = await get("/sub/page.txt", { headers: { range: "bytes=1-2", "if-range": ifRange } });
+      expect(r.status).toBe(206);
+    }
+    for (const ifRange of [`"stale"`, `W/${etag}`, new Date(Date.parse(lm) - 60_000).toUTCString()]) {
+      const r = await get("/sub/page.txt", { headers: { range: "bytes=1-2", "if-range": ifRange } });
+      expect(r.status).toBe(200);
+      expect(await r.text()).toBe("page");
+    }
+  });
+
+  test("malformed percent-encoding is a 400", async () => {
+    for (const t of ["/%E0%A4%A", "/%zz", "/%FF"]) {
+      const r = await srv.raw(site.name, "GET", t);
+      expect(r.status).toBe(400);
+      expect(r.headers["content-type"]).toBe("application/json");
+      expect(JSON.parse(r.text)).toEqual({ error: "malformed percent-encoding in path" });
+    }
+  });
+
+  test("an encoded NUL byte is a 400", async () => {
+    const r = await srv.raw(site.name, "GET", "/a%00b");
+    expect(r.status).toBe(400);
+    expect(JSON.parse(r.text)).toEqual({ error: "path contains a NUL byte" });
   });
 });
 
@@ -196,8 +272,8 @@ describe("traversal", () => {
     ]) {
       const r = await srv.raw(site.name, "GET", t);
       expect(r.status).toBe(403);
-      expect(r.text).toBe("Forbidden");
-      expect(r.headers["content-type"]).toBe("text/plain;charset=utf-8");
+      expect(JSON.parse(r.text)).toEqual({ error: "forbidden" });
+      expect(r.headers["content-type"]).toBe("application/json");
     }
   });
 
@@ -205,7 +281,7 @@ describe("traversal", () => {
     for (const t of ["/../.env", "/../../etc/passwd", "/%2e%2e/.env", "/%2e%2e/%2e%2e/etc/passwd", "/sub/../../.env"]) {
       const r = await srv.raw(site.name, "GET", t);
       expect(r.status).toBe(404);
-      expect(r.text).toBe("Not found");
+      expect(JSON.parse(r.text)).toEqual({ error: "not found" });
     }
   });
 
@@ -228,8 +304,9 @@ describe("HTML client injection", () => {
     ["empty file", "", TAG],
     // Only the first </body> is replaced.
     ["two </body>", "<body>a</body><body>b</body>", `<body>a${TAG}\n</body><body>b</body>`],
-    // QUIRK: the match is case-sensitive, so </BODY> gets the tag appended at the end.
-    ["upper-case </BODY>", "<BODY>a</BODY>", `<BODY>a</BODY>${TAG}`],
+    // The match ignores ASCII case.
+    ["upper-case </BODY>", "<BODY>a</BODY>", `<BODY>a${TAG}\n</BODY>`],
+    ["mixed-case </Body>", "<body>a</Body></html>", `<body>a${TAG}\n</Body></html>`],
     ["</body> in a script string", `<script>"</body>"</script><body></body>`, `<script>"${TAG}\n</body>"</script><body></body>`],
   ];
   for (const [label, input, expected] of cases) {
@@ -251,9 +328,28 @@ describe("HTML client injection", () => {
     expect(r.headers.get("content-length")).toBe(String(Buffer.byteLength(text)));
   });
 
-  test("HTML responses ignore Range", async () => {
-    const r = await get("/utf8.html", { headers: { range: "bytes=0-1" } });
-    expect(r.status).toBe(200);
+  test(".htm and upper-case extensions are injected too", async () => {
+    for (const f of ["page.htm", "PAGE.HTML", "Page.Htm"]) {
+      await srv.upload(site.name, site.deployKey, `public/${f}`, "<body>x</body>");
+      const r = await get(`/${f}`);
+      expect(r.headers.get("content-type")).toBe("text/html; charset=utf-8");
+      expect(await r.text()).toBe(`<body>x${TAG}\n</body>`);
+    }
+  });
+
+  test("Content-Length, ETag and ranges describe the page as served", async () => {
+    const full = await get("/utf8.html");
+    const text = await full.text();
+    expect(full.headers.get("content-length")).toBe(String(Buffer.byteLength(text)));
+    const r = await get("/utf8.html", { headers: { range: "bytes=0-5" } });
+    expect(r.status).toBe(206);
+    expect(r.headers.get("content-range")).toBe(`bytes 0-5/${Buffer.byteLength(text)}`);
+    expect(await r.text()).toBe("<body>");
+    const tail = await get("/utf8.html", { headers: { range: "bytes=-8" } });
+    expect(await tail.text()).toBe("\n</body>");
+    // The ETag differs from that of the same bytes served verbatim.
+    await srv.upload(site.name, site.deployKey, "public/utf8.txt", "<body>héllo 👋</body>");
+    expect((await get("/utf8.txt")).headers.get("etag")).not.toBe(full.headers.get("etag"));
   });
 
   test("the starter page of a new site is the documented template", async () => {
@@ -282,6 +378,9 @@ describe("/__inject.js", () => {
     expect(r.status).toBe(200);
     expect(r.headers.get("content-type")).toBe("text/javascript; charset=utf-8");
     expect(r.headers.get("cache-control")).toBe("no-cache");
+    const etag = r.headers.get("etag")!;
+    expect(etag).toMatch(/^"[^"]+"$/);
+    expect((await get("/__inject.js", { headers: { "if-none-match": etag } })).status).toBe(304);
     // The body is the repo's shared client file, byte for byte.
     expect(await r.text()).toBe(readFileSync(join(REPO_ROOT, "src", "client", "inject.js"), "utf8"));
   });

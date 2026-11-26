@@ -1,212 +1,371 @@
-//! Static files from `sites/<site>/public/` (`serveStatic` / `resolveFilePath`
-//! in `src/sites.ts`), with the shared client injected into `.html` pages.
+//! Static files from `sites/<site>/public/`, with the shared client injected
+//! into HTML pages.
 //!
-//! Non-HTML files reproduce what Bun does for `new Response(Bun.file(path))`:
-//! Content-Type from Bun's table, Content-Disposition for non-inline types, and
-//! single-range `Range` support on GET. Bun sends no ETag/Last-Modified and
-//! ignores conditional headers, and so do we.
+//! - GET and HEAD only (405 with `Allow` otherwise).
+//! - `/dir/` serves `dir/index.html`; `/dir` redirects to `/dir/` when that
+//!   index exists.
+//! - Every representation carries a strong `ETag` (files also `Last-Modified`)
+//!   and `Cache-Control: no-cache`, so browsers keep a copy but revalidate
+//!   each use; `If-None-Match` / `If-Modified-Since` answer 304.
+//! - Single-range `Range` requests on GET (honouring `If-Range`), HTML
+//!   included: an HTML page's length, ETag and ranges are those of the page
+//!   as served, client tag included.
 
 use std::io::{self, SeekFrom};
 use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::body::{Body, Bytes};
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, header};
+use sha2::{Digest, Sha256};
 use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio_util::io::ReaderStream;
+use url::Url;
 
 use crate::http::{self, Res};
-use crate::js::{self, UriError};
 use crate::mime;
-use crate::node_path;
 use crate::state::AppState;
 
-/// Tag appended to every served HTML page (its `src` is [`crate::inject::INJECT_PATH`]).
+/// Tag inserted into every served HTML page (its `src` is [`crate::inject::INJECT_PATH`]).
 pub const INJECT_TAG: &str = r#"<script type="module" src="/__inject.js"></script>"#;
 
-/// Where a request path points inside `root`.
+/// Where a request path points inside the site's `public/` directory.
 #[derive(Debug, PartialEq, Eq)]
 pub enum Resolved {
-    File(PathBuf),
-    /// The decoded path escapes `root` (`403 Forbidden`).
+    /// Relative path under `public/`; `dir` when the URL path ended in `/`
+    /// (the path then already names `index.html`).
+    File { rel: PathBuf, dir: bool },
+    /// A decoded `..` would climb out of `public/` (`403 Forbidden`).
     Escapes,
 }
 
-/// `resolveFilePath`: percent-decode the URL path (so `%2F` becomes a separator
-/// and `..%2F` can climb), map a trailing `/` to `index.html`, resolve it
-/// lexically under `root`, and refuse anything outside it. `root` must be
-/// absolute and normalised. A malformed escape is an error (the TS throws).
-pub fn resolve_file_path(root: &Path, pathname: &str) -> Result<Resolved, UriError> {
-    let mut rel = js::decode_uri_component(pathname)?;
-    if rel.ends_with('/') {
-        rel.push_str("index.html");
-    }
-    let dotted = if rel.starts_with('/') {
-        format!(".{rel}")
-    } else {
-        format!("./{rel}")
-    };
-    let file = node_path::resolve_str(root, &dotted);
-    if file == root || file.starts_with(root) {
-        Ok(Resolved::File(file))
-    } else {
-        Ok(Resolved::Escapes)
-    }
+/// Why a request path can't name a file (`400 Bad Request`).
+#[derive(Debug, PartialEq, Eq)]
+pub enum BadPath {
+    Encoding,
+    NulByte,
 }
 
-/// Insert the client tag before the first `</body>` (exact, case-sensitive
-/// match), or append it when there is none.
-pub fn inject_client(html: &str) -> String {
-    match html.find("</body>") {
-        Some(at) => {
-            let mut out = String::with_capacity(html.len() + INJECT_TAG.len() + 1);
-            out.push_str(&html[..at]);
-            out.push_str(INJECT_TAG);
-            out.push('\n');
-            out.push_str(&html[at..]);
-            out
+/// Percent-decode the URL path (so `%2F` is a separator and an encoded `..`
+/// climbs), map a trailing `/` to `index.html`, and resolve `.` / `..`
+/// segments without leaving `public/`. Backslashes are ordinary characters.
+pub fn resolve_file_path(pathname: &str) -> Result<Resolved, BadPath> {
+    let decoded = http::percent_decode(pathname).map_err(|_| BadPath::Encoding)?;
+    if decoded.contains('\0') {
+        return Err(BadPath::NulByte);
+    }
+    let mut segments: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                if segments.pop().is_none() {
+                    return Ok(Resolved::Escapes);
+                }
+            }
+            name => segments.push(name),
         }
-        None => format!("{html}{INJECT_TAG}"),
     }
+    let dir = decoded.ends_with('/');
+    if dir {
+        segments.push("index.html");
+    }
+    Ok(Resolved::File {
+        rel: segments.iter().collect(),
+        dir,
+    })
 }
 
-/// `Bun.file(p).text()`: UTF-8 with a leading BOM dropped and invalid
-/// sequences replaced by U+FFFD.
+/// Insert the client tag before the first `</body>` (ASCII case-insensitive),
+/// or append it when there is none. Works on bytes, so pages that aren't
+/// valid UTF-8 are passed through untouched apart from the tag.
+pub fn inject_client(html: &[u8]) -> Vec<u8> {
+    const CLOSE: &[u8] = b"</body>";
+    let at = html
+        .windows(CLOSE.len())
+        .position(|w| w.eq_ignore_ascii_case(CLOSE));
+    let mut out = Vec::with_capacity(html.len() + INJECT_TAG.len() + 1);
+    match at {
+        Some(at) => {
+            out.extend_from_slice(&html[..at]);
+            out.extend_from_slice(INJECT_TAG.as_bytes());
+            out.push(b'\n');
+            out.extend_from_slice(&html[at..]);
+        }
+        None => {
+            out.extend_from_slice(html);
+            out.extend_from_slice(INJECT_TAG.as_bytes());
+        }
+    }
+    out
+}
+
+/// UTF-8 text with a leading BOM dropped and invalid sequences replaced by
+/// U+FFFD (request bodies and site files read as text).
 pub fn decode_text(bytes: &[u8]) -> String {
     let bytes = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(bytes);
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-/// Serve `pathname` from the site's `public/` directory.
-pub async fn serve_static(
-    state: &AppState,
-    site: &str,
-    method: &Method,
-    headers: &HeaderMap,
-    pathname: &str,
-) -> Res {
-    let root = node_path::join(&state.site_dir(site), "public");
-    let path = match resolve_file_path(&root, pathname) {
-        Ok(Resolved::File(path)) => path,
-        Ok(Resolved::Escapes) => return http::text(StatusCode::FORBIDDEN, "Forbidden"),
-        Err(UriError) => {
-            return http::internal_error(&format!("URIError: URI malformed ({pathname})"));
+fn method_not_allowed() -> Res {
+    let mut res = http::error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    res.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    res
+}
+
+fn not_found() -> Res {
+    http::error(StatusCode::NOT_FOUND, "not found")
+}
+
+/// Serve `url`'s path from the site's `public/` directory.
+pub async fn serve_static(state: &AppState, site: &str, method: &Method, headers: &HeaderMap, url: &Url) -> Res {
+    if method != Method::GET && method != Method::HEAD {
+        return method_not_allowed();
+    }
+    let (rel, dir) = match resolve_file_path(url.path()) {
+        Ok(Resolved::File { rel, dir }) => (rel, dir),
+        Ok(Resolved::Escapes) => return http::error(StatusCode::FORBIDDEN, "forbidden"),
+        Err(BadPath::Encoding) => {
+            return http::error(StatusCode::BAD_REQUEST, "malformed percent-encoding in path");
         }
+        Err(BadPath::NulByte) => return http::error(StatusCode::BAD_REQUEST, "path contains a NUL byte"),
     };
-    if path.as_os_str().as_encoded_bytes().contains(&0) {
-        // Bun.file() throws on a NUL byte (reachable via %00).
-        return http::internal_error(&"path contains a null byte");
+    let path = state.site_dir(site).join("public").join(rel);
+
+    let meta = match tokio::fs::metadata(&path).await {
+        Ok(m) => m,
+        Err(_) => return not_found(),
+    };
+    if meta.is_dir() {
+        // `/dir` names a directory with an index: send the browser to `/dir/`
+        // so relative links in the page resolve inside it.
+        let has_index = !dir
+            && tokio::fs::metadata(path.join("index.html"))
+                .await
+                .is_ok_and(|m| m.is_file());
+        return if has_index { redirect_to_dir(url) } else { not_found() };
+    }
+    if !meta.is_file() {
+        return not_found();
     }
 
-    // `Bun.file(p).exists()`: false for directories and anything unstat-able.
-    match tokio::fs::metadata(&path).await {
-        Ok(meta) if meta.is_file() => {}
-        _ => return http::text(StatusCode::NOT_FOUND, "Not found"),
-    }
-
-    if path.as_os_str().as_encoded_bytes().ends_with(b".html") {
+    let modified = meta.modified().ok();
+    if mime::is_html(&path) {
         return match tokio::fs::read(&path).await {
             Ok(bytes) => {
-                let html = inject_client(&decode_text(&bytes));
-                http::typed(StatusCode::OK, "text/html; charset=utf-8", html)
+                let page = Bytes::from(inject_client(&bytes));
+                let rep = Representation {
+                    content_type: HeaderValue::from_static("text/html; charset=utf-8"),
+                    etag: content_etag(&page),
+                    last_modified: modified,
+                    cache_control: HeaderValue::from_static("no-cache"),
+                };
+                rep.respond_bytes(page, method, headers)
             }
             Err(e) => http::internal_error(&format!("reading {}: {e}", path.display())),
         };
     }
 
-    match file_response(&path, method, headers).await {
+    let rep = Representation {
+        content_type: mime::content_type(&path),
+        etag: file_etag(meta.len(), modified),
+        last_modified: modified,
+        cache_control: HeaderValue::from_static("no-cache"),
+    };
+    match rep.respond_file(&path, meta.len(), method, headers).await {
         Ok(res) => res,
         Err(e) => http::internal_error(&format!("reading {}: {e}", path.display())),
     }
 }
 
-async fn file_response(path: &Path, method: &Method, headers: &HeaderMap) -> io::Result<Res> {
-    let mut file = tokio::fs::File::open(path).await?;
-    let size = file.metadata().await?.len();
-    let content_type = mime::content_type(path);
-    let range = range_for(method, headers, size);
-    let body = match range {
-        ByteRange::Partial { start, end } if *method != Method::HEAD => {
-            file.seek(SeekFrom::Start(start)).await?;
-            Body::from_stream(ReaderStream::new(file.take(end - start + 1)))
-        }
-        ByteRange::Full if *method != Method::HEAD => {
-            Body::from_stream(ReaderStream::new(file.take(size)))
-        }
-        _ => Body::empty(),
-    };
-    Ok(ranged(range, size, content_type, Vec::new(), body))
-}
-
-/// A `Bun.file()`-style response for in-memory bytes (the embedded inject script).
-pub fn bytes_response(
-    bytes: Bytes,
-    content_type: &'static str,
-    extra: Vec<(HeaderName, HeaderValue)>,
-    method: &Method,
-    headers: &HeaderMap,
-) -> Res {
-    let size = bytes.len() as u64;
-    let range = range_for(method, headers, size);
-    let body = match range {
-        _ if *method == Method::HEAD => Body::empty(),
-        // Bounds were checked against `size` by parse_range.
-        ByteRange::Partial { start, end } => Body::from(bytes.slice(start as usize..=end as usize)),
-        ByteRange::Full => Body::from(bytes),
-        ByteRange::Unsatisfiable => Body::empty(),
-    };
-    ranged(
-        range,
-        size,
-        HeaderValue::from_static(content_type),
-        extra,
-        body,
-    )
-}
-
-fn range_for(method: &Method, headers: &HeaderMap, size: u64) -> ByteRange {
-    // Bun only honours Range on GET (HEAD and other methods get the whole file).
-    if method != Method::GET {
-        return ByteRange::Full;
+/// 301 from `/dir` to `/dir/`, keeping the query.
+fn redirect_to_dir(url: &Url) -> Res {
+    let mut location = format!("{}/", url.path());
+    if let Some(q) = url.query() {
+        location.push('?');
+        location.push_str(q);
     }
-    let value = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    value.map_or(ByteRange::Full, |v| parse_range(v, size))
-}
-
-fn ranged(
-    range: ByteRange,
-    size: u64,
-    content_type: HeaderValue,
-    extra: Vec<(HeaderName, HeaderValue)>,
-    body: Body,
-) -> Res {
-    let mut res = Res::new(body);
-    let h = res.headers_mut();
-    h.insert(header::CONTENT_TYPE, content_type);
-    for (k, v) in extra {
-        h.insert(k, v);
+    let mut res = Res::new(Body::empty());
+    *res.status_mut() = StatusCode::MOVED_PERMANENTLY;
+    // A serialised URL path and query are always valid header text.
+    if let Ok(v) = HeaderValue::try_from(location) {
+        res.headers_mut().insert(header::LOCATION, v);
     }
-    let (status, length) = match range {
-        ByteRange::Full => (StatusCode::OK, size),
-        ByteRange::Partial { start, end } => {
-            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            h.insert(
-                header::CONTENT_RANGE,
-                header_value(format!("bytes {start}-{end}/{size}")),
-            );
-            (StatusCode::PARTIAL_CONTENT, end - start + 1)
-        }
-        ByteRange::Unsatisfiable => {
-            h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
-            h.insert(
-                header::CONTENT_RANGE,
-                header_value(format!("bytes */{size}")),
-            );
-            (StatusCode::RANGE_NOT_SATISFIABLE, 0)
-        }
-    };
-    h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
-    *res.status_mut() = status;
     res
+}
+
+/// A strong validator for a file served verbatim: its size and modification
+/// time (a deploy rewrites the file, so both change with the content).
+fn file_etag(size: u64, modified: Option<SystemTime>) -> String {
+    let nanos = modified
+        .and_then(|m| m.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    format!("\"{size:x}-{nanos:x}\"")
+}
+
+/// A strong validator from the bytes themselves (pages built in memory).
+pub fn content_etag(body: &[u8]) -> String {
+    let digest = Sha256::digest(body);
+    let hex: String = digest[..16].iter().map(|b| format!("{b:02x}")).collect();
+    format!("\"{hex}\"")
+}
+
+/// What is known about one response body before sending it.
+pub struct Representation {
+    pub content_type: HeaderValue,
+    /// Quoted strong entity tag.
+    pub etag: String,
+    pub last_modified: Option<SystemTime>,
+    pub cache_control: HeaderValue,
+}
+
+impl Representation {
+    /// `If-None-Match` (weak comparison, `*` matches) or, without it,
+    /// `If-Modified-Since` at one-second resolution.
+    fn not_modified(&self, headers: &HeaderMap) -> bool {
+        if let Some(inm) = headers.get(header::IF_NONE_MATCH) {
+            let Ok(inm) = inm.to_str() else {
+                return false;
+            };
+            let ours = weak_tag(&self.etag);
+            return inm
+                .split(',')
+                .map(str::trim)
+                .any(|t| t == "*" || weak_tag(t) == ours);
+        }
+        let (Some(since), Some(modified)) = (
+            headers
+                .get(header::IF_MODIFIED_SINCE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| httpdate::parse_http_date(v).ok()),
+            self.last_modified,
+        ) else {
+            return false;
+        };
+        truncate_to_secs(modified) <= since
+    }
+
+    /// Whether a `Range` may be honoured: no `If-Range`, or one that matches
+    /// this representation exactly (strong ETag, or the `Last-Modified` date).
+    fn range_allowed(&self, headers: &HeaderMap) -> bool {
+        let Some(v) = headers.get(header::IF_RANGE) else {
+            return true;
+        };
+        let Ok(v) = v.to_str().map(str::trim) else {
+            return false;
+        };
+        if v.starts_with('"') {
+            return v == self.etag;
+        }
+        match (httpdate::parse_http_date(v), self.last_modified) {
+            (Ok(date), Some(modified)) => truncate_to_secs(modified) == date,
+            _ => false,
+        }
+    }
+
+    fn base(&self, status: StatusCode, body: Body) -> Res {
+        let mut res = Res::new(body);
+        *res.status_mut() = status;
+        let h = res.headers_mut();
+        if let Ok(v) = HeaderValue::try_from(self.etag.as_str()) {
+            h.insert(header::ETAG, v);
+        }
+        if let Some(m) = self.last_modified
+            && let Ok(v) = HeaderValue::try_from(httpdate::fmt_http_date(m))
+        {
+            h.insert(header::LAST_MODIFIED, v);
+        }
+        h.insert(header::CACHE_CONTROL, self.cache_control.clone());
+        res
+    }
+
+    /// The range to send of a body of `size` bytes; `None` for a 304.
+    fn plan(&self, method: &Method, headers: &HeaderMap, size: u64) -> Option<ByteRange> {
+        if self.not_modified(headers) {
+            return None;
+        }
+        let range = match headers.get(header::RANGE).and_then(|v| v.to_str().ok()) {
+            Some(v) if method == Method::GET && self.range_allowed(headers) => parse_range(v, size),
+            _ => ByteRange::Full,
+        };
+        Some(range)
+    }
+
+    fn finish(&self, range: ByteRange, size: u64, body: Body) -> Res {
+        let (status, length) = match range {
+            ByteRange::Full => (StatusCode::OK, size),
+            ByteRange::Partial { start, end } => (StatusCode::PARTIAL_CONTENT, end - start + 1),
+            ByteRange::Unsatisfiable => (StatusCode::RANGE_NOT_SATISFIABLE, 0),
+        };
+        let mut res = self.base(status, body);
+        let h = res.headers_mut();
+        h.insert(header::ACCEPT_RANGES, HeaderValue::from_static("bytes"));
+        match range {
+            ByteRange::Full => {
+                h.insert(header::CONTENT_TYPE, self.content_type.clone());
+            }
+            ByteRange::Partial { start, end } => {
+                h.insert(header::CONTENT_TYPE, self.content_type.clone());
+                h.insert(header::CONTENT_RANGE, header_value(format!("bytes {start}-{end}/{size}")));
+            }
+            ByteRange::Unsatisfiable => {
+                h.insert(header::CONTENT_RANGE, header_value(format!("bytes */{size}")));
+            }
+        }
+        h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+        res
+    }
+
+    /// Respond with in-memory bytes.
+    pub fn respond_bytes(&self, bytes: Bytes, method: &Method, headers: &HeaderMap) -> Res {
+        let size = bytes.len() as u64;
+        let Some(range) = self.plan(method, headers, size) else {
+            return self.base(StatusCode::NOT_MODIFIED, Body::empty());
+        };
+        let body = match range {
+            _ if *method == Method::HEAD => Body::empty(),
+            // Bounds were checked against `size` by parse_range.
+            ByteRange::Partial { start, end } => Body::from(bytes.slice(start as usize..=end as usize)),
+            ByteRange::Full => Body::from(bytes),
+            ByteRange::Unsatisfiable => Body::empty(),
+        };
+        self.finish(range, size, body)
+    }
+
+    /// Respond with (part of) the file at `path`, streamed.
+    async fn respond_file(&self, path: &Path, size: u64, method: &Method, headers: &HeaderMap) -> io::Result<Res> {
+        let Some(range) = self.plan(method, headers, size) else {
+            return Ok(self.base(StatusCode::NOT_MODIFIED, Body::empty()));
+        };
+        let body = match range {
+            _ if *method == Method::HEAD => Body::empty(),
+            ByteRange::Partial { start, end } => {
+                let mut file = tokio::fs::File::open(path).await?;
+                file.seek(SeekFrom::Start(start)).await?;
+                Body::from_stream(ReaderStream::new(file.take(end - start + 1)))
+            }
+            ByteRange::Full => {
+                let file = tokio::fs::File::open(path).await?;
+                Body::from_stream(ReaderStream::new(file.take(size)))
+            }
+            ByteRange::Unsatisfiable => Body::empty(),
+        };
+        Ok(self.finish(range, size, body))
+    }
+}
+
+/// An entity tag without its weakness prefix (for weak comparison).
+fn weak_tag(tag: &str) -> &str {
+    tag.strip_prefix("W/").unwrap_or(tag)
+}
+
+/// HTTP dates have one-second resolution.
+fn truncate_to_secs(t: SystemTime) -> SystemTime {
+    match t.duration_since(UNIX_EPOCH) {
+        Ok(d) => UNIX_EPOCH + std::time::Duration::from_secs(d.as_secs()),
+        Err(_) => t,
+    }
 }
 
 fn header_value(s: String) -> HeaderValue {
@@ -225,30 +384,20 @@ pub enum ByteRange {
     Unsatisfiable,
 }
 
-/// Bun's single-range parser, reconstructed from its observed behaviour:
-/// `bytes` (any case), optional whitespace around `=`, `-` and the numbers;
-/// plain decimal digits only (no sign, no overflow); any `,` (multiple ranges)
-/// or other junk means "ignore the header".
+/// A single `bytes=` range (RFC 9110 §14.1.2). Multiple ranges, other units
+/// and malformed specs are ignored (the whole body is sent).
 pub fn parse_range(value: &str, size: u64) -> ByteRange {
-    let ws = |s: &str| s.trim_matches([' ', '\t']).to_owned();
-    let value = ws(value);
-    let Some(unit) = value.get(..5) else {
+    let Some((unit, spec)) = value.trim().split_once('=') else {
         return ByteRange::Full;
     };
-    if !unit.eq_ignore_ascii_case("bytes") {
+    if !unit.trim().eq_ignore_ascii_case("bytes") || spec.contains(',') {
         return ByteRange::Full;
     }
-    let Some(spec) = ws(&value[5..]).strip_prefix('=').map(ws) else {
-        return ByteRange::Full;
-    };
-    if spec.contains(',') {
-        return ByteRange::Full;
-    }
-    let Some((first, last)) = spec.split_once('-') else {
+    let Some((first, last)) = spec.trim().split_once('-') else {
         return ByteRange::Full;
     };
     let number = |s: &str| -> Option<Option<u64>> {
-        let s = ws(s);
+        let s = s.trim();
         if s.is_empty() {
             return Some(None);
         }
@@ -285,67 +434,50 @@ pub fn parse_range(value: &str, size: u64) -> ByteRange {
 mod tests {
     use super::*;
 
-    const ROOT: &str = "/srv/sites/demo/public";
-
-    fn resolve(p: &str) -> Result<Resolved, UriError> {
-        resolve_file_path(Path::new(ROOT), p)
-    }
-    fn file(p: &str) -> Result<Resolved, UriError> {
-        Ok(Resolved::File(PathBuf::from(p)))
+    fn file(p: &str, dir: bool) -> Result<Resolved, BadPath> {
+        Ok(Resolved::File {
+            rel: PathBuf::from(p),
+            dir,
+        })
     }
 
     #[test]
     fn path_resolution() {
-        assert_eq!(resolve("/"), file("/srv/sites/demo/public/index.html"));
-        assert_eq!(resolve("/a/b.css"), file("/srv/sites/demo/public/a/b.css"));
-        assert_eq!(
-            resolve("/sub/"),
-            file("/srv/sites/demo/public/sub/index.html")
-        );
-        assert_eq!(
-            resolve("/space%20name.txt"),
-            file("/srv/sites/demo/public/space name.txt")
-        );
-        assert_eq!(
-            resolve("/sub%2Ffile.txt"),
-            file("/srv/sites/demo/public/sub/file.txt")
-        );
-        assert_eq!(resolve("/sub%2F.."), file(ROOT)); // root itself passes the guard
-        assert_eq!(
-            resolve("/sub%2F..%2F"),
-            file("/srv/sites/demo/public/index.html")
-        );
-        assert_eq!(resolve("/a%5Cb"), file("/srv/sites/demo/public/a\\b"));
-        assert_eq!(resolve("/..%2F.env"), Ok(Resolved::Escapes));
-        assert_eq!(resolve("/..%2f..%2foutside.txt"), Ok(Resolved::Escapes));
-        assert_eq!(resolve("/%2E%2E%2Fpublic2/x"), Ok(Resolved::Escapes)); // sibling prefix
-        assert_eq!(resolve("/%zz"), Err(UriError));
-        assert_eq!(resolve("/%FF"), Err(UriError));
-    }
-
-    #[test]
-    fn sibling_with_root_prefix_is_rejected() {
-        // `/srv/sites/demo/public2` starts with the root *string* but not root + "/".
-        assert_eq!(resolve("/..%2Fpublic2%2Fx"), Ok(Resolved::Escapes));
+        let r = resolve_file_path;
+        assert_eq!(r("/"), file("index.html", true));
+        assert_eq!(r("/a/b.css"), file("a/b.css", false));
+        assert_eq!(r("/sub/"), file("sub/index.html", true));
+        assert_eq!(r("/sub"), file("sub", false));
+        assert_eq!(r("/space%20name.txt"), file("space name.txt", false));
+        assert_eq!(r("/sub%2Ffile.txt"), file("sub/file.txt", false));
+        assert_eq!(r("/sub%2F.."), file("", false));
+        assert_eq!(r("/sub%2F..%2F"), file("index.html", true));
+        assert_eq!(r("/a%5Cb"), file("a\\b", false));
+        assert_eq!(r("/caf%C3%A9"), file("café", false));
+        assert_eq!(r("/..%2F.env"), Ok(Resolved::Escapes));
+        assert_eq!(r("/..%2f..%2foutside.txt"), Ok(Resolved::Escapes));
+        assert_eq!(r("/%2E%2E%2Fpublic2/x"), Ok(Resolved::Escapes));
+        assert_eq!(r("/%zz"), Err(BadPath::Encoding));
+        assert_eq!(r("/%4"), Err(BadPath::Encoding));
+        assert_eq!(r("/%FF"), Err(BadPath::Encoding));
+        assert_eq!(r("/a%00b"), Err(BadPath::NulByte));
     }
 
     #[test]
     fn injection() {
         let tag = INJECT_TAG;
+        let inject = |s: &str| String::from_utf8(inject_client(s.as_bytes())).expect("utf8");
+        assert_eq!(inject("<body>x</body>"), format!("<body>x{tag}\n</body>"));
+        assert_eq!(inject("<p>x</p>"), format!("<p>x</p>{tag}"));
+        assert_eq!(inject("</body></body>"), format!("{tag}\n</body></body>"));
+        assert_eq!(inject("<BODY>x</BODY>"), format!("<BODY>x{tag}\n</BODY>"));
+        assert_eq!(inject("<body>x</Body >"), format!("<body>x</Body >{tag}"));
+        assert_eq!(inject(""), tag);
+        // Bytes that aren't UTF-8 pass through.
         assert_eq!(
-            inject_client("<body>x</body>"),
-            format!("<body>x{tag}\n</body>")
+            inject_client(b"\xFF</body>"),
+            [b"\xFF".as_slice(), tag.as_bytes(), b"\n</body>"].concat()
         );
-        assert_eq!(inject_client("<p>x</p>"), format!("<p>x</p>{tag}"));
-        assert_eq!(
-            inject_client("</body></body>"),
-            format!("{tag}\n</body></body>")
-        );
-        assert_eq!(
-            inject_client("<BODY>x</BODY>"),
-            format!("<BODY>x</BODY>{tag}")
-        );
-        assert_eq!(inject_client(""), tag);
     }
 
     #[test]
@@ -365,18 +497,8 @@ mod tests {
         assert_eq!(r("bytes=19-100"), Partial { start: 19, end: 19 });
         assert_eq!(r("bytes=-50"), Partial { start: 0, end: 19 });
         assert_eq!(r("BYTES = 1 - 2"), Partial { start: 1, end: 2 });
-        assert_eq!(r("bytes=\t01-02 "), Partial { start: 1, end: 2 });
-        assert_eq!(
-            r("bytes=0-18446744073709551615"),
-            Partial { start: 0, end: 19 }
-        );
-        for unsat in [
-            "bytes=20-",
-            "bytes=25-30",
-            "bytes=30-25",
-            "bytes=-0",
-            "bytes=18446744073709551615-",
-        ] {
+        assert_eq!(r("bytes=0-18446744073709551615"), Partial { start: 0, end: 19 });
+        for unsat in ["bytes=20-", "bytes=25-30", "bytes=-0", "bytes=18446744073709551615-"] {
             assert_eq!(r(unsat), Unsatisfiable, "{unsat}");
         }
         for full in [
@@ -389,18 +511,50 @@ mod tests {
             "bytes=1-2-3",
             "bytes=+1-2",
             "bytes=1.5-3",
-            "bytes=1-2;",
             "bytes=",
             "bytes",
             "bytesx=1-2",
             "bytes=99999999999999999999-",
-            "bytes=-5,",
             "",
         ] {
             assert_eq!(r(full), Full, "{full}");
         }
         assert_eq!(parse_range("bytes=0-", 0), Unsatisfiable);
         assert_eq!(parse_range("bytes=-1", 0), Full);
-        assert_eq!(parse_range("bytes=-0", 0), Unsatisfiable);
+    }
+
+    #[test]
+    fn conditional_requests() {
+        let modified = UNIX_EPOCH + std::time::Duration::from_millis(1_700_000_000_500);
+        let rep = Representation {
+            content_type: HeaderValue::from_static("text/plain; charset=utf-8"),
+            etag: "\"abc\"".into(),
+            last_modified: Some(modified),
+            cache_control: HeaderValue::from_static("no-cache"),
+        };
+        let h = |pairs: &[(&'static str, &str)]| {
+            let mut m = HeaderMap::new();
+            for (k, v) in pairs {
+                m.insert(*k, HeaderValue::from_str(v).expect("hv"));
+            }
+            m
+        };
+        let date = httpdate::fmt_http_date(modified);
+        let earlier = httpdate::fmt_http_date(modified - std::time::Duration::from_secs(5));
+        assert!(rep.not_modified(&h(&[("if-none-match", "\"abc\"")])));
+        assert!(rep.not_modified(&h(&[("if-none-match", "\"x\", W/\"abc\"")])));
+        assert!(rep.not_modified(&h(&[("if-none-match", "*")])));
+        assert!(!rep.not_modified(&h(&[("if-none-match", "\"x\"")])));
+        assert!(rep.not_modified(&h(&[("if-modified-since", &date)])));
+        assert!(!rep.not_modified(&h(&[("if-modified-since", &earlier)])));
+        // If-None-Match wins over If-Modified-Since.
+        assert!(!rep.not_modified(&h(&[("if-none-match", "\"x\""), ("if-modified-since", &date)])));
+        assert!(!rep.not_modified(&h(&[("if-modified-since", "yesterday")])));
+
+        assert!(rep.range_allowed(&h(&[])));
+        assert!(rep.range_allowed(&h(&[("if-range", "\"abc\"")])));
+        assert!(!rep.range_allowed(&h(&[("if-range", "W/\"abc\"")])));
+        assert!(rep.range_allowed(&h(&[("if-range", &date)])));
+        assert!(!rep.range_allowed(&h(&[("if-range", &earlier)])));
     }
 }

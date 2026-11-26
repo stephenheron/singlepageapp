@@ -28,8 +28,14 @@ directory until it is back); delete the files themselves to remove them.
 
 ## Static pages and the injected client
 
-Put HTML/CSS/JS in `public/`. Every served HTML page automatically includes a
-small client module you can import:
+Put HTML/CSS/JS in `public/`. `/` serves `public/index.html`, `/about/` serves
+`public/about/index.html`, and `/about` redirects to `/about/`. Files are
+served for GET and HEAD only, with the content type of their extension, and
+browsers revalidate them on every load (ETag + `Cache-Control: no-cache`), so a
+deploy shows up on the next reload without cache-busting file names.
+
+Every served HTML page (`.html` or `.htm`) automatically includes a small client
+module (the tag goes before `</body>`, or at the end) that you can import:
 
 ```html
 <script type="module">
