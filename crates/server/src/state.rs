@@ -132,10 +132,8 @@ impl AppState {
         );
     }
 
-    /// The directory backing a site key. Every path into a site goes through
-    /// [`sites::site_dir`], so the preview-slot plan (`docs/preview-slots.md`)
-    /// can map `preview--<name>` to `sites/<name>/preview/` in one place.
-    /// Today it is `path.join(SITES_DIR, key)`.
+    /// The directory backing a site key ([`sites::site_dir`]): `sites/<name>/`,
+    /// or `sites/<name>/preview/` for `preview--<name>`.
     pub fn site_dir(&self, key: &str) -> PathBuf {
         sites::site_dir(&self.inner.config.sites_dir, key)
     }

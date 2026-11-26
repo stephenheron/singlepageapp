@@ -1,6 +1,13 @@
 //! Host → site resolution, the TLS `ask` gate and canonical-domain redirects.
-//! A site's subdomain label must be slug-shaped ([`is_slug`]), the only names
-//! site creation ever produces; anything else is not a site host.
+//! A site's subdomain label must be a site name ([`is_site_name`]), the only
+//! names site creation ever produces, or a preview key (`preview--<name>`);
+//! anything else is not a site host.
+//!
+//! **Site keys.** Every subsystem keys its state on a string: storage, event
+//! sockets, sandbox pools, cron, `.env`, identity and rate limits. A live
+//! site's key is its name; its preview's key is [`preview_key`] (the preview
+//! host's label), whose directory is `sites/<name>/preview/` ([`site_dir`]).
+//! No site name contains `--`, so the two never collide.
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -21,13 +28,74 @@ pub fn is_slug(name: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
-/// The directory backing a site key. Every path into a site goes through
-/// here (see [`AppState::site_dir`]); callers pass slug-shaped names only.
-pub fn site_dir(sites_dir: &Path, key: &str) -> PathBuf {
-    sites_dir.join(key)
+/// The longest site name: a DNS label is at most 63 characters, and the
+/// preview's label adds [`PREVIEW_PREFIX`].
+pub const MAX_SITE_NAME_LEN: usize = 63 - PREVIEW_PREFIX.len();
+
+/// What a preview key starts with, before the site's name.
+pub const PREVIEW_PREFIX: &str = "preview--";
+
+/// The preview slot's directory inside a site's directory.
+pub const PREVIEW_DIR: &str = "preview";
+
+/// A real site's name: slug-shaped, with no `--` (which `slugify` never
+/// produces, and which preview keys use), at most [`MAX_SITE_NAME_LEN`]
+/// characters. Names created before the cap existed may be longer; they
+/// still name their sites, they just have no preview.
+pub fn is_site_name(name: &str) -> bool {
+    is_slug(name) && !name.contains("--") && !name.starts_with('-') && !name.ends_with('-')
 }
 
-/// The sites in `sites_dir`: its slug-shaped subdirectories, sorted.
+/// The site key of `name`'s preview.
+pub fn preview_key(name: &str) -> String {
+    format!("{PREVIEW_PREFIX}{name}")
+}
+
+/// What a site key names: the site, and whether it is that site's preview.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SiteKey<'a> {
+    pub name: &'a str,
+    pub preview: bool,
+}
+
+impl<'a> SiteKey<'a> {
+    /// Split a key. Doesn't validate the name.
+    pub fn parse(key: &'a str) -> SiteKey<'a> {
+        match key.strip_prefix(PREVIEW_PREFIX) {
+            Some(name) => SiteKey {
+                name,
+                preview: true,
+            },
+            None => SiteKey {
+                name: key,
+                preview: false,
+            },
+        }
+    }
+}
+
+/// True if `key` is a preview's key.
+pub fn is_preview(key: &str) -> bool {
+    SiteKey::parse(key).preview
+}
+
+/// True if `key` is a live site name or the preview key of one.
+fn is_site_key(key: &str) -> bool {
+    let k = SiteKey::parse(key);
+    is_site_name(k.name) && (!k.preview || k.name.len() <= MAX_SITE_NAME_LEN)
+}
+
+/// The directory backing a site key: `sites/<name>/` for a site,
+/// `sites/<name>/preview/` for its preview. Every path into a site goes
+/// through here (see [`AppState::site_dir`]); callers pass site keys only.
+pub fn site_dir(sites_dir: &Path, key: &str) -> PathBuf {
+    let k = SiteKey::parse(key);
+    let dir = sites_dir.join(k.name);
+    if k.preview { dir.join(PREVIEW_DIR) } else { dir }
+}
+
+/// The sites in `sites_dir`: its subdirectories named like sites, sorted.
+/// Previews are never listed (they live inside their sites).
 /// Symlinks, stray files and other names (such as an interrupted
 /// deletion's leftovers) are not sites. A missing or unreadable directory
 /// has none.
@@ -37,7 +105,7 @@ pub fn list(sites_dir: &Path) -> Vec<String> {
             rd.filter_map(Result::ok)
                 .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
                 .filter_map(|e| e.file_name().into_string().ok())
-                .filter(|n| is_slug(n))
+                .filter(|n| is_site_name(n))
                 .collect()
         })
         .unwrap_or_default();
@@ -107,14 +175,16 @@ pub fn site_from_host(state: &AppState, host: Option<&str>) -> Option<String> {
         return Some(site);
     }
     let label = hostname.strip_suffix(base)?.strip_suffix('.')?;
-    // A single slug-shaped label: dotted labels, `.`, `%41` etc. are no site
-    // at all.
-    is_slug(label).then(|| label.to_owned())
+    // A single label that is a site name or a preview key: dotted labels,
+    // `.`, `%41` etc. are no site at all.
+    is_site_key(label).then(|| label.to_owned())
 }
 
-/// True if `site` has a directory under the sites dir.
-pub fn site_exists(state: &AppState, site: &str) -> bool {
-    state.site_dir(site).is_dir()
+/// True if the site key has a directory: the site's, or for a preview both
+/// the site's and its `preview/`.
+pub fn site_exists(state: &AppState, key: &str) -> bool {
+    let k = SiteKey::parse(key);
+    state.site_dir(k.name).is_dir() && (!k.preview || state.site_dir(key).is_dir())
 }
 
 /// The on-demand TLS `ask` gate: the apex, or a host that maps to an existing site.
@@ -200,6 +270,14 @@ mod tests {
         assert_eq!(site("%41.localhost"), None);
         assert_eq!(site("a_b.localhost"), None);
         assert_eq!(site("my-site-2.localhost"), Some("my-site-2".into()));
+        assert_eq!(site("preview--demo.localhost"), Some("preview--demo".into()));
+        assert_eq!(site("Preview--Demo.localhost:3000"), Some("preview--demo".into()));
+        assert_eq!(site("a--b.localhost"), None);
+        assert_eq!(site("preview--a--b.localhost"), None);
+        assert_eq!(site("preview--.localhost"), None);
+        assert_eq!(site("preview---x.localhost"), None);
+        assert_eq!(site("preview--preview--x.localhost"), None);
+        assert_eq!(site("-x.localhost"), None);
         assert_eq!(site("localhost"), None);
         assert_eq!(site("LOCALHOST:1"), None);
         assert_eq!(site("localhost."), None);
@@ -210,6 +288,31 @@ mod tests {
         assert_eq!(site("[::1]:3000"), None);
         assert_eq!(site_from_host(&s, None), None);
         assert_eq!(site_from_host(&s, Some("")), None);
+    }
+
+    #[test]
+    fn site_keys() {
+        assert_eq!(
+            SiteKey::parse("preview--shop"),
+            SiteKey { name: "shop", preview: true }
+        );
+        assert_eq!(
+            SiteKey::parse("shop"),
+            SiteKey { name: "shop", preview: false }
+        );
+        assert_eq!(preview_key("shop"), "preview--shop");
+        assert!(is_preview("preview--shop") && !is_preview("shop"));
+        let root = Path::new("/s");
+        assert_eq!(site_dir(root, "shop"), Path::new("/s/shop"));
+        assert_eq!(site_dir(root, "preview--shop"), Path::new("/s/shop/preview"));
+        assert!(is_site_name("a-b-2") && is_site_name(&"a".repeat(70)));
+        for bad in ["", "a--b", "-a", "a-", "preview--a", "A", "a_b", "a.b"] {
+            assert!(!is_site_name(bad), "{bad:?}");
+        }
+        // A preview's label must fit in 63 characters.
+        assert!(is_site_key(&preview_key(&"a".repeat(MAX_SITE_NAME_LEN))));
+        assert!(!is_site_key(&preview_key(&"a".repeat(MAX_SITE_NAME_LEN + 1))));
+        assert_eq!(preview_key(&"a".repeat(MAX_SITE_NAME_LEN)).len(), 63);
     }
 
     #[test]
@@ -226,7 +329,7 @@ mod tests {
     fn listing_and_deleting_sites() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
-        for d in ["b-site", "a", "Not_A_Slug", ".deleting-old-1-0/data"] {
+        for d in ["b-site", "a", "a/preview", "Not_A_Slug", "x--y", ".deleting-old-1-0/data"] {
             std::fs::create_dir_all(root.join(d)).expect("mkdir");
         }
         std::fs::write(root.join("stray"), "").expect("write");
@@ -262,6 +365,10 @@ mod tests {
         assert!(!known("a.demo.localhost"));
         assert!(!known("missing.localhost"));
         assert!(!known("demo.example.com"));
+        assert!(!known("preview--demo.localhost")); // no preview yet
+        std::fs::create_dir(dir.path().join("demo/preview")).expect("mkdir");
+        assert!(known("preview--demo.localhost"));
+        assert!(!known("preview--missing.localhost"));
         assert!(!is_known_host(&s, None));
         assert!(!known(""));
     }

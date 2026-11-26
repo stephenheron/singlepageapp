@@ -13,7 +13,7 @@
 //! - Uploads are written to a temp file in the target directory and renamed
 //!   into place, so readers never see a partial file.
 //! - Every `/api/sites/<name>/...` route checks that the decoded name is
-//!   slug-shaped ([`sites::is_slug`]): deletion and the domain routes answer
+//!   a site name ([`sites::is_site_name`]; never a preview key): deletion and the domain routes answer
 //!   400 `invalid site name`, deploy-key rotation and file transfer 404
 //!   `unknown site` (no such site can exist).
 //! - A malformed `%` escape in a path segment is a 400.
@@ -257,7 +257,8 @@ fn lifecycle_lock() -> &'static RwLock<()> {
 }
 
 /// `base`, else `base-1`, `base-2`, ... among the
-/// directories in the sites dir (a stray file of that name doesn't count).
+/// directories in the sites dir (a stray file of that name doesn't count),
+/// each cut to [`sites::MAX_SITE_NAME_LEN`].
 fn unique_site_name(sites_dir: &Path, base: &str) -> String {
     let existing: std::collections::HashSet<String> = std::fs::read_dir(sites_dir)
         .map(|rd| {
@@ -267,14 +268,21 @@ fn unique_site_name(sites_dir: &Path, base: &str) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    if !existing.contains(base) {
-        return base.to_owned();
+    let candidate = |suffix: &str| {
+        // `base` is ASCII (a slug), so any byte index is a char boundary.
+        let keep = sites::MAX_SITE_NAME_LEN - suffix.len();
+        let head = base[..base.len().min(keep)].trim_end_matches('-');
+        format!("{head}{suffix}")
+    };
+    let first = candidate("");
+    if !existing.contains(&first) {
+        return first;
     }
     let mut n = 1u64;
-    while existing.contains(&format!("{base}-{n}")) {
+    while existing.contains(&candidate(&format!("-{n}"))) {
         n += 1;
     }
-    format!("{base}-{n}")
+    candidate(&format!("-{n}"))
 }
 
 pub fn starter_html(name: &str) -> String {
@@ -373,7 +381,7 @@ async fn delete_site(state: &AppState, headers: &HeaderMap, raw_name: &str) -> R
         Err(res) => return *res,
     };
     // Real sites are slug-shaped; this keeps `..` and friends from the rm below.
-    if !sites::is_slug(&name) {
+    if !sites::is_site_name(&name) {
         return error(StatusCode::BAD_REQUEST, "invalid site name");
     }
     if !state.site_dir(&name).exists() {
@@ -428,7 +436,7 @@ async fn rotate_key(state: &AppState, headers: &HeaderMap, raw_name: &str) -> Re
         Ok(n) => n,
         Err(res) => return *res,
     };
-    if !sites::is_slug(&name) || !state.site_dir(&name).exists() {
+    if !sites::is_site_name(&name) || !state.site_dir(&name).exists() {
         return unknown_site();
     }
     let st = state.clone();
@@ -493,7 +501,7 @@ async fn handle_domains(
         Ok(n) => n,
         Err(res) => return *res,
     };
-    if !sites::is_slug(&name) {
+    if !sites::is_site_name(&name) {
         return error(StatusCode::BAD_REQUEST, "invalid site name");
     }
     if !state.site_dir(&name).exists() {
@@ -780,7 +788,7 @@ async fn files(
     // Existence before the key check: checking the key opens the database,
     // which must not happen for a deleted site (or a path outside the sites
     // dir).
-    if !sites::is_slug(&name) || !state.site_dir(&name).exists() {
+    if !sites::is_site_name(&name) || !state.site_dir(&name).exists() {
         return unknown_site();
     }
     let Some(token) = bearer(headers).map(str::to_owned) else {
@@ -940,6 +948,24 @@ mod tests {
         ] {
             assert_eq!(slugify(input), slug, "{input:?}");
         }
+    }
+
+    #[test]
+    fn unique_names_fit_a_preview_label() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let root = dir.path();
+        assert_eq!(unique_site_name(root, "shop"), "shop");
+        std::fs::create_dir(root.join("shop")).expect("mkdir");
+        assert_eq!(unique_site_name(root, "shop"), "shop-1");
+        let long = "a".repeat(60);
+        let first = unique_site_name(root, &long);
+        assert_eq!(first, "a".repeat(sites::MAX_SITE_NAME_LEN));
+        std::fs::create_dir(root.join(&first)).expect("mkdir");
+        let second = unique_site_name(root, &long);
+        assert_eq!(second, format!("{}-1", "a".repeat(sites::MAX_SITE_NAME_LEN - 2)));
+        // A cut that ends on `-` drops it.
+        let dashed = format!("{}-b", "a".repeat(sites::MAX_SITE_NAME_LEN - 1));
+        assert_eq!(unique_site_name(root, &dashed), "a".repeat(sites::MAX_SITE_NAME_LEN - 1));
     }
 
     #[test]

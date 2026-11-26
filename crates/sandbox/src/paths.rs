@@ -25,14 +25,26 @@ fn normalize(p: &Path) -> PathBuf {
     out
 }
 
+/// Top-level entries of a site root that no script or import may reach: the
+/// site's databases, its preview slot and its release archive. (A preview's
+/// root is the `preview` directory itself, so it can't reach its parent.)
+const PRIVATE_ROOTS: [&str; 3] = ["data", "preview", ".releases"];
+
 /// The absolute path of a site-relative script (leading slashes
-/// ignored), or `None` if it resolves outside the site root.
+/// ignored), or `None` if it resolves outside the site root or into one of
+/// its [`PRIVATE_ROOTS`].
 pub(crate) fn resolve_script(root: &Path, relpath: &str) -> Option<PathBuf> {
     if relpath.contains('\0') {
         return None;
     }
     let abs = normalize(&root.join(relpath.trim_start_matches('/')));
-    abs.starts_with(root).then_some(abs)
+    let first = abs.strip_prefix(root).ok()?.components().next();
+    let private = first.is_some_and(|c| {
+        PRIVATE_ROOTS
+            .iter()
+            .any(|p| c.as_os_str() == std::ffi::OsStr::new(p))
+    });
+    (!private).then_some(abs)
 }
 
 /// `relative(siteRoot, abs)` with `/` separators.
@@ -211,6 +223,36 @@ mod tests {
             Some(PathBuf::from("/sites/s/server/a.js"))
         );
         assert_eq!(resolve_script(root, "../x"), None);
+        for private in [
+            "data/kv.sqlite",
+            "preview/server/x.js",
+            ".releases/objects/ab/cd",
+            "server/../data/site.sqlite",
+            "/preview",
+        ] {
+            assert_eq!(resolve_script(root, private), None, "{private}");
+        }
+        assert_eq!(
+            resolve_import(root, "server/a.js", "../preview/server/x.js"),
+            Err("module path not allowed: ../preview/server/x.js".into())
+        );
+        assert_eq!(
+            resolve_import(root, "server/a.js", "../.releases/manifests/1.json"),
+            Err("module path not allowed: ../.releases/manifests/1.json".into())
+        );
+        // Only the top level is private.
+        assert_eq!(
+            resolve_script(root, "server/data/x.js"),
+            Some(PathBuf::from("/sites/s/server/data/x.js"))
+        );
+        assert_eq!(
+            resolve_script(root, "previewer/x.js"),
+            Some(PathBuf::from("/sites/s/previewer/x.js"))
+        );
+        // A preview's root can't climb into its site.
+        let preview = Path::new("/sites/s/preview");
+        assert_eq!(resolve_script(preview, "../server/a.js"), None);
+        assert_eq!(resolve_script(preview, "../.env"), None);
         assert_eq!(resolve_script(root, "../s2/x"), None);
     }
 }
