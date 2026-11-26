@@ -6,7 +6,7 @@
 // awaited request we use a barrier (a later frame we know must arrive) and check
 // what came before it.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
-import { startServer, CookieJar, type TestServer, type CreatedSite, type Frame } from "./harness.ts";
+import { startServer, CookieJar, pollUntil, type TestServer, type CreatedSite, type Frame } from "./harness.ts";
 
 let srv: TestServer;
 beforeAll(async () => {
@@ -289,5 +289,102 @@ describe("teardown", () => {
     await put(s.name, "k", "1");
     expect(kvKeys(await ws.sync())).toEqual(["k"]);
     ws.close();
+  });
+});
+
+/** A raw handshake (the connection closes after the response). */
+const handshake = (server: TestServer, site: string, headers: Record<string, string> = {}) =>
+  server.raw(site, "GET", "/__events", {
+    headers: {
+      Upgrade: "websocket",
+      Connection: "Upgrade, close",
+      "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+      "Sec-WebSocket-Version": "13",
+      ...headers,
+    },
+  });
+
+describe("Origin check", () => {
+  let s: CreatedSite;
+  let other: CreatedSite;
+  beforeAll(async () => {
+    s = await srv.createSite("ev-origin");
+    other = await srv.createSite("ev-origin-other");
+  });
+
+  test("a page of the site itself may connect (any port, http or https)", async () => {
+    for (const origin of [`http://${s.name}.localhost:${srv.port}`, `https://${s.name}.localhost`, `http://${s.name.toUpperCase()}.LOCALHOST:1`]) {
+      const ws = await srv.events(s.name, { origin });
+      await ws.subscribe(["k"]);
+      ws.close();
+    }
+  });
+
+  test("no Origin (a non-browser client) may connect", async () => {
+    const ws = await srv.events(s.name);
+    await ws.subscribe(["k"]);
+    ws.close();
+  });
+
+  test("another site, the apex, a foreign host, null and other schemes are 403", async () => {
+    for (const origin of [
+      `http://${other.name}.localhost:${srv.port}`,
+      `http://localhost:${srv.port}`,
+      "https://evil.example",
+      `http://${s.name}.localhost.evil.example`,
+      "null",
+      `file://${s.name}.localhost`,
+      "not a url",
+    ]) {
+      const r = await handshake(srv, s.name, { Origin: origin });
+      expect([origin, r.status]).toEqual([origin, 403]);
+      expect(JSON.parse(r.text)).toEqual({ error: "origin not allowed" });
+    }
+  });
+});
+
+describe("inbound message limit", () => {
+  test("a message over 64 KiB closes the socket", async () => {
+    const s = await srv.createSite("ev-big-msg");
+    const ok = await srv.events(s.name);
+    ok.send({ type: "sub", patterns: ["x".repeat(60 * 1024)] });
+    await ok.subscribe(["k"]); // still open after a large but allowed message
+    ok.send("x".repeat(65 * 1024));
+    expect(await ok.waitClosed()).toEqual({ code: 1009, reason: "message too big" });
+  });
+});
+
+describe("socket caps", () => {
+  let capped: TestServer;
+  beforeAll(async () => {
+    capped = await startServer({ env: { SINGLEPAGE_EVENTS_MAX_PER_IP: "2", SINGLEPAGE_EVENTS_MAX_PER_SITE: "3" } });
+  });
+  afterAll(() => capped?.stop());
+
+  test("per client address (across sites) and per site", async () => {
+    const a = await capped.createSite("ev-cap-a");
+    const b = await capped.createSite("ev-cap-b");
+    const from = (ip: string) => ({ "x-forwarded-for": ip });
+    const a1 = await capped.events(a.name, from("203.0.113.1"));
+    const b1 = await capped.events(b.name, from("203.0.113.1"));
+    const third = await handshake(capped, a.name, from("203.0.113.1"));
+    expect(third.status).toBe(429);
+    expect(JSON.parse(third.text)).toEqual({ error: "too many event connections from this address" });
+
+    const a2 = await capped.events(a.name, from("203.0.113.2"));
+    const a3 = await capped.events(a.name, from("203.0.113.3"));
+    const full = await handshake(capped, a.name, from("203.0.113.4"));
+    expect(full.status).toBe(503);
+    expect(JSON.parse(full.text)).toEqual({ error: "too many event connections for this site" });
+    // Site b still has room.
+    const b2 = await capped.events(b.name, from("203.0.113.4"));
+
+    // Closing a socket frees its slots (once the server has seen the close).
+    a1.close();
+    await a1.waitClosed();
+    const again = await pollUntil(() => capped.events(a.name, from("203.0.113.1")).catch(() => null), {
+      what: "a freed slot",
+    });
+    for (const w of [b1, a2, a3, b2, again]) w.close();
   });
 });

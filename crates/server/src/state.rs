@@ -53,7 +53,7 @@ impl AppState {
 
     /// [`AppState::new`] with a given DNS resolver (tests).
     pub fn with_resolver(config: Config, resolver: Box<dyn domains::Resolve>) -> AppState {
-        let events = EventHub::new();
+        let events = EventHub::new(config.event_limits);
         let storage = Storage::new(config.sites_dir.clone(), config.kv_quota, events.clone());
         let env = EnvCache::new(config.sites_dir.clone());
         let domains = DomainIndex::new(&config.base_domain, config.public_ips.clone(), resolver);

@@ -18,8 +18,12 @@
 //!
 //! Deleting a site closes its sockets with code 4000, reason `site deleted`.
 //!
-//! Backpressure (the TS has none of its own; Bun drops frames past a 16 MB
-//! per-socket buffer): writers never block. Each socket has a bounded queue
+//! Limits: at most [`EventLimits::per_site`] sockets per site and
+//! [`EventLimits::per_ip`] per client address (across all sites), checked
+//! when the socket is registered; client messages are at most
+//! [`MAX_MESSAGE_BYTES`] (a sub message is a few KB at most).
+//!
+//! Backpressure: writers never block. Each socket has a bounded queue
 //! ([`MAX_QUEUED_FRAMES`] frames, [`MAX_QUEUED_BYTES`] bytes; a single frame
 //! always fits into an empty queue). A socket whose queue would overflow is
 //! dropped from the site at once and closed with 1013 `too slow`: silently
@@ -30,6 +34,7 @@
 //! connection, so a dead peer holds at most one queue's worth of memory.
 
 use std::collections::HashMap;
+use std::net::IpAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
@@ -91,17 +96,47 @@ pub const MAX_QUEUED_BYTES: usize = 4 * 1024 * 1024;
 pub const SEND_TIMEOUT: Duration = Duration::from_secs(10);
 /// How often an idle connection is pinged.
 pub const PING_INTERVAL: Duration = Duration::from_secs(30);
-/// A client that sends nothing (not even a pong) for this long is dropped
-/// (Bun's default WebSocket `idleTimeout` is 120 s).
+/// A client that sends nothing (not even a pong) for this long is dropped.
 pub const IDLE_TIMEOUT: Duration = Duration::from_secs(120);
-/// Largest client message accepted (Bun's default `maxPayloadLength`).
-pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
+/// Largest client message accepted; a bigger one closes the socket with
+/// 1009 `message too big`.
+pub const MAX_MESSAGE_BYTES: usize = 64 * 1024;
+/// What the WebSocket transport buffers at most for one message; anything
+/// past it drops the connection without a close frame.
+pub const MAX_TRANSPORT_MESSAGE_BYTES: usize = 1024 * 1024;
+
+/// Socket caps (`SINGLEPAGE_EVENTS_MAX_PER_SITE` / `_PER_IP`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EventLimits {
+    pub per_site: usize,
+    pub per_ip: usize,
+}
+
+impl Default for EventLimits {
+    fn default() -> Self {
+        EventLimits {
+            per_site: 1000,
+            per_ip: 64,
+        }
+    }
+}
+
+/// Why a socket was not registered.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// The site already has [`EventLimits::per_site`] sockets.
+    SiteFull,
+    /// The client address already has [`EventLimits::per_ip`] sockets.
+    TooManyFromAddress,
+}
 
 /// Close code and reason sent on site deletion.
 pub const SITE_DELETED: (u16, &str) = (4000, "site deleted");
 /// Close code and reason sent when a socket's queue overflows (1013: "try
 /// again later").
 pub const TOO_SLOW: (u16, &str) = (1013, "too slow");
+/// Close code and reason sent for a client message over [`MAX_MESSAGE_BYTES`].
+pub const TOO_BIG: (u16, &str) = (1009, "message too big");
 
 /// `matches`: does `key` match any subscription pattern?
 pub fn matches(patterns: &[String], key: &str) -> bool {
@@ -164,6 +199,7 @@ pub fn kv_frame(change: KvChange<'_>) -> String {
 }
 
 struct Client {
+    ip: Option<IpAddr>,
     tx: mpsc::Sender<Utf8Bytes>,
     queued: Arc<AtomicUsize>,
     patterns: Vec<String>,
@@ -194,11 +230,56 @@ impl Client {
     }
 }
 
-/// The subscriber registry and broadcaster (`siteSockets` and friends).
+/// Every open socket, by site, and the number per client address.
+#[derive(Default)]
+struct Sockets {
+    sites: HashMap<String, HashMap<u64, Client>>,
+    per_ip: HashMap<IpAddr, usize>,
+}
+
+impl Sockets {
+    fn forget_ip(&mut self, ip: Option<IpAddr>) {
+        if let Some(ip) = ip
+            && let Some(n) = self.per_ip.get_mut(&ip)
+        {
+            *n -= 1;
+            if *n == 0 {
+                self.per_ip.remove(&ip);
+            }
+        }
+    }
+
+    /// Remove one socket (keeping the per-address count right).
+    fn take(&mut self, site: &str, id: u64) -> Option<Client> {
+        let set = self.sites.get_mut(site)?;
+        let client = set.remove(&id)?;
+        if set.is_empty() {
+            self.sites.remove(site);
+        }
+        self.forget_ip(client.ip);
+        Some(client)
+    }
+
+    /// Remove every socket of a site.
+    fn take_site(&mut self, site: &str) -> Vec<Client> {
+        let clients: Vec<Client> = self
+            .sites
+            .remove(site)
+            .map(|set| set.into_values().collect())
+            .unwrap_or_default();
+        for c in &clients {
+            self.forget_ip(c.ip);
+        }
+        clients
+    }
+}
+
+/// The subscriber registry and broadcaster.
 #[derive(Default)]
 pub struct EventHub {
-    sites: Mutex<HashMap<String, HashMap<u64, Client>>>,
+    sockets: Mutex<Sockets>,
     next_id: AtomicU64,
+    limits: EventLimits,
 }
 
 /// What a registered socket's task needs.
@@ -219,53 +300,62 @@ impl Drop for Registration {
 }
 
 impl EventHub {
-    pub fn new() -> Arc<EventHub> {
-        Arc::new(EventHub::default())
+    pub fn new(limits: EventLimits) -> Arc<EventHub> {
+        Arc::new(EventHub {
+            limits,
+            ..EventHub::default()
+        })
     }
 
-    fn lock(&self) -> MutexGuard<'_, HashMap<String, HashMap<u64, Client>>> {
-        self.sites.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> MutexGuard<'_, Sockets> {
+        self.sockets.lock().unwrap_or_else(|e| e.into_inner())
     }
 
-    /// `addClient`. Done before the 101 goes out, so no frame sent after the
-    /// client sees the socket open can be missed.
-    pub fn register(self: &Arc<Self>, site: &str) -> Registration {
+    /// Register a socket for `site` from client address `ip`, unless that
+    /// would exceed a cap. Done before the 101 goes out, so no frame sent
+    /// after the client sees the socket open can be missed.
+    pub fn register(self: &Arc<Self>, site: &str, ip: Option<IpAddr>) -> Result<Registration, Refused> {
+        let mut sockets = self.lock();
+        if sockets.sites.get(site).map_or(0, HashMap::len) >= self.limits.per_site {
+            return Err(Refused::SiteFull);
+        }
+        if let Some(ip) = ip {
+            let n = sockets.per_ip.entry(ip).or_default();
+            if *n >= self.limits.per_ip {
+                return Err(Refused::TooManyFromAddress);
+            }
+            *n += 1;
+        }
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(MAX_QUEUED_FRAMES);
         let (close_tx, close_rx) = oneshot::channel();
         let queued = Arc::new(AtomicUsize::new(0));
-        self.lock().entry(site.to_owned()).or_default().insert(
+        sockets.sites.entry(site.to_owned()).or_default().insert(
             id,
             Client {
+                ip,
                 tx,
                 queued: Arc::clone(&queued),
                 patterns: Vec::new(),
                 close: Some(close_tx),
             },
         );
-        Registration {
+        Ok(Registration {
             site: site.to_owned(),
             id,
             rx,
             queued,
             close: close_rx,
             hub: Arc::clone(self),
-        }
+        })
     }
 
-    /// `removeClient`.
     fn remove(&self, site: &str, id: u64) {
-        let mut sites = self.lock();
-        if let Some(set) = sites.get_mut(site) {
-            set.remove(&id);
-            if set.is_empty() {
-                sites.remove(site);
-            }
-        }
+        self.lock().take(site, id);
     }
 
     fn set_patterns(&self, site: &str, id: u64, patterns: Vec<String>) {
-        if let Some(c) = self.lock().get_mut(site).and_then(|s| s.get_mut(&id)) {
+        if let Some(c) = self.lock().sites.get_mut(site).and_then(|s| s.get_mut(&id)) {
             c.patterns = patterns;
         }
     }
@@ -273,8 +363,8 @@ impl EventHub {
     /// Send to the site's sockets selected by `want`; sockets that can't keep
     /// up are dropped and closed.
     fn send(&self, site: &str, frame: &Utf8Bytes, want: impl Fn(&Client) -> bool) {
-        let mut sites = self.lock();
-        let Some(set) = sites.get_mut(site) else {
+        let mut sockets = self.lock();
+        let Some(set) = sockets.sites.get(site) else {
             return;
         };
         let slow: Vec<u64> = set
@@ -283,18 +373,15 @@ impl EventHub {
             .map(|(id, _)| *id)
             .collect();
         for id in slow {
-            if let Some(c) = set.remove(&id) {
+            if let Some(c) = sockets.take(site, id) {
                 c.close(TOO_SLOW);
             }
         }
-        if set.is_empty() {
-            sites.remove(site);
-        }
     }
 
-    /// `broadcast`: an unfiltered frame to every socket of `site`.
+    /// An unfiltered frame to every socket of `site`.
     pub fn broadcast<T: Serialize>(&self, site: &str, kind: &str, data: T) {
-        if !self.lock().contains_key(site) {
+        if !self.lock().sites.contains_key(site) {
             return;
         }
         if let Some(f) = frame(kind, data) {
@@ -302,22 +389,27 @@ impl EventHub {
         }
     }
 
-    /// `notifyReloadForPath`: a `change` frame for a browser path.
+    /// A `change` frame for a browser path (live reload).
     pub fn reload(&self, site: &str, browser_path: &str) {
         self.broadcast(site, "change", browser_path);
     }
 
-    /// `closeSiteSockets`: forget the site's sockets, then close each one.
+    /// Forget the site's sockets, then close each one.
     pub fn close_site(&self, site: &str) {
-        let set = self.lock().remove(site);
-        for (_, c) in set.into_iter().flatten() {
+        let clients = self.lock().take_site(site);
+        for c in clients {
             c.close(SITE_DELETED);
         }
     }
 
     /// Number of open sockets for a site (tests, diagnostics).
     pub fn socket_count(&self, site: &str) -> usize {
-        self.lock().get(site).map_or(0, HashMap::len)
+        self.lock().sites.get(site).map_or(0, HashMap::len)
+    }
+
+    /// Number of open sockets from a client address (tests, diagnostics).
+    pub fn address_count(&self, ip: IpAddr) -> usize {
+        self.lock().per_ip.get(&ip).copied().unwrap_or(0)
     }
 }
 
@@ -328,8 +420,8 @@ impl StorageEvents for EventHub {
             KvChange::Set { key, .. } | KvChange::Delete { key } => key,
         };
         {
-            let sites = self.lock();
-            let Some(set) = sites.get(site) else {
+            let sockets = self.lock();
+            let Some(set) = sockets.sites.get(site) else {
                 return;
             };
             if !set.values().any(|c| matches(&c.patterns, key)) {
@@ -356,16 +448,8 @@ pub async fn run_socket(mut socket: WebSocket, mut reg: Registration) {
         tokio::select! {
             biased;
             reason = &mut reg.close => {
-                if let Ok((code, why)) = reason {
-                    let close = Message::Close(Some(CloseFrame { code, reason: Utf8Bytes::from(why) }));
-                    if matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(close)).await, Ok(Ok(()))) {
-                        // Give the client a moment to answer the close handshake.
-                        let _ = tokio::time::timeout(Duration::from_secs(1), async {
-                            while let Some(Ok(m)) = socket.recv().await {
-                                if matches!(m, Message::Close(_)) { break; }
-                            }
-                        }).await;
-                    }
+                if let Ok(reason) = reason {
+                    close_with(&mut socket, reason).await;
                 }
                 break;
             }
@@ -378,6 +462,15 @@ pub async fn run_socket(mut socket: WebSocket, mut reg: Registration) {
             }
             incoming = socket.recv() => {
                 last_heard = Instant::now();
+                let len = match &incoming {
+                    Some(Ok(Message::Text(t))) => t.len(),
+                    Some(Ok(Message::Binary(b))) => b.len(),
+                    _ => 0,
+                };
+                if len > MAX_MESSAGE_BYTES {
+                    close_with(&mut socket, TOO_BIG).await;
+                    break;
+                }
                 match incoming {
                     Some(Ok(Message::Text(t))) => on_message(&reg, t.as_str()),
                     Some(Ok(Message::Binary(b))) => on_message(&reg, &String::from_utf8_lossy(&b)),
@@ -393,6 +486,24 @@ pub async fn run_socket(mut socket: WebSocket, mut reg: Registration) {
         }
     }
     // `reg` drops here and deregisters the socket.
+}
+
+/// Send a close frame and give the client a moment to answer it.
+async fn close_with(socket: &mut WebSocket, (code, why): (u16, &'static str)) {
+    let close = Message::Close(Some(CloseFrame {
+        code,
+        reason: Utf8Bytes::from(why),
+    }));
+    if matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(close)).await, Ok(Ok(()))) {
+        let _ = tokio::time::timeout(Duration::from_secs(1), async {
+            while let Some(Ok(m)) = socket.recv().await {
+                if matches!(m, Message::Close(_)) {
+                    break;
+                }
+            }
+        })
+        .await;
+    }
 }
 
 fn on_message(reg: &Registration, raw: &str) {
@@ -507,12 +618,37 @@ mod tests {
         );
     }
 
+    #[test]
+    fn socket_caps() {
+        let hub = EventHub::new(EventLimits {
+            per_site: 3,
+            per_ip: 2,
+        });
+        let a: IpAddr = "203.0.113.1".parse().expect("ip");
+        let b: IpAddr = "203.0.113.2".parse().expect("ip");
+        let a1 = hub.register("s", Some(a)).expect("a1");
+        let _a2 = hub.register("t", Some(a)).expect("a2"); // per-address counts span sites
+        assert_eq!(hub.register("s", Some(a)).err(), Some(Refused::TooManyFromAddress));
+        let _b1 = hub.register("s", Some(b)).expect("b1");
+        let _n = hub.register("s", None).expect("no address");
+        assert_eq!(hub.register("s", Some(b)).err(), Some(Refused::SiteFull));
+        assert_eq!(hub.address_count(a), 2);
+        // A closed socket frees its slots.
+        drop(a1);
+        assert_eq!(hub.address_count(a), 1);
+        let _a3 = hub.register("s", Some(a)).expect("a3");
+        // Closing a site frees its sockets' addresses too.
+        hub.close_site("s");
+        assert_eq!(hub.address_count(b), 0);
+        assert_eq!(hub.address_count(a), 1);
+    }
+
     #[tokio::test]
     async fn fan_out_filtering_and_overflow() {
-        let hub = EventHub::new();
-        let mut a = hub.register("s");
-        let mut b = hub.register("s");
-        let mut other = hub.register("t");
+        let hub = EventHub::new(EventLimits::default());
+        let mut a = hub.register("s", None).expect("registered");
+        let mut b = hub.register("s", None).expect("registered");
+        let mut other = hub.register("t", None).expect("registered");
         hub.set_patterns("s", a.id, pats(&["k*"]));
         hub.kv_changed(
             "s",
@@ -556,7 +692,7 @@ mod tests {
         assert_eq!(b.close.try_recv().ok(), Some(TOO_SLOW));
 
         // Byte cap: a big frame always fits an empty queue, a second doesn't.
-        let mut c = hub.register("u");
+        let mut c = hub.register("u", None).expect("registered");
         let big = "x".repeat(MAX_QUEUED_BYTES);
         hub.reload("u", &big);
         assert_eq!(hub.socket_count("u"), 1);
@@ -569,7 +705,7 @@ mod tests {
         assert_eq!(other.close.try_recv().ok(), Some(SITE_DELETED));
         assert_eq!(hub.socket_count("t"), 0);
         // Dropping a registration deregisters it.
-        let d = hub.register("v");
+        let d = hub.register("v", None).expect("registered");
         assert_eq!(hub.socket_count("v"), 1);
         drop(d);
         assert_eq!(hub.socket_count("v"), 0);

@@ -506,6 +506,23 @@ describe("activation and canonical redirects [static DNS]", () => {
     expect(await (await net.fetch(null, "/__kv/k", { headers: { host: secondary } })).json()).toBe("v");
   });
 
+  test("/__events accepts pages from the site's active custom domains", async () => {
+    for (const origin of [`https://${primary}`, `https://${secondary}`, `http://${s.name}.localhost:${net.port}`]) {
+      const ws = await net.events(s.name, { origin });
+      ws.close();
+    }
+    const r = await net.raw(s.name, "GET", "/__events", {
+      headers: {
+        Origin: `https://${stray}`,
+        Upgrade: "websocket",
+        Connection: "Upgrade, close",
+        "Sec-WebSocket-Key": "dGhlIHNhbXBsZSBub25jZQ==",
+        "Sec-WebSocket-Version": "13",
+      },
+    });
+    expect(r.status).toBe(403); // not attached to this site: not this site's page
+  });
+
   test("page loads on other hosts 301 to the primary, keeping path and query", async () => {
     for (const host of [`${s.name}.localhost:${net.port}`, secondary]) {
       for (const method of ["GET", "HEAD"]) {

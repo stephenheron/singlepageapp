@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 
 use axum::http::HeaderMap;
 
+use crate::events::EventLimits;
 use crate::memory::{self, ContextCap};
 use crate::proxy::{DEFAULT_TRUSTED_PROXIES, TrustedProxies};
 
@@ -72,6 +73,9 @@ pub struct Config {
     /// checks (trimmed, lowercased, empty entries dropped). Empty means
     /// "whatever `BASE_DOMAIN` resolves to".
     pub public_ips: Vec<String>,
+    /// `SINGLEPAGE_EVENTS_MAX_PER_SITE` / `SINGLEPAGE_EVENTS_MAX_PER_IP`:
+    /// `/__events` socket caps.
+    pub event_limits: EventLimits,
     /// `SINGLEPAGE_TRUSTED_PROXIES`: peers whose `X-Forwarded-*` headers are
     /// believed (see [`crate::proxy`]).
     pub trusted_proxies: TrustedProxies,
@@ -217,6 +221,22 @@ impl Config {
             },
         };
 
+        let default_events = EventLimits::default();
+        let event_limits = EventLimits {
+            per_site: env.parse(
+                "SINGLEPAGE_EVENTS_MAX_PER_SITE",
+                default_events.per_site,
+                "a positive integer",
+                |&n| n >= 1,
+            )?,
+            per_ip: env.parse(
+                "SINGLEPAGE_EVENTS_MAX_PER_IP",
+                default_events.per_ip,
+                "a positive integer",
+                |&n| n >= 1,
+            )?,
+        };
+
         let auth_secret = auth_secret(env.get("SINGLEPAGE_AUTH_SECRET")?.as_deref(), &app_token);
         let public_ips = env
             .get("SINGLEPAGE_PUBLIC_IPS")?
@@ -273,6 +293,7 @@ impl Config {
             rate_limits,
             auth_secret,
             public_ips,
+            event_limits,
             trusted_proxies,
             unsafe_test_dns,
             domain_sweep,
@@ -383,6 +404,13 @@ mod tests {
                 burst: 60
             }
         );
+        assert_eq!(
+            c.event_limits,
+            EventLimits {
+                per_site: 1000,
+                per_ip: 64
+            }
+        );
     }
 
     #[test]
@@ -468,6 +496,8 @@ mod tests {
             ("SINGLEPAGE_RL_WRITE_RPS", "-1"),
             ("SINGLEPAGE_RL_FN_BURST", "0"),
             ("SINGLEPAGE_RL_WRITE_BURST", "2.5"),
+            ("SINGLEPAGE_EVENTS_MAX_PER_SITE", "0"),
+            ("SINGLEPAGE_EVENTS_MAX_PER_IP", "-3"),
         ] {
             let err = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), (var, bad)])
                 .expect_err(&format!("{var}={bad:?}"));

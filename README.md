@@ -117,6 +117,16 @@ identity work: no `sp_uid` cookie is minted for it and no WebSocket is opened.
 On an existing site, a visitor without a valid `sp_uid` cookie gets one on
 whatever the site answers, error responses included.
 
+`/__events` accepts a WebSocket handshake only from a page of the site itself:
+when the browser sends `Origin`, its host must be one of the site's hosts
+(`<site>.<BASE_DOMAIN>` on any port, or one of its active custom domains), over
+http or https; anything else (another site, the apex, `null`) is a 403
+`{"error":"origin not allowed"}`. A handshake without `Origin` comes from a
+non-browser client, which carries no cross-site risk, and is allowed. Each site
+holds at most `SINGLEPAGE_EVENTS_MAX_PER_SITE` sockets (503 beyond) and each
+client address at most `SINGLEPAGE_EVENTS_MAX_PER_IP` across all sites (429
+beyond); a client message over 64 KiB closes the socket with 1009.
+
 Static files are served for GET and HEAD only (anything else is a 405 with
 `Allow: GET, HEAD`). `/dir/` serves `dir/index.html`, and `/dir` redirects to
 `/dir/` when that index exists. The Content-Type comes from the extension
@@ -391,6 +401,13 @@ these only need setting to tune the shared-host limits.
 | `SINGLEPAGE_RL_FN_BURST` | `30` | Burst allowance for `/__fn/*`. |
 | `SINGLEPAGE_RL_WRITE_RPS` | `20` | Sustained requests/sec per client for `/__kv` + `/__me/kv` writes. |
 | `SINGLEPAGE_RL_WRITE_BURST` | `60` | Burst allowance for those writes. |
+
+**Event stream** (`/__events` WebSockets)
+
+| Var | Default | Purpose |
+| --- | --- | --- |
+| `SINGLEPAGE_EVENTS_MAX_PER_SITE` | `1000` | Open sockets per site; further handshakes get 503. |
+| `SINGLEPAGE_EVENTS_MAX_PER_IP` | `64` | Open sockets per client address, across all sites; further handshakes get 429. |
 
 **Reverse proxies** (who the client is)
 

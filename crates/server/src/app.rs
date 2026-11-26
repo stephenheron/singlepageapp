@@ -15,6 +15,7 @@ use crate::http::{self, Res};
 use crate::identity::{self, Identity};
 use crate::ratelimit::{self, Category};
 use crate::reserved::{self, Reserved};
+use crate::events::Refused;
 use crate::proxy::{self, Client};
 use crate::state::AppState;
 use crate::{apex, api, events, functions, inject, kv_route, sites, static_files};
@@ -119,7 +120,7 @@ async fn route(state: &AppState, req: Request) -> Res {
     // Per-site event stream; answered before identity (the socket needs no
     // cookie).
     if pathname == events::EVENTS_PATH {
-        return events_upgrade(state, &site, &mut parts).await;
+        return events_upgrade(state, &site, client, &mut parts).await;
     }
 
     // The visitor identity (signed `sp_uid` cookie): a visitor without a
@@ -195,21 +196,54 @@ async fn site_route(
     }
 }
 
-/// `/__events`: upgrade to a WebSocket, or 426 when the request isn't a
-/// WebSocket handshake.
-async fn events_upgrade(state: &AppState, site: &str, parts: &mut Parts) -> Res {
+/// `/__events`: upgrade to a WebSocket. 426 when the request isn't a
+/// WebSocket handshake, 403 from a page of another origin, 429 / 503 over the
+/// per-address / per-site socket caps.
+async fn events_upgrade(state: &AppState, site: &str, client: Client, parts: &mut Parts) -> Res {
     let Ok(ws) = WebSocketUpgrade::from_request_parts(parts, &()).await else {
         let mut res = http::error(StatusCode::UPGRADE_REQUIRED, "expected a WebSocket upgrade");
         res.headers_mut()
             .insert(header::UPGRADE, axum::http::HeaderValue::from_static("websocket"));
         return res;
     };
+    if !origin_allowed(state, site, &parts.headers) {
+        return http::error(StatusCode::FORBIDDEN, "origin not allowed");
+    }
     // Registered before the 101 is sent, so a frame broadcast right after the
     // client sees the socket open is never missed. A failed upgrade drops the
     // registration (and with it the subscriber entry).
-    let registration = state.events().register(site);
-    ws.max_message_size(events::MAX_MESSAGE_BYTES)
+    let registration = match state.events().register(site, client.ip) {
+        Ok(r) => r,
+        Err(Refused::TooManyFromAddress) => {
+            return http::error(StatusCode::TOO_MANY_REQUESTS, "too many event connections from this address");
+        }
+        Err(Refused::SiteFull) => {
+            return http::error(StatusCode::SERVICE_UNAVAILABLE, "too many event connections for this site");
+        }
+    };
+    ws.max_message_size(events::MAX_TRANSPORT_MESSAGE_BYTES)
+        .max_frame_size(events::MAX_TRANSPORT_MESSAGE_BYTES)
         .on_upgrade(move |socket| events::run_socket(socket, registration))
+}
+
+/// A browser sends `Origin` with every WebSocket handshake; it must be a page
+/// of this same site: one of its hosts (`<site>.<BASE_DOMAIN>` on any port, or
+/// an active custom domain) over http or https. Without `Origin` the client
+/// is not a browser page (no cross-site risk) and is allowed.
+fn origin_allowed(state: &AppState, site: &str, headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(header::ORIGIN) else {
+        return true;
+    };
+    let Some(url) = origin.to_str().ok().and_then(|o| Url::parse(o).ok()) else {
+        return false; // includes the opaque origin `null`
+    };
+    if !matches!(url.scheme(), "http" | "https") {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    sites::site_from_host(state, Some(host)).as_deref() == Some(site)
 }
 
 /// A valid `Content-Length` (hyper has already rejected malformed ones).
