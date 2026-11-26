@@ -313,11 +313,18 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
         Scan { files, absent }
     }
 
-    /// The files the next pass would upload, sorted.
+    /// The byte-for-byte files the next pass would upload, sorted (code
+    /// entries are left out; see `upload_count`).
     pub fn local_files(&self) -> Vec<String> {
         let mut files: Vec<String> = self.scan().files.into_keys().collect();
         files.sort();
         files
+    }
+
+    /// How many files a full pass uploads: the byte-for-byte files plus the
+    /// code entries it bundles.
+    pub fn upload_count(&self) -> usize {
+        self.scan().files.len() + self.code_entries().0.len()
     }
 
     /// One full pass: reconcile, then wait for it and a code pass to finish.

@@ -97,7 +97,7 @@ pub async fn watch() -> anyhow::Result<()> {
     // 1) The first pass uploads everything; what fails is retried later.
     println!(
         "Uploading {} file(s) to site \"{}\" on {}...",
-        engine.local_files().len(),
+        engine.upload_count(),
         cfg.site,
         cfg.endpoint_str()
     );

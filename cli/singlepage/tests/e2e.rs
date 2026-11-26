@@ -121,8 +121,8 @@ fn watch_syncs_files_code_and_reports_build_errors() {
     let w = p.spawn(&["watch"], &[]);
     w.wait_for("Press Ctrl-C to stop.", 1, WAIT);
     let out = w.stdout();
-    // singlepage.json, .env, public/index.html
-    assert!(out.contains("Uploading 3 file(s)"), "{out}");
+    // singlepage.json, .env, public/index.html, and server/hi.ts bundled
+    assert!(out.contains("Uploading 4 file(s)"), "{out}");
     assert!(
         out.contains("  ↑ server/hi.js (bundled from server/hi.ts)"),
         "{out}"

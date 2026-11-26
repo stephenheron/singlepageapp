@@ -12,7 +12,7 @@ stdout (lines sorted):
   |   ↑ server/types.d.ts
   |   ↑ singlepage.json
   | Stopped.
-  | Uploading 6 file(s) to site "ws" on http://localhost:PORT...
+  | Uploading 7 file(s) to site "ws" on http://localhost:PORT...
   | Watching public/, server/, cron/ and singlepage.json, .env. Press Ctrl-C to stop.
 stderr (lines sorted):
   |       SINGLEPAGE_DEPLOY_KEY
