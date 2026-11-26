@@ -122,7 +122,7 @@ pub fn scan_dir(project: &Path, dir: &str) -> io::Result<Vec<String>> {
 
 /// Why `.env` must not be synced, if it mustn't: it defines `SINGLEPAGE_*`
 /// operator variables (which would leak into the site's `ctx.env`), or it
-/// isn't a valid dotenv file. Parsed with the same crate as the server.
+/// isn't a valid dotenv file (as parsed by dotenvy).
 pub fn env_file_problem(text: &str) -> Option<String> {
     let mut operator_vars = Vec::new();
     for entry in dotenvy::from_read_iter(text.as_bytes()) {
