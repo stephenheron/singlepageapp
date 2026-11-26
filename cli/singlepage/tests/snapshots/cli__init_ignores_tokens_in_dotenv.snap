@@ -1,0 +1,16 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage init
+stdin: "http://localhost:PORT\n"
+exit: 1
+stdout: (empty)
+stderr:
+  | error: creating a site needs the admin token: set SINGLEPAGE_APP_TOKEN in the environment and retry
+requests:
+files:
+  .env:
+    | SINGLEPAGE_APP_TOKEN=dotenv-admin
+  .env.local:
+    | SINGLEPAGE_APP_TOKEN=local-admin

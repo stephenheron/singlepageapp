@@ -8,7 +8,6 @@ use reqwest::Method;
 use serde::Deserialize;
 
 use crate::DomainCommand;
-use crate::dotenv::DotEnv;
 use crate::http::{Api, Body, Token};
 use crate::project::{ADMIN_TOKEN_VAR, CONFIG, Config, admin_token, load_config, load_creds};
 
@@ -173,9 +172,9 @@ fn print_domain(d: &Domain) {
     }
 }
 
-pub async fn run(cmd: DomainCommand, env: &DotEnv) -> anyhow::Result<()> {
+pub async fn run(cmd: DomainCommand) -> anyhow::Result<()> {
     let cfg = load_config()?;
-    let Some(admin) = admin_token(&load_creds()?, env) else {
+    let Some(admin) = admin_token(&load_creds()?) else {
         anyhow::bail!(
             "managing domains needs the admin token: set {ADMIN_TOKEN_VAR} in the environment and retry"
         );

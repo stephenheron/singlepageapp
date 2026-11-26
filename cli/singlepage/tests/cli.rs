@@ -394,21 +394,30 @@ fn init_existing_project() {
     );
 }
 
+/// `.env` holds the site's secrets; operator tokens there are not used.
 #[test]
-fn init_token_from_dotenv() {
+fn init_ignores_tokens_in_dotenv() {
     snap!(
         cli(&["init"])
-            .dir("golden-dotenv")
+            .stdin("http://localhost:PORT\n")
+            .file(".env", "SINGLEPAGE_APP_TOKEN=dotenv-admin\n")
+            .file(".env.local", "SINGLEPAGE_APP_TOKEN=local-admin\n")
+    );
+}
+
+/// The prompt's answer is trimmed.
+#[test]
+fn init_endpoint_from_prompt() {
+    snap!(
+        cli(&["init"])
+            .dir("prompted")
             .stdin("  http://localhost:PORT  \r\n")
-            .file(
-                ".env",
-                "# operator token for init\nSINGLEPAGE_APP_TOKEN=\"dotenv-admin\" # comment\n"
-            )
+            .admin()
             .route(Route::new(
                 "POST",
                 "/api/sites",
                 201,
-                site_created("golden-dotenv", "dk-3")
+                site_created("prompted", "dk-3")
             ))
     );
 }

@@ -5,7 +5,6 @@ use reqwest::{Method, StatusCode};
 use serde::Deserialize;
 
 use crate::docs::{self, AGENTS_FILE, SKILL_DIR, SKILL_FILE, SkillVars};
-use crate::dotenv::DotEnv;
 use crate::http::{Api, Body, Token};
 use crate::project::{
     self, ADMIN_TOKEN_VAR, CONFIG, CREDS, Config, Credentials, ENV_FILE, SCAFFOLD_DIRS,
@@ -16,8 +15,8 @@ use crate::ui::prompt;
 const DEFAULT_ENDPOINT: &str = "http://localhost:3000";
 
 /// The admin token, or an error saying how to provide one.
-fn require_admin(creds: &Credentials, env: &DotEnv, action: &str) -> anyhow::Result<String> {
-    match project::admin_token(creds, env) {
+fn require_admin(creds: &Credentials, action: &str) -> anyhow::Result<String> {
+    match project::admin_token(creds) {
         Some(t) => Ok(t),
         None => bail!(
             "{action} needs the admin token: set {ADMIN_TOKEN_VAR} in the environment and retry"
@@ -63,9 +62,9 @@ const ENV_TEMPLATE: &str = "\
 # EXAMPLE_API_KEY=your-key-here
 ";
 
-pub async fn init(endpoint: Option<String>, env: &DotEnv) -> anyhow::Result<()> {
+pub async fn init(endpoint: Option<String>) -> anyhow::Result<()> {
     let mut creds = load_creds()?;
-    let admin = require_admin(&creds, env, "creating a site")?;
+    let admin = require_admin(&creds, "creating a site")?;
 
     let endpoint = match endpoint {
         Some(e) => e,
@@ -132,10 +131,10 @@ struct RotatedKey {
     deploy_key: String,
 }
 
-pub async fn rotate_key(env: &DotEnv) -> anyhow::Result<()> {
+pub async fn rotate_key() -> anyhow::Result<()> {
     let cfg = load_config()?;
     let mut creds = load_creds()?;
-    let admin = require_admin(&creds, env, "rotating the deploy key")?;
+    let admin = require_admin(&creds, "rotating the deploy key")?;
     let api = Api::new(&cfg.endpoint, Token::Admin, admin.clone());
     let res = api
         .call(Method::POST, &[&cfg.site, "deploy-key"], Body::None)
@@ -151,10 +150,10 @@ pub async fn rotate_key(env: &DotEnv) -> anyhow::Result<()> {
 
 // --- delete -------------------------------------------------------------------
 
-pub async fn delete(env: &DotEnv) -> anyhow::Result<()> {
+pub async fn delete() -> anyhow::Result<()> {
     let cfg = load_config()?;
     let mut creds = load_creds()?;
-    let admin = require_admin(&creds, env, "deleting a site")?;
+    let admin = require_admin(&creds, "deleting a site")?;
     println!(
         "This permanently deletes \"{}\" on {}: deployed files, KV data, logs, cron schedules and custom domains. Local files are untouched.",
         cfg.site,

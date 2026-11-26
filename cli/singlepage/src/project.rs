@@ -8,8 +8,6 @@ use anyhow::{Context as _, bail};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::dotenv::DotEnv;
-
 pub const CONFIG: &str = "singlepage.json";
 pub const CREDS: &str = ".singlepage.credentials.json";
 pub const ENV_FILE: &str = ".env";
@@ -172,22 +170,23 @@ pub fn ensure_gitignored(entry: &str) -> anyhow::Result<()> {
 }
 
 /// The credentials file's value, else the environment variable; empty
-/// values count as unset.
-fn resolve(file: Option<&String>, var: &str, env: &DotEnv) -> Option<String> {
+/// values count as unset. `.env` is never read for these: it holds the
+/// site's own secrets.
+fn resolve(file: Option<&String>, var: &str) -> Option<String> {
     file.cloned()
         .filter(|v| !v.is_empty())
-        .or_else(|| env.var(var).filter(|v| !v.is_empty()))
+        .or_else(|| std::env::var(var).ok().filter(|v| !v.is_empty()))
 }
 
 pub const ADMIN_TOKEN_VAR: &str = "SINGLEPAGE_APP_TOKEN";
 pub const DEPLOY_KEY_VAR: &str = "SINGLEPAGE_DEPLOY_KEY";
 
-pub fn admin_token(creds: &Credentials, env: &DotEnv) -> Option<String> {
-    resolve(creds.admin_token.as_ref(), ADMIN_TOKEN_VAR, env)
+pub fn admin_token(creds: &Credentials) -> Option<String> {
+    resolve(creds.admin_token.as_ref(), ADMIN_TOKEN_VAR)
 }
 
-pub fn deploy_key(creds: &Credentials, env: &DotEnv) -> Option<String> {
-    resolve(creds.deploy_key.as_ref(), DEPLOY_KEY_VAR, env)
+pub fn deploy_key(creds: &Credentials) -> Option<String> {
+    resolve(creds.deploy_key.as_ref(), DEPLOY_KEY_VAR)
 }
 
 #[cfg(test)]

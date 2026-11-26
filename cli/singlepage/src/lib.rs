@@ -4,7 +4,6 @@
 pub mod commands;
 pub mod docs;
 pub mod domain;
-pub mod dotenv;
 pub mod http;
 pub mod project;
 pub mod sync;
@@ -93,14 +92,13 @@ pub enum DomainCommand {
 
 /// Run one command in the current directory.
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
-    let env = dotenv::DotEnv::load(&std::env::current_dir().unwrap_or_default());
     match cli.command {
-        Command::Init { endpoint } => commands::init(endpoint, &env).await,
-        Command::Watch => watch::watch(&env).await,
-        Command::RotateKey => commands::rotate_key(&env).await,
+        Command::Init { endpoint } => commands::init(endpoint).await,
+        Command::Watch => watch::watch().await,
+        Command::RotateKey => commands::rotate_key().await,
         Command::RegenDocs => commands::regen_docs(),
-        Command::Delete => commands::delete(&env).await,
-        Command::Domain(cmd) => domain::run(cmd, &env).await,
+        Command::Delete => commands::delete().await,
+        Command::Domain(cmd) => domain::run(cmd).await,
     }
 }
 

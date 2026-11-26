@@ -9,7 +9,6 @@ use std::time::Duration;
 use notify::{RecursiveMode, Watcher as _};
 use reqwest::Method;
 
-use crate::dotenv::DotEnv;
 use crate::http::{Api, Body, Token};
 use crate::project::{CREDS, DEPLOY_KEY_VAR, load_config, load_creds};
 use crate::sync::{EXTRA_FILES, Engine, Rolldown, SYNC_DIRS, ScanError, Uploader};
@@ -57,9 +56,9 @@ fn scan_failed(e: ScanError) -> ! {
     std::process::exit(1)
 }
 
-pub async fn watch(env: &DotEnv) -> anyhow::Result<()> {
+pub async fn watch() -> anyhow::Result<()> {
     let cfg = load_config()?;
-    let Some(key) = crate::project::deploy_key(&load_creds()?, env) else {
+    let Some(key) = crate::project::deploy_key(&load_creds()?) else {
         anyhow::bail!(
             "no deploy key in {CREDS} or {DEPLOY_KEY_VAR}; run `singlepage init` (new site) or `singlepage rotate-key` (existing site) to issue one"
         );
