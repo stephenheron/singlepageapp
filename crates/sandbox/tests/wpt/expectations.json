@@ -1,0 +1,692 @@
+{
+  "dom/abort/AbortSignal.any.js": {
+    "fail": {},
+    "pass": 2
+  },
+  "dom/abort/abort-signal-any.any.js": {
+    "fail": {},
+    "pass": 14
+  },
+  "dom/abort/event.any.js": {
+    "fail": {
+      "the abort event should have the right properties": "FAIL"
+    },
+    "pass": 15
+  },
+  "dom/abort/timeout.any.js": {
+    "fail": {},
+    "pass": 3
+  },
+  "dom/events/AddEventListenerOptions-once.any.js": {
+    "fail": {},
+    "pass": 4
+  },
+  "dom/events/AddEventListenerOptions-passive.any.js": {
+    "fail": {
+      "Supports passive option on addEventListener only": "FAIL"
+    },
+    "pass": 4
+  },
+  "dom/events/AddEventListenerOptions-signal.any.js": {
+    "fail": {
+      "Passing null as the signal should throw (listener is also null)": "FAIL"
+    },
+    "pass": 10
+  },
+  "dom/events/Event-constructors.any.js": {
+    "fail": {},
+    "pass": 14
+  },
+  "dom/events/Event-isTrusted.any.js": {
+    "fail": {},
+    "pass": 1
+  },
+  "dom/events/EventTarget-add-remove-listener.any.js": {
+    "fail": {},
+    "pass": 1
+  },
+  "dom/events/EventTarget-addEventListener.any.js": {
+    "fail": {},
+    "pass": 1
+  },
+  "dom/events/EventTarget-constructible.any.js": {
+    "fail": {},
+    "pass": 3
+  },
+  "dom/events/EventTarget-removeEventListener.any.js": {
+    "fail": {
+      "removing a null event listener should succeed": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/headers/header-forbidden-compression-dictionary.tentative.any.js": {
+    "fail": {
+      "Available-Dictionary is a forbidden request header name": "FAIL",
+      "Dictionary-ID is a forbidden request header name": "FAIL"
+    },
+    "pass": 4
+  },
+  "fetch/api/headers/header-setcookie.any.js": {
+    "fail": {
+      "Set-Cookie is a forbidden response header": "FAIL"
+    },
+    "pass": 23
+  },
+  "fetch/api/headers/header-values-last-event-id.any.js": {
+    "fail": {
+      "fetch() sends the bytes of a non-ASCII Last-Event-ID header value unchanged": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/headers/header-values-normalize.any.js": {
+    "fail": {
+      "fetch() with value %01": "FAIL",
+      "fetch() with value %02": "FAIL",
+      "fetch() with value %03": "FAIL",
+      "fetch() with value %04": "FAIL",
+      "fetch() with value %05": "FAIL",
+      "fetch() with value %06": "FAIL",
+      "fetch() with value %07": "FAIL",
+      "fetch() with value %08": "FAIL",
+      "fetch() with value %09": "FAIL",
+      "fetch() with value %0A": "FAIL",
+      "fetch() with value %0D": "FAIL",
+      "fetch() with value %0E": "FAIL",
+      "fetch() with value %0F": "FAIL",
+      "fetch() with value %10": "FAIL",
+      "fetch() with value %11": "FAIL",
+      "fetch() with value %12": "FAIL",
+      "fetch() with value %13": "FAIL",
+      "fetch() with value %14": "FAIL",
+      "fetch() with value %15": "FAIL",
+      "fetch() with value %16": "FAIL",
+      "fetch() with value %17": "FAIL",
+      "fetch() with value %18": "FAIL",
+      "fetch() with value %19": "FAIL",
+      "fetch() with value %1A": "FAIL",
+      "fetch() with value %1B": "FAIL",
+      "fetch() with value %1C": "FAIL",
+      "fetch() with value %1D": "FAIL",
+      "fetch() with value %1E": "FAIL",
+      "fetch() with value %1F": "FAIL",
+      "fetch() with value %20": "FAIL"
+    },
+    "pass": 1
+  },
+  "fetch/api/headers/header-values.any.js": {
+    "fail": {
+      "fetch() with all valid values": "FAIL"
+    },
+    "pass": 3
+  },
+  "fetch/api/headers/headers-basic.any.js": {
+    "fail": {
+      "Check entries method": "FAIL",
+      "Check keys method": "FAIL",
+      "Check values method": "FAIL",
+      "Create headers with existing headers with custom iterator": "FAIL"
+    },
+    "pass": 19
+  },
+  "fetch/api/headers/headers-casing.any.js": {
+    "fail": {},
+    "pass": 4
+  },
+  "fetch/api/headers/headers-combine.any.js": {
+    "fail": {},
+    "pass": 6
+  },
+  "fetch/api/headers/headers-errors.any.js": {
+    "fail": {},
+    "pass": 18
+  },
+  "fetch/api/headers/headers-forbidden-override.any.js": {
+    "fail": {
+      "header X-HTTP-METHOD is forbidden to use value \ttrack": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value \nconnect": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value \rtrace": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value  connect": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value CONNECT": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value GET,track ": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value TRACE": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value TRACK": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value connect": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value trace": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value trace,": "FAIL",
+      "header X-HTTP-METHOD is forbidden to use value track": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value \ttrack": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value \nconnect": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value \rtrace": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value  connect": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value CONNECT": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value GET,track ": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value TRACE": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value TRACK": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value connect": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value trace": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value trace,": "FAIL",
+      "header X-HTTP-METHOD-OVERRIDE is forbidden to use value track": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value \ttrack": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value \nconnect": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value \rtrace": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value  connect": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value CONNECT": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value GET,track ": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value TRACE": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value TRACK": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value connect": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value trace": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value trace,": "FAIL",
+      "header X-METHOD-OVERRIDE is forbidden to use value track": "FAIL",
+      "header x-http-method is forbidden to use value \ttrack": "FAIL",
+      "header x-http-method is forbidden to use value \nconnect": "FAIL",
+      "header x-http-method is forbidden to use value \rtrace": "FAIL",
+      "header x-http-method is forbidden to use value  connect": "FAIL",
+      "header x-http-method is forbidden to use value CONNECT": "FAIL",
+      "header x-http-method is forbidden to use value GET,track ": "FAIL",
+      "header x-http-method is forbidden to use value TRACE": "FAIL",
+      "header x-http-method is forbidden to use value TRACK": "FAIL",
+      "header x-http-method is forbidden to use value connect": "FAIL",
+      "header x-http-method is forbidden to use value trace": "FAIL",
+      "header x-http-method is forbidden to use value trace,": "FAIL",
+      "header x-http-method is forbidden to use value track": "FAIL",
+      "header x-http-method-override is forbidden to use value \ttrack": "FAIL",
+      "header x-http-method-override is forbidden to use value \nconnect": "FAIL",
+      "header x-http-method-override is forbidden to use value \rtrace": "FAIL",
+      "header x-http-method-override is forbidden to use value  connect": "FAIL",
+      "header x-http-method-override is forbidden to use value CONNECT": "FAIL",
+      "header x-http-method-override is forbidden to use value GET,track ": "FAIL",
+      "header x-http-method-override is forbidden to use value TRACE": "FAIL",
+      "header x-http-method-override is forbidden to use value TRACK": "FAIL",
+      "header x-http-method-override is forbidden to use value connect": "FAIL",
+      "header x-http-method-override is forbidden to use value trace": "FAIL",
+      "header x-http-method-override is forbidden to use value trace,": "FAIL",
+      "header x-http-method-override is forbidden to use value track": "FAIL",
+      "header x-method-override is forbidden to use value \ttrack": "FAIL",
+      "header x-method-override is forbidden to use value \nconnect": "FAIL",
+      "header x-method-override is forbidden to use value \rtrace": "FAIL",
+      "header x-method-override is forbidden to use value  connect": "FAIL",
+      "header x-method-override is forbidden to use value CONNECT": "FAIL",
+      "header x-method-override is forbidden to use value GET,track ": "FAIL",
+      "header x-method-override is forbidden to use value TRACE": "FAIL",
+      "header x-method-override is forbidden to use value TRACK": "FAIL",
+      "header x-method-override is forbidden to use value connect": "FAIL",
+      "header x-method-override is forbidden to use value trace": "FAIL",
+      "header x-method-override is forbidden to use value trace,": "FAIL",
+      "header x-method-override is forbidden to use value track": "FAIL"
+    },
+    "pass": 18
+  },
+  "fetch/api/headers/headers-no-cors.any.js": {
+    "fail": {
+      "\"no-cors\" Headers object cannot have accept set to , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss": "FAIL",
+      "\"no-cors\" Headers object cannot have accept set to sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss, , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss": "FAIL",
+      "\"no-cors\" Headers object cannot have accept-language set to , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss": "FAIL",
+      "\"no-cors\" Headers object cannot have accept-language set to sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss, , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss": "FAIL",
+      "\"no-cors\" Headers object cannot have content-language set to , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss": "FAIL",
+      "\"no-cors\" Headers object cannot have content-language set to sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss, , sssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss": "FAIL",
+      "\"no-cors\" Headers object cannot have content-type set to text/plain;ssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssssss, text/plain": "FAIL",
+      "Loading data…": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/headers/headers-normalize.any.js": {
+    "fail": {},
+    "pass": 3
+  },
+  "fetch/api/headers/headers-record.any.js": {
+    "fail": {
+      "Basic operation with Symbol keys": "FAIL",
+      "Correct operation ordering with two properties one of which has an invalid name": "FAIL"
+    },
+    "pass": 11
+  },
+  "fetch/api/headers/headers-structure.any.js": {
+    "fail": {},
+    "pass": 8
+  },
+  "fetch/api/request/forbidden-method.any.js": {
+    "fail": {},
+    "pass": 6
+  },
+  "fetch/api/request/request-bad-port.any.js": {
+    "skip": "makes real fetches to blocked ports on the WPT host"
+  },
+  "fetch/api/request/request-cache-default-conditional.any.js": {
+    "skip": "needs the WPT server: checks HTTP caching of real fetches"
+  },
+  "fetch/api/request/request-cache-default.any.js": {
+    "skip": "needs the WPT server: checks HTTP caching of real fetches"
+  },
+  "fetch/api/request/request-cache-force-cache.any.js": {
+    "skip": "needs the WPT server: checks HTTP caching of real fetches"
+  },
+  "fetch/api/request/request-cache-no-cache.any.js": {
+    "skip": "needs the WPT server: checks HTTP caching of real fetches"
+  },
+  "fetch/api/request/request-cache-no-store.any.js": {
+    "skip": "needs the WPT server: checks HTTP caching of real fetches"
+  },
+  "fetch/api/request/request-cache-only-if-cached.any.js": {
+    "skip": "needs the WPT server: checks HTTP caching of real fetches"
+  },
+  "fetch/api/request/request-cache-reload.any.js": {
+    "skip": "needs the WPT server: checks HTTP caching of real fetches"
+  },
+  "fetch/api/request/request-clone-readable-stream-body.any.js": {
+    "fail": {
+      "new Request(clone) preserves a ReadableStream body that came from clone()": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/request/request-constructor-init-body-override.any.js": {
+    "fail": {},
+    "pass": 2
+  },
+  "fetch/api/request/request-consume-empty.any.js": {
+    "fail": {
+      "Consume request's body as blob": "FAIL",
+      "Consume request's body as formData with correct urlencoded type": "FAIL"
+    },
+    "harness": "load error: fetch/api/request/request-consume-empty.any.js: ReferenceError: Blob is not defined",
+    "pass": 5
+  },
+  "fetch/api/request/request-consume.any.js": {
+    "fail": {},
+    "harness": "load error: fetch/api/request/request-consume.any.js: ReferenceError: Blob is not defined",
+    "pass": 0
+  },
+  "fetch/api/request/request-disturbed.any.js": {
+    "fail": {
+      "Check cloning a disturbed request": "FAIL",
+      "Check consuming a disturbed request": "FAIL",
+      "Check creating a new request from a disturbed request": "FAIL",
+      "Check creating a new request with a new body from a disturbed request": "FAIL",
+      "Input request used for creating new request became disturbed": "FAIL",
+      "Input request used for creating new request with a new body is not disturbed": "FAIL",
+      "Request's body: initial state": "FAIL"
+    },
+    "pass": 2
+  },
+  "fetch/api/request/request-error.any.js": {
+    "fail": {
+      "Request with cache mode: only-if-cached and fetch mode cors": "FAIL",
+      "Request with cache mode: only-if-cached and fetch mode no-cors": "FAIL",
+      "RequestInit's cache mode is only-if-cached and mode is not same-origin": "FAIL",
+      "RequestInit's mode is navigate": "FAIL",
+      "RequestInit's mode is no-cors and method is not simple": "FAIL",
+      "RequestInit's referrer is invalid": "FAIL",
+      "RequestInit's window is not null": "FAIL"
+    },
+    "pass": 15
+  },
+  "fetch/api/request/request-headers.any.js": {
+    "fail": {
+      "Adding invalid no-cors request header \"Content-Type: KO\"": "FAIL",
+      "Adding invalid no-cors request header \"Empty-Value: \"": "FAIL",
+      "Adding invalid no-cors request header \"Potato: KO\"": "FAIL",
+      "Adding invalid no-cors request header \"proxy: KO\"": "FAIL",
+      "Adding invalid no-cors request header \"proxya: KO\"": "FAIL",
+      "Adding invalid no-cors request header \"sec: KO\"": "FAIL",
+      "Adding invalid no-cors request header \"secb: KO\"": "FAIL",
+      "Adding invalid request header \"ACCEPT-ENCODING: KO\"": "FAIL",
+      "Adding invalid request header \"Accept-Charset: KO\"": "FAIL",
+      "Adding invalid request header \"Accept-Encoding: KO\"": "FAIL",
+      "Adding invalid request header \"Access-Control-Request-Headers: KO\"": "FAIL",
+      "Adding invalid request header \"Access-Control-Request-Method: KO\"": "FAIL",
+      "Adding invalid request header \"Connection: KO\"": "FAIL",
+      "Adding invalid request header \"Content-Length: KO\"": "FAIL",
+      "Adding invalid request header \"Cookie2: KO\"": "FAIL",
+      "Adding invalid request header \"Cookie: KO\"": "FAIL",
+      "Adding invalid request header \"DNT: KO\"": "FAIL",
+      "Adding invalid request header \"Date: KO\"": "FAIL",
+      "Adding invalid request header \"Expect: KO\"": "FAIL",
+      "Adding invalid request header \"Host: KO\"": "FAIL",
+      "Adding invalid request header \"Keep-Alive: KO\"": "FAIL",
+      "Adding invalid request header \"Origin: KO\"": "FAIL",
+      "Adding invalid request header \"Proxy-: KO\"": "FAIL",
+      "Adding invalid request header \"Referer: KO\"": "FAIL",
+      "Adding invalid request header \"Sec-: KO\"": "FAIL",
+      "Adding invalid request header \"Set-Cookie: KO\"": "FAIL",
+      "Adding invalid request header \"TE: KO\"": "FAIL",
+      "Adding invalid request header \"Trailer: KO\"": "FAIL",
+      "Adding invalid request header \"Transfer-Encoding: KO\"": "FAIL",
+      "Adding invalid request header \"Upgrade: KO\"": "FAIL",
+      "Adding invalid request header \"Via: KO\"": "FAIL",
+      "Adding invalid request header \"accept-charset: KO\"": "FAIL",
+      "Adding invalid request header \"proxy-a: KO\"": "FAIL",
+      "Adding invalid request header \"sec-b: KO\"": "FAIL",
+      "Check that no-cors request constructor is filtering headers provided as init parameter": "FAIL",
+      "Check that no-cors request constructor is filtering headers provided as part of request parameter": "FAIL",
+      "Check that request constructor is filtering headers provided as init parameter": "FAIL",
+      "Testing empty Request Content-Type header": "FAIL"
+    },
+    "pass": 23
+  },
+  "fetch/api/request/request-init-002.any.js": {
+    "fail": {},
+    "harness": "load error: fetch/api/request/request-init-002.any.js: ReferenceError: Blob is not defined",
+    "pass": 1
+  },
+  "fetch/api/request/request-init-contenttype.any.js": {
+    "fail": {
+      "Can override Content-Type for Request with Blob body (empty type)": "FAIL",
+      "Can override Content-Type for Request with Blob body (no type set)": "FAIL",
+      "Can override Content-Type for Request with Blob body (set type)": "FAIL",
+      "Can override Content-Type for Request with FormData body": "FAIL",
+      "Can override Content-Type for Request with ReadableStream body": "FAIL",
+      "Default Content-Type for Request with Blob body (empty type)": "FAIL",
+      "Default Content-Type for Request with Blob body (no type set)": "FAIL",
+      "Default Content-Type for Request with Blob body (set type)": "FAIL",
+      "Default Content-Type for Request with FormData body": "FAIL",
+      "Default Content-Type for Request with ReadableStream body": "FAIL"
+    },
+    "pass": 8
+  },
+  "fetch/api/request/request-init-priority.any.js": {
+    "fail": {
+      "fetch() with a 'auto' priority completes successfully": "FAIL",
+      "fetch() with a 'high' priority completes successfully": "FAIL",
+      "fetch() with a 'low' priority completes successfully": "FAIL",
+      "new Request() throws a TypeError if any of RequestInit's members' values are invalid": "FAIL"
+    },
+    "pass": 4
+  },
+  "fetch/api/request/request-init-stream.any.js": {
+    "fail": {
+      "Constructing a Request with a Request on which body.getReader() is called": "FAIL",
+      "Constructing a Request with a Request on which body.getReader().read() is called": "FAIL",
+      "Constructing a Request with a Request on which read() and releaseLock() are called": "FAIL",
+      "Constructing a Request with a stream holds the original object.": "FAIL",
+      "Constructing a Request with a stream on which getReader() is called": "FAIL",
+      "Constructing a Request with a stream on which read() and releaseLock() are called": "FAIL",
+      "Constructing a Request with a stream on which read() is called": "FAIL",
+      "It is OK to omit .duplex when the body is a Blob.": "FAIL",
+      "It is OK to omit duplex when init.body is not given and input.body is given.": "FAIL",
+      "It is OK to set .duplex = 'half' when the body is a Blob.": "FAIL",
+      "It is OK to set .duplex = 'half' when the body is a ReadableStream.": "FAIL",
+      "It is error to omit .duplex when the body is a ReadableStream.": "FAIL",
+      "It is error to set .duplex = 'full' when the body is a Blob.": "FAIL",
+      "It is error to set .duplex = 'full' when the body is a ReadableStream.": "FAIL",
+      "It is error to set .duplex = 'full' when the body is a Uint8Array.": "FAIL",
+      "It is error to set .duplex = 'full' when the body is a string.": "FAIL",
+      "It is error to set .duplex = 'full' when the body is null.": "FAIL"
+    },
+    "pass": 6
+  },
+  "fetch/api/request/request-keepalive.any.js": {
+    "skip": "needs the WPT server and a window (keepalive fetches)"
+  },
+  "fetch/api/request/request-structure.any.js": {
+    "fail": {},
+    "pass": 24
+  },
+  "fetch/api/response/json.any.js": {
+    "fail": {
+      "Ensure UTF-16 results in an error": "FAIL"
+    },
+    "pass": 1
+  },
+  "fetch/api/response/response-blob-realm.any.js": {
+    "skip": "window only (META: global=window): needs iframes and Blob"
+  },
+  "fetch/api/response/response-cancel-stream.any.js": {
+    "fail": {
+      "Accessing .body after canceling it": "FAIL",
+      "Cancelling a closed Response stream": "FAIL",
+      "Cancelling a closed blob Response stream": "FAIL",
+      "Cancelling a loading Response stream": "FAIL",
+      "Cancelling a loading blob Response stream": "FAIL",
+      "Cancelling a starting Response stream": "FAIL",
+      "Cancelling a starting blob Response stream": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-clone.any.js": {
+    "fail": {
+      "Cancelling stream should not affect cloned one": "FAIL",
+      "Check cloned response's body": "FAIL",
+      "Check original response's body after cloning": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (ArrayBufferchunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (BigInt64Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (BigUint64Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (DataViewchunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Float16Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Float32Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Float64Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Int16Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Int32Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Int8Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Uint16Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Uint32Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Uint8Arraychunk)": "FAIL",
+      "Check response clone use structureClone for teed ReadableStreams (Uint8ClampedArraychunk)": "FAIL",
+      "Cloned responses should provide the same data": "FAIL"
+    },
+    "pass": 3
+  },
+  "fetch/api/response/response-consume-empty.any.js": {
+    "fail": {
+      "Consume response's body as blob": "FAIL",
+      "Consume response's body as formData with correct urlencoded type": "FAIL"
+    },
+    "harness": "load error: fetch/api/response/response-consume-empty.any.js: ReferenceError: Blob is not defined",
+    "pass": 5
+  },
+  "fetch/api/response/response-consume-stream.any.js": {
+    "fail": {
+      "Read empty blob response's body as readableStream": "FAIL",
+      "Read empty text response's body as readableStream": "FAIL"
+    },
+    "harness": "load error: fetch/api/response/response-consume-stream.any.js: ReferenceError: Blob is not defined",
+    "pass": 0
+  },
+  "fetch/api/response/response-error-from-stream.any.js": {
+    "fail": {
+      "ReadableStreamDefaultReader Promise receives ReadableStream pull() Error": "FAIL",
+      "ReadableStreamDefaultReader Promise receives ReadableStream start() Error": "FAIL"
+    },
+    "harness": "load error: fetch/api/response/response-error-from-stream.any.js: ReferenceError: ReadableStream is not defined",
+    "pass": 0
+  },
+  "fetch/api/response/response-error.any.js": {
+    "fail": {},
+    "pass": 10
+  },
+  "fetch/api/response/response-from-stream.any.js": {
+    "fail": {
+      "Constructing a Response with a stream on which getReader() is called": "FAIL",
+      "Constructing a Response with a stream on which read() and releaseLock() are called": "FAIL",
+      "Constructing a Response with a stream on which read() is called": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-headers-guard.any.js": {
+    "fail": {
+      "Ensure response headers are immutable": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-init-001.any.js": {
+    "fail": {},
+    "pass": 9
+  },
+  "fetch/api/response/response-init-002.any.js": {
+    "fail": {},
+    "harness": "load error: fetch/api/response/response-init-002.any.js: ReferenceError: Blob is not defined",
+    "pass": 1
+  },
+  "fetch/api/response/response-init-contenttype.any.js": {
+    "fail": {
+      "Can override Content-Type for Response with Blob body (empty type)": "FAIL",
+      "Can override Content-Type for Response with Blob body (no type set)": "FAIL",
+      "Can override Content-Type for Response with Blob body (set type)": "FAIL",
+      "Can override Content-Type for Response with FormData body": "FAIL",
+      "Can override Content-Type for Response with ReadableStream body": "FAIL",
+      "Default Content-Type for Response with Blob body (empty type)": "FAIL",
+      "Default Content-Type for Response with Blob body (no type set)": "FAIL",
+      "Default Content-Type for Response with Blob body (set type)": "FAIL",
+      "Default Content-Type for Response with FormData body": "FAIL",
+      "Default Content-Type for Response with ReadableStream body": "FAIL"
+    },
+    "pass": 8
+  },
+  "fetch/api/response/response-static-error.any.js": {
+    "fail": {},
+    "pass": 2
+  },
+  "fetch/api/response/response-static-json.any.js": {
+    "fail": {},
+    "pass": 16
+  },
+  "fetch/api/response/response-static-redirect.any.js": {
+    "fail": {},
+    "pass": 11
+  },
+  "fetch/api/response/response-stream-bad-chunk.any.js": {
+    "fail": {
+      "ReadableStream with non-Uint8Array chunk passed to Response.arrayBuffer() causes TypeError": "FAIL",
+      "ReadableStream with non-Uint8Array chunk passed to Response.blob() causes TypeError": "FAIL",
+      "ReadableStream with non-Uint8Array chunk passed to Response.bytes() causes TypeError": "FAIL",
+      "ReadableStream with non-Uint8Array chunk passed to Response.formData() causes TypeError": "FAIL",
+      "ReadableStream with non-Uint8Array chunk passed to Response.json() causes TypeError": "FAIL",
+      "ReadableStream with non-Uint8Array chunk passed to Response.text() causes TypeError": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-stream-disturbed-1.any.js": {
+    "fail": {
+      "Getting arrayBuffer after getting the Response body - not disturbed, not locked (body source: fetch)": "FAIL",
+      "Getting arrayBuffer after getting the Response body - not disturbed, not locked (body source: stream)": "FAIL",
+      "Getting arrayBuffer after getting the Response body - not disturbed, not locked (body source: string)": "FAIL",
+      "Getting blob after getting the Response body - not disturbed, not locked (body source: fetch)": "FAIL",
+      "Getting blob after getting the Response body - not disturbed, not locked (body source: stream)": "FAIL",
+      "Getting blob after getting the Response body - not disturbed, not locked (body source: string)": "FAIL",
+      "Getting json after getting the Response body - not disturbed, not locked (body source: fetch)": "FAIL",
+      "Getting json after getting the Response body - not disturbed, not locked (body source: stream)": "FAIL",
+      "Getting json after getting the Response body - not disturbed, not locked (body source: string)": "FAIL",
+      "Getting text after getting the Response body - not disturbed, not locked (body source: fetch)": "FAIL",
+      "Getting text after getting the Response body - not disturbed, not locked (body source: stream)": "FAIL",
+      "Getting text after getting the Response body - not disturbed, not locked (body source: string)": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-stream-disturbed-2.any.js": {
+    "fail": {
+      "Getting arrayBuffer after getting a locked Response body (body source: fetch)": "FAIL",
+      "Getting arrayBuffer after getting a locked Response body (body source: stream)": "FAIL",
+      "Getting arrayBuffer after getting a locked Response body (body source: string)": "FAIL",
+      "Getting blob after getting a locked Response body (body source: fetch)": "FAIL",
+      "Getting blob after getting a locked Response body (body source: stream)": "FAIL",
+      "Getting blob after getting a locked Response body (body source: string)": "FAIL",
+      "Getting json after getting a locked Response body (body source: fetch)": "FAIL",
+      "Getting json after getting a locked Response body (body source: stream)": "FAIL",
+      "Getting json after getting a locked Response body (body source: string)": "FAIL",
+      "Getting text after getting a locked Response body (body source: fetch)": "FAIL",
+      "Getting text after getting a locked Response body (body source: stream)": "FAIL",
+      "Getting text after getting a locked Response body (body source: string)": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-stream-disturbed-3.any.js": {
+    "fail": {
+      "Getting arrayBuffer after reading the Response body (body source: fetch)": "FAIL",
+      "Getting arrayBuffer after reading the Response body (body source: stream)": "FAIL",
+      "Getting arrayBuffer after reading the Response body (body source: string)": "FAIL",
+      "Getting blob after reading the Response body (body source: fetch)": "FAIL",
+      "Getting blob after reading the Response body (body source: stream)": "FAIL",
+      "Getting blob after reading the Response body (body source: string)": "FAIL",
+      "Getting json after reading the Response body (body source: fetch)": "FAIL",
+      "Getting json after reading the Response body (body source: stream)": "FAIL",
+      "Getting json after reading the Response body (body source: string)": "FAIL",
+      "Getting text after reading the Response body (body source: fetch)": "FAIL",
+      "Getting text after reading the Response body (body source: stream)": "FAIL",
+      "Getting text after reading the Response body (body source: string)": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-stream-disturbed-4.any.js": {
+    "fail": {
+      "Getting arrayBuffer after cancelling the Response body (body source: fetch)": "FAIL",
+      "Getting arrayBuffer after cancelling the Response body (body source: stream)": "FAIL",
+      "Getting arrayBuffer after cancelling the Response body (body source: string)": "FAIL",
+      "Getting blob after cancelling the Response body (body source: fetch)": "FAIL",
+      "Getting blob after cancelling the Response body (body source: stream)": "FAIL",
+      "Getting blob after cancelling the Response body (body source: string)": "FAIL",
+      "Getting json after cancelling the Response body (body source: fetch)": "FAIL",
+      "Getting json after cancelling the Response body (body source: stream)": "FAIL",
+      "Getting json after cancelling the Response body (body source: string)": "FAIL",
+      "Getting text after cancelling the Response body (body source: fetch)": "FAIL",
+      "Getting text after cancelling the Response body (body source: stream)": "FAIL",
+      "Getting text after cancelling the Response body (body source: string)": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-stream-disturbed-5.any.js": {
+    "fail": {
+      "Getting a body reader after consuming as arrayBuffer (body source: fetch)": "FAIL",
+      "Getting a body reader after consuming as arrayBuffer (body source: stream)": "FAIL",
+      "Getting a body reader after consuming as arrayBuffer (body source: string)": "FAIL",
+      "Getting a body reader after consuming as blob (body source: fetch)": "FAIL",
+      "Getting a body reader after consuming as blob (body source: stream)": "FAIL",
+      "Getting a body reader after consuming as blob (body source: string)": "FAIL",
+      "Getting a body reader after consuming as json (body source: fetch)": "FAIL",
+      "Getting a body reader after consuming as json (body source: stream)": "FAIL",
+      "Getting a body reader after consuming as json (body source: string)": "FAIL",
+      "Getting a body reader after consuming as text (body source: fetch)": "FAIL",
+      "Getting a body reader after consuming as text (body source: stream)": "FAIL",
+      "Getting a body reader after consuming as text (body source: string)": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-stream-disturbed-6.any.js": {
+    "fail": {
+      "A closed stream on which read() has been called": "FAIL",
+      "A non-closed stream on which cancel() has been called": "FAIL",
+      "A non-closed stream on which read() has been called": "FAIL",
+      "An errored stream on which cancel() has been called": "FAIL",
+      "An errored stream on which read() has been called": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-stream-disturbed-by-pipe.any.js": {
+    "fail": {
+      "using pipeThrough on Response body should disturb it synchronously": "FAIL",
+      "using pipeTo on Response body should disturb it synchronously": "FAIL"
+    },
+    "pass": 0
+  },
+  "fetch/api/response/response-stream-with-broken-then.any.js": {
+    "fail": {
+      "Attempt to inject 8.2 via Object.prototype.then.": "FAIL",
+      "Attempt to inject undefined via Object.prototype.then.": "FAIL",
+      "Attempt to inject value: undefined via Object.prototype.then.": "FAIL",
+      "Attempt to inject {done: false, value: bye} via Object.prototype.then.": "FAIL",
+      "intercepting arraybuffer to body readable stream conversion via Object.prototype.then should not be possible": "FAIL"
+    },
+    "pass": 1
+  },
+  "html/webappapis/structured-clone/structured-clone.any.js": {
+    "fail": {
+      "A detached platform object cannot be transferred": "FAIL",
+      "A subclass instance will be received as its closest transferable superclass": "FAIL",
+      "An object whose interface is deleted from the global object must still be received": "FAIL",
+      "Blob NUL": "FAIL",
+      "Blob basic": "FAIL",
+      "Blob empty": "FAIL",
+      "Blob paired surrogates (invalid utf-8)": "FAIL",
+      "Blob unpaired high surrogate (invalid utf-8)": "FAIL",
+      "Blob unpaired low surrogate (invalid utf-8)": "FAIL",
+      "ImageBitmap": "FAIL",
+      "Length-tracking DataView is transferable": "FAIL",
+      "Length-tracking TypedArray is transferable": "FAIL",
+      "MessagePort": "FAIL",
+      "OffscreenCanvas": "FAIL",
+      "Transferring OOB DataView throws": "FAIL",
+      "Transferring OOB TypedArray throws": "FAIL",
+      "Transferring a non-transferable platform object fails": "FAIL"
+    },
+    "harness": "load error: html/webappapis/structured-clone/structured-clone-battery-of-tests.js: ReferenceError: Blob is not defined",
+    "pass": 84
+  }
+}

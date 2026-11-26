@@ -14,7 +14,7 @@ runtime. Rarely used APIs are compiled the first time site code touches them.
 | --- | --- | --- |
 | `DOMException` | quickjs-ng's own (the `DOMException` intrinsic) | n/a |
 | `URL`, `URLSearchParams` | `url.js` over `__host_url_parse`, `__host_url_set` and `__host_form_parse` (`src/web_url.rs`: the `url` crate's WHATWG `quirks` API and `form_urlencoded`) | every context |
-| `Event`, `EventTarget` | `events.js` | every context |
+| `Event`, `CustomEvent`, `EventTarget` | `events.js` | every context |
 | `AbortController`, `AbortSignal` | `abort.js` | every context |
 | `TextEncoder`, `TextDecoder`, `atob`, `btoa` | `text.js`, `small.js` over host UTF-8 and base64 (unchanged) | every context |
 | `FormData` | `formdata.js`, string fields only (unchanged) | every context |
@@ -64,7 +64,14 @@ Each API follows its standard. These are the changes site code can see:
   - rejects `CONNECT`/`TRACE`/`TRACK`, a body on GET or HEAD, relative URLs
     and URLs with credentials;
   - validates the enum options;
-  - always has a `signal`.
+  - always has a `signal`;
+  - takes its input's body only once nothing else can throw, so a failed
+    `new Request(req, init)` leaves `req` usable;
+  - takes the body of a `Request` passed as `init` (`new Request(url, req)`),
+    as a browser does through its body stream.
+- **fetch** answers `data:` URLs itself (the Fetch standard's data: URL
+  processor) without the host. Every other scheme but `http` and `https` is
+  refused.
 - **AbortSignal** has `abort()`, can't be constructed directly, and dependent
   signals from `any()` follow the original sources. `addEventListener`'s
   `signal` option must be a real `AbortSignal`.
@@ -73,11 +80,99 @@ Each API follows its standard. These are the changes site code can see:
   - throws `DataCloneError` for functions, symbols, promises, weak
     collections and the runtime's classes;
   - supports `transfer` of `ArrayBuffer`s;
+  - clones an error's own `cause`;
   - clones a typed-array subclass such as `Buffer` as its base type.
 - **Not supported**, as before: streams (`body` is `null`), `Blob`, and
   `FormData` bodies.
 - **Aborting a fetch** settles its promise at once. The host request still
   runs to completion, and its result is dropped.
+
+## web-platform-tests
+
+`tests/wpt.rs` runs every `*.any.js` test in the WPT directories below in the
+real sandbox, under WPT's own `testharness.js`. The files are vendored in
+`crates/sandbox/tests/wpt/` (`update.sh` re-vendors them; the commit is in
+`COMMIT`). `expectations.json` lists each file's failing subtests, and the
+test fails on any change in either direction. `WPT_RECORD=1` rewrites it;
+review the diff and update this section. It runs in `cargo test --workspace`
+and takes about 2.5 s.
+
+The harness loads each file as a classic global script, as a page would. It
+adds three things: the `GLOBAL` object WPT's `.any.js` wrapper defines (as a
+worker), a stand-in page URL (`https://wpt.test/<path>`) as `location`, and a
+`Request` that resolves its input against that URL, because tests write
+`new Request("")` at load time. Nothing else is resolved, so a relative
+`fetch` still fails.
+
+At wpt `ed5a113` (2026-11-26), with the fixes below:
+
+| Directory | Pass | Of | Files run | Skipped |
+| --- | --- | --- | --- | --- |
+| `dom/events` | 38 | 41 | 9 | 0 |
+| `dom/abort` | 34 | 35 | 4 | 0 |
+| `fetch/api/headers` | 118 | 239 | 14 | 0 |
+| `fetch/api/request` | 96 | 182 | 13 | 9 |
+| `fetch/api/response` | 67 | 191 | 24 | 1 |
+| `html/webappapis/structured-clone` | 84 | 101 | 1 | 0 |
+| **Total** | **437** | **789** | 65 | 10 |
+
+The skipped files need the WPT server or a window: the `request-cache-*`
+files, `request-keepalive`, `request-bad-port` and `response-blob-realm`.
+
+Most of the 352 failures are things the runtime leaves out on purpose:
+
+| Cause | Failures |
+| --- | --- |
+| Streams, `Blob` and `FormData` bodies aren't provided. Eight files stop at load on a missing `Blob` or `ReadableStream`, so their later subtests never run. | 166 |
+| Forbidden and no-cors header rules. Server code may set any header, `Set-Cookie` included. | 119 |
+| Relative `fetch` to the WPT server's resources. | 40 |
+| `MessageChannel` and `OffscreenCanvas` aren't provided. | 5 |
+| **Spec gaps, below** | **22** |
+
+The first run of this suite found 33. These were fixed, turning 12 subtests
+to passes:
+
+- `removeEventListener` with a null listener was reported as throwing; the
+  test calls it on the global object, which isn't an `EventTarget` here (see
+  below).
+- `structuredClone` dropped an error's `cause` (7 subtests).
+- A failed `new Request(req, init)` marked `req` as used.
+- `CustomEvent` was missing (2 subtests).
+- `fetch` refused `data:` URLs.
+- `new Request(url, otherRequest)` got an empty body, because the init's
+  `body` reads as `null` without streams.
+
+The 22 left:
+
+- **Events (4):**
+  - The global object isn't an `EventTarget`: it has no
+    `addEventListener`/`removeEventListener`. Nothing would dispatch events
+    to it, so listeners there would never run.
+  - `addEventListener` doesn't read `passive`.
+  - `{ signal: null }` doesn't throw.
+  - An abort event has `isTrusted` false.
+- **Headers (6):**
+  - Copying a `Headers` that has its own `Symbol.iterator` ignores the iterator.
+  - `keys()`, `values()` and `entries()` report `[object Generator]`, not
+    `[object Iterator]` (3 subtests).
+  - Converting a record reads its properties in a different order (2 subtests).
+- **Request (8):** these init values aren't rejected:
+  - a non-null `window`;
+  - `mode: "navigate"`;
+  - an invalid `referrer`;
+  - no-cors with a non-simple method;
+  - `only-if-cached` outside same-origin mode (3 subtests);
+  - an invalid `priority`.
+- **structuredClone (4):**
+  - Views on a resizable `ArrayBuffer` don't track its length after transfer
+    (2 subtests).
+  - Transferring an out-of-bounds view doesn't throw `DataCloneError`
+    (2 subtests).
+
+Without body streams, `new Response(upstream.body, upstream)` still gets an
+empty body, because `upstream.body` is `null`. That is the common way to pass
+a fetched response through, and only streams would fix it; return `upstream`
+itself, or `new Response(await upstream.arrayBuffer(), upstream)`.
 
 ## Measurements
 

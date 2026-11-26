@@ -335,14 +335,25 @@ class Request {
         r[key] = v;
       }
     }
-    if (init.body !== undefined && init.body !== null) {
+    // A Request used as init: in a browser its `body` is a stream the new
+    // request takes over. Here `body` reads as null (no streams), so its
+    // record's body is taken directly.
+    const initFrom = requestRecord(init) ?? null;
+    const hasInitBody = initFrom ? initFrom.body !== null : init.body !== undefined && init.body !== null;
+    const inputBody = from ? from.body : null;
+    if ((hasInitBody || inputBody !== null) && (method === "GET" || method === "HEAD")) {
+      throw new TypeError(`Request: a ${method} request can't have a body`);
+    }
+    if (initFrom && hasInitBody) {
+      r.body = takeBody(initFrom);
+    } else if (hasInitBody) {
       const { body, type } = extractBody(init.body);
       r.body = body;
       if (type && !r.headers.has("content-type")) r.headers.append("content-type", type);
-    } else if (from && init.body === undefined && from.body !== null) {
+    } else if (inputBody !== null) {
+      // Last, so a constructor that throws leaves the input usable.
       r.body = takeBody(from);
     }
-    if (r.body !== null && (method === "GET" || method === "HEAD")) throw new TypeError(`Request: a ${method} request can't have a body`);
     this.#r = r;
   }
 
@@ -503,12 +514,72 @@ idlClass(Response, "Response");
 
 // --- fetch ---------------------------------------------------------------------
 
+// A data: URL, answered here without the host (the Fetch standard's "data:
+// URL processor"). `url` is already serialised by the URL parser, so it is
+// ASCII. The MIME type is used as written once trimmed; one that isn't
+// type/subtype becomes text/plain;charset=US-ASCII.
+const ASCII_WS = /^[\t\n\f\r ]+|[\t\n\f\r ]+$/g;
+const BASE64_SUFFIX = /;\x20*base64$/i;
+const MIME = /^[!#$%&'*+.^_`|~0-9A-Za-z-]+\/[!#$%&'*+.^_`|~0-9A-Za-z-]+[\t\n\r ]*(;.*)?$/s;
+
+function percentDecode(s) {
+  const out = new Uint8Array(s.length);
+  let n = 0;
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 0x25 && /^[0-9A-Fa-f]{2}$/.test(s.slice(i + 1, i + 3))) {
+      out[n++] = parseInt(s.slice(i + 1, i + 3), 16);
+      i += 2;
+    } else {
+      out[n++] = c;
+    }
+  }
+  return out.subarray(0, n);
+}
+
+// The Infra standard's forgiving-base64 decode; null on failure.
+function forgivingBase64(s) {
+  s = s.replace(/[\t\n\f\r ]/g, "");
+  if (s.length % 4 === 0) s = s.replace(/={1,2}$/, "");
+  if (s.length % 4 === 1 || !/^[A-Za-z0-9+/]*$/.test(s)) return null;
+  return Uint8Array.fromBase64(s, { lastChunkHandling: "loose" });
+}
+
+function dataResponse(url) {
+  const hash = url.indexOf("#");
+  const input = url.slice("data:".length, hash === -1 ? undefined : hash);
+  const comma = input.indexOf(",");
+  if (comma === -1) throw new TypeError("fetch failed: invalid data: URL (no comma)");
+  let mime = input.slice(0, comma).replace(ASCII_WS, "");
+  let bytes = percentDecode(input.slice(comma + 1));
+  if (BASE64_SUFFIX.test(mime)) {
+    let latin1 = "";
+    for (let i = 0; i < bytes.length; i += 8192) latin1 += String.fromCharCode(...bytes.subarray(i, i + 8192));
+    bytes = forgivingBase64(latin1);
+    if (bytes === null) throw new TypeError("fetch failed: invalid base64 in data: URL");
+    mime = mime.replace(BASE64_SUFFIX, "");
+  }
+  if (mime.startsWith(";")) mime = `text/plain${mime}`;
+  if (!MIME.test(mime)) mime = "text/plain;charset=US-ASCII";
+  return new Response(INTERNAL, {
+    type: "basic",
+    url,
+    redirected: false,
+    status: 200,
+    statusText: "OK",
+    headers: immutableHeaders([["content-type", mime]]),
+    body: { bytes },
+    used: false,
+  });
+}
+
 async function fetch(input, init = undefined) {
   const req = new Request(input, init);
   const r = requestRecord(req);
   const signal = r.signalSource;
   if (signal && signal.aborted) throw signal.reason;
   const body = takeBody(r);
+  if (r.url.startsWith("data:")) return dataResponse(r.url);
   const request = {
     url: r.url,
     method: r.method,

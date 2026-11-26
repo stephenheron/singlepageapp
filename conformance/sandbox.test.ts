@@ -734,14 +734,15 @@ describe("fetch", () => {
     expect(v).toBe("fetch failed: host did not resolve (fdexample.invalid)");
   });
 
-  test("non-http(s) protocols are rejected", async () => {
+  test("non-http(s) protocols are rejected; data: URLs are answered in the sandbox", async () => {
     const v = await run(`
       const out = [];
-      for (const u of ["file:///etc/passwd", "ftp://example.com/", "data:text/plain,hi", "ws://example.com/"]) {
+      for (const u of ["file:///etc/passwd", "ftp://example.com/", "ws://example.com/"]) {
         try { await fetch(u); out.push("allowed"); } catch (e) { out.push(e.message); }
       }
+      out.push(await (await fetch("data:text/plain,hi")).text());
       return out;`);
-    expect(v).toEqual(Array(4).fill("fetch failed: protocol not allowed"));
+    expect(v).toEqual([...Array(3).fill("fetch failed: protocol not allowed"), "hi"]);
   });
 
   test("an invalid URL fails before reaching the host", async () => {

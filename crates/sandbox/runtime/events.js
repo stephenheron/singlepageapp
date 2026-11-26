@@ -137,6 +137,30 @@ for (const [name, value] of Object.entries({ NONE, CAPTURING_PHASE, AT_TARGET, B
   Object.defineProperty(Event.prototype, name, d);
 }
 
+// CustomEvent: an Event carrying `detail`.
+class CustomEvent extends Event {
+  #detail;
+
+  constructor(type, eventInitDict = undefined) {
+    needArgs(arguments.length, 1, "CustomEvent");
+    super(type, eventInitDict);
+    const detail = eventInitDict == null ? undefined : eventInitDict.detail;
+    this.#detail = detail === undefined ? null : detail;
+  }
+
+  get detail() {
+    return this.#detail;
+  }
+
+  initCustomEvent(type, bubbles = false, cancelable = false, detail = null) {
+    needArgs(arguments.length, 1, "CustomEvent.initCustomEvent");
+    if (eventState.dispatching(this)) return;
+    this.initEvent(type, bubbles, cancelable);
+    this.#detail = detail;
+  }
+}
+idlClass(CustomEvent, "CustomEvent");
+
 // How addEventListener recognises an AbortSignal and runs a step when one
 // aborts (abort.js provides them).
 let signals = { is: () => false, onAbort: () => {} };
@@ -239,6 +263,7 @@ function invoke(callback, target, event) {
 }
 
 defineGlobal("Event", Event);
+defineGlobal("CustomEvent", CustomEvent);
 defineGlobal("EventTarget", EventTarget);
 
-export { Event, EventTarget };
+export { CustomEvent, Event, EventTarget };

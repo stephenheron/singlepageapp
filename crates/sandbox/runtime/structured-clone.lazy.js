@@ -93,6 +93,11 @@ function clone(value, memory) {
   if (deep.length) {
     for (const key of ownEnumerableKeys(value)) out[key] = clone(value[key], memory);
   }
+  // An error's own `cause` is cloned too (after `memory` holds the error, so
+  // an error that is its own cause works).
+  if (value instanceof Error && !(value instanceof DOMException) && Object.hasOwn(value, "cause")) {
+    Object.defineProperty(out, "cause", { value: clone(value.cause, memory), writable: true, configurable: true });
+  }
   return out;
 }
 

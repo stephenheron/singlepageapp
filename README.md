@@ -228,7 +228,7 @@ written for the runtime (no npm polyfills); design and measurements are in
 - `DOMException` is the engine's own (quickjs-ng).
 - `URL` and `URLSearchParams` are small classes over the `url` crate's WHATWG
   parser (`url.js`, `src/web_url.rs`).
-- `Event`, `EventTarget`, `AbortController` and `AbortSignal` are written in
+- `Event`, `CustomEvent`, `EventTarget`, `AbortController` and `AbortSignal` are written in
   the runtime (`events.js`, `abort.js`).
 - `fetch`, `Headers`, `Request`, `Response`, `structuredClone` and
   `crypto.subtle` are compiled the first time site code touches them
@@ -249,8 +249,9 @@ Available, following the web standards:
   bodies, `redirect: "follow" | "manual" | "error"`, `getSetCookie()`, abort
   via `signal`. Headers iterate sorted by name, with repeated values joined by
   `", "` except `Set-Cookie`. Invalid header names or values, a body on GET or
-  HEAD, a relative URL or a status outside 200-599 throw. `ctx.fetch` is the
-  same function.
+  HEAD, a relative URL or a status outside 200-599 throw. `data:` URLs are
+  answered in the sandbox; other schemes than `http` and `https` are refused.
+  `ctx.fetch` is the same function.
 - `URL` (with `URL.parse` and `URL.canParse`), `URLSearchParams`.
 - `TextEncoder`, `TextDecoder` (UTF-8, streaming), `atob`, `btoa`.
 - `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle`: `digest`;
@@ -259,7 +260,7 @@ Available, following the web standards:
   (spki, pkcs8)/`sign`/`verify`.
 - `setTimeout`/`setInterval` and their `clear*`, `queueMicrotask`,
   `AbortController`/`AbortSignal` (incl. `abort()`, `timeout()` and `any()`),
-  `EventTarget`, `Event`, `DOMException`, `structuredClone` (with
+  `EventTarget`, `Event`, `CustomEvent`, `DOMException`, `structuredClone` (with
   `transfer`), `performance.now`, `FormData` (string fields only).
 
 Not provided: streams (`Response.body` is `null`), `Blob`/`File`, `FormData` as a
@@ -559,6 +560,10 @@ cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regener
 ```
 
 A test fails if the runtime's sources change without regenerating it.
+
+The runtime's web APIs are also checked against vendored web-platform-tests
+(`crates/sandbox/tests/wpt/`), with pass counts and known failures in
+`docs/sandbox-web-apis.md`.
 
 ### Deploying (self-hosting)
 

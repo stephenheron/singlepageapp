@@ -622,3 +622,132 @@ async fn fetch_and_its_classes_compile_on_first_use() {
         json!({ "lazy": ["function", false], "after": [false, true, false, false], "same": [true, true, true], "replaced": true, "keys": false })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_takes_its_body_only_once_nothing_can_throw() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = async (f) => { try { await f(); return "no error"; } catch (e) { return e.constructor.name; } };
+    const post = () => new Request("https://h.test/", { method: "POST", body: "payload" });
+    // A constructor that throws leaves its input usable.
+    const a = post();
+    const failed = [
+      await err(() => new Request(a, { method: "GET" })),
+      await err(() => new Request(a, { method: "HEAD", body: null })),
+      await err(() => new Request(a, { redirect: "nope" })),
+    ];
+    const aAfter = [a.bodyUsed, await a.text()];
+    // A Request as init hands over its body, as its body stream would.
+    const b = post();
+    const viaInit = new Request("https://other.test/", b);
+    const viaInitOut = [viaInit.url, viaInit.method, b.bodyUsed, await viaInit.text()];
+    const usedInit = await err(() => new Request("https://other.test/", b));
+    // An init body wins over the input's, which is left alone.
+    const c = post();
+    const replaced = new Request(c, { body: "other" });
+    // The documented way to pass a response through without body streams.
+    const upstream = new Response("up", { status: 201, statusText: "Made", headers: { "x-u": "1" } });
+    const passed = new Response(await upstream.arrayBuffer(), upstream);
+    const passedOut = [passed.status, passed.statusText, passed.headers.get("x-u"), await passed.text()];
+    return { failed, aAfter, viaInitOut, usedInit, replaced: [await replaced.text(), c.bodyUsed], passedOut };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "failed": ["TypeError", "TypeError", "TypeError"],
+            "aAfter": [false, "payload"],
+            "viaInitOut": ["https://other.test/", "POST", true, "payload"],
+            "usedInit": "TypeError",
+            "replaced": ["other", false],
+            "passedOut": [201, "Made", "1", "up"],
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn fetch_answers_data_urls_itself() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const get = async (u) => {
+      try {
+        const r = await fetch(u);
+        return [r.status, r.statusText, r.headers.get("content-type"), await r.text()];
+      } catch (e) { return e.constructor.name; }
+    };
+    const bytes = await (await fetch("data:application/octet-stream;base64,AP+A")).bytes();
+    return {
+      plain: await get("data:,Hello%2C%20World!"),
+      typed: await get("data:text/html;charset=utf-8,<b>hi</b>#ignored"),
+      base64: await get("data:text/plain;base64,aGk="),
+      base64Loose: await get("data:;BASE64, aG k"),
+      badMime: await get("data:nonsense,x"),
+      utf8: await get("data:text/plain;charset=utf-8,caf%C3%A9"),
+      bytes: [...bytes],
+      badBase64: await get("data:;base64,a"),
+      noComma: await get("data:text/plain"),
+      url: (await fetch("data:,x")).url,
+      post: await get(new Request("data:,posted", { method: "POST", body: "ignored" })),
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "plain": [200, "OK", "text/plain;charset=US-ASCII", "Hello, World!"],
+            "typed": [200, "OK", "text/html;charset=utf-8", "<b>hi</b>"],
+            "base64": [200, "OK", "text/plain", "hi"],
+            // The type is empty once ";BASE64" is removed, so it falls back.
+            "base64Loose": [200, "OK", "text/plain;charset=US-ASCII", "hi"],
+            "badMime": [200, "OK", "text/plain;charset=US-ASCII", "x"],
+            "utf8": [200, "OK", "text/plain;charset=utf-8", "caf\u{e9}"],
+            "bytes": [0, 255, 128],
+            "badBase64": "TypeError",
+            "noComma": "TypeError",
+            "url": "data:,x",
+            "post": [200, "OK", "text/plain;charset=US-ASCII", "posted"],
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn custom_events_carry_detail_and_errors_clone_their_cause() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const t = new EventTarget();
+    let seen;
+    t.addEventListener("ping", (e) => { seen = [e.type, e.detail, e instanceof Event, e.cancelable]; });
+    t.dispatchEvent(new CustomEvent("ping", { detail: { n: 1 }, cancelable: true }));
+    const bare = new CustomEvent("x");
+    bare.initCustomEvent("y", true, false, 42);
+
+    const inner = new RangeError("inner");
+    const outer = new TypeError("outer", { cause: inner });
+    const c = structuredClone(outer);
+    const loop = new Error("loop");
+    loop.cause = loop;
+    const lc = structuredClone(loop);
+    return {
+      seen,
+      bare: [bare.type, bare.bubbles, bare.detail, String(bare), Object.prototype.toString.call(bare)],
+      cause: [c.cause instanceof RangeError, c.cause.message, c.cause !== inner, Object.hasOwn(structuredClone(new Error("x")), "cause")],
+      loop: lc.cause === lc,
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "seen": ["ping", { "n": 1 }, true, true],
+            "bare": ["y", true, 42, "[object CustomEvent]", "[object CustomEvent]"],
+            "cause": [true, "inner", true, false],
+            "loop": true,
+        })
+    );
+}
