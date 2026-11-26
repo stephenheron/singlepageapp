@@ -149,7 +149,11 @@ fn read_only() -> Res {
 }
 
 fn storage_error(e: &KvError) -> Res {
-    http::internal_error(&format!("kv: {e}"))
+    match e {
+        // Deleted while the request was in flight.
+        KvError::NoSite => http::error(StatusCode::NOT_FOUND, "unknown site"),
+        e => http::internal_error(&format!("kv: {e}")),
+    }
 }
 
 /// `/__kv[/<key>]` on `site`. `raw_key` is the still-encoded path after
@@ -175,9 +179,6 @@ pub async fn handle_kv(
         },
     };
 
-    if !state.site_dir(site).exists() {
-        return http::error(StatusCode::NOT_FOUND, "unknown site");
-    }
     let storage = state.storage().clone();
     let site = site.to_owned();
 

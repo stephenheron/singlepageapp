@@ -71,13 +71,16 @@ describe("POST /api/sites", () => {
     expect(readFileSync(srv.sitePath(name, "public", "index.html"), "utf8")).toContain(`<title>${name}</title>`);
   });
 
-  test("url uses x-forwarded-proto and the Host authority", async () => {
+  test("url is on BASE_DOMAIN, with x-forwarded-proto and the port the client used", async () => {
     const r = await srv.api("POST", "/api/sites", {
       token: srv.token,
       json: { name: "proxied-url" },
       headers: { host: "example.com", "x-forwarded-proto": "https" },
     });
-    expect((await r.json()).url).toBe("https://proxied-url.example.com/");
+    expect((await r.json()).url).toBe("https://proxied-url.localhost/");
+    // Reached by IP address: still the site's real host name.
+    const ip = await srv.api("POST", "/api/sites", { token: srv.token, json: { name: "by-ip" }, headers: { host: `127.0.0.1:${srv.port}` } });
+    expect((await ip.json()).url).toBe(`http://by-ip.localhost:${srv.port}/`);
   });
 
   test("slugifies names", async () => {

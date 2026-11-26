@@ -390,7 +390,7 @@ Two secret types, strictly scoped:
 
 | Method & path | Auth | Purpose |
 | --- | --- | --- |
-| `POST /api/sites` | admin token | Create a site `{ name }`; returns `{ name, url, deployKey }` (key shown once). |
+| `POST /api/sites` | admin token | Create a site `{ name }`; returns `{ name, url, deployKey }` (key shown once; `url` is `<scheme>://<name>.<BASE_DOMAIN>[:port]/`, with the port the request came in on). |
 | `POST /api/sites/<name>/deploy-key` | admin token | Rotate (or first-issue) the site's deploy key. |
 | `DELETE /api/sites/<name>` | admin token | Delete the site: stops cron, closes live sockets, releases its custom domains, removes all files + KV + logs. Irreversible. |
 | `GET /api/sites/<name>/domains` | admin token | List the site's custom domains. |
@@ -409,8 +409,8 @@ Every error the server produces, on the API and on site hosts alike, is
 `{"error":"not found"}`, `{"error":"unknown site"}`). Malformed requests (no or
 an invalid `Host`, bad percent-encoding, a NUL byte in a path) are 400s; an
 unexpected failure inside the server is a 500 `{"error":"internal error"}` with
-the details in the server log. `/up` and `/internal/allow_domain` answer a
-plain-text `ok`.
+the details in the server log. `/up` (GET or HEAD) and
+`/internal/allow_domain` answer a plain-text `ok`.
 
 ### Environment variables
 

@@ -75,6 +75,9 @@ async fn route(state: &AppState, req: Request) -> Res {
 
     // Liveness/readiness probe (kamal-proxy health check, uptime monitors).
     if pathname == "/up" {
+        if method != Method::GET && method != Method::HEAD {
+            return http::get_or_head_only();
+        }
         return http::text(StatusCode::OK, "ok");
     }
 

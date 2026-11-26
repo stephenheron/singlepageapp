@@ -67,6 +67,14 @@ describe("/up", () => {
       expect(r.headers.getSetCookie()).toEqual([]);
     }
   });
+
+  test("answers GET and HEAD only", async () => {
+    expect((await srv.fetch(null, "/up", { method: "HEAD" })).status).toBe(200);
+    for (const method of ["POST", "PUT", "DELETE"]) {
+      const r = await srv.fetch(null, "/up", { method });
+      expect([method, r.status, r.headers.get("allow"), await r.json()]).toEqual([method, 405, "GET, HEAD", { error: "method not allowed" }]);
+    }
+  });
 });
 
 describe("host routing", () => {

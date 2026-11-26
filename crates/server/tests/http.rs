@@ -239,6 +239,13 @@ async fn up_and_head_semantics() {
     assert_eq!(r.header("content-type"), Some("text/plain; charset=utf-8"));
     assert_eq!(r.header("content-length"), Some("2"));
     assert!(r.body.is_empty());
+
+    // Other methods are refused.
+    let r = s.send("POST", "localhost", "/up", &[], b"").await;
+    assert_eq!(
+        (r.status, r.text().as_str(), r.header("allow")),
+        (405, r#"{"error":"method not allowed"}"#, Some("GET, HEAD"))
+    );
 }
 
 #[tokio::test]
@@ -590,8 +597,9 @@ async fn apex_listing() {
 #[tokio::test]
 async fn body_cap() {
     let s = Server::start(demo_site, &[("SINGLEPAGE_MAX_BODY_BYTES", "10")]).await;
+    // At the cap the request is routed (and /up refuses POST); over it, it isn't.
     let ok = s.raw(b"POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 10\r\nConnection: close\r\n\r\n0123456789").await;
-    assert_eq!(ok.status, 200);
+    assert_eq!(ok.status, 405);
     let over = s
         .raw(b"POST /up HTTP/1.1\r\nHost: localhost\r\nContent-Length: 11\r\n\r\n01234567890")
         .await;
@@ -641,7 +649,7 @@ async fn site_lifecycle() {
     assert_eq!(r.status, 201);
     let body = r.text();
     assert!(
-        body.starts_with(r#"{"name":"bom","url":"https://bom.example.com/","deployKey":"sp_"#),
+        body.starts_with(r#"{"name":"bom","url":"https://bom.localhost/","deployKey":"sp_"#),
         "{body}"
     );
 

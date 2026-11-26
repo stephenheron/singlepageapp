@@ -107,13 +107,6 @@ pub fn decode_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn method_not_allowed() -> Res {
-    let mut res = http::error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-    res.headers_mut()
-        .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
-    res
-}
-
 fn not_found() -> Res {
     http::error(StatusCode::NOT_FOUND, "not found")
 }
@@ -121,7 +114,7 @@ fn not_found() -> Res {
 /// Serve `url`'s path from the site's `public/` directory.
 pub async fn serve_static(state: &AppState, site: &str, method: &Method, headers: &HeaderMap, url: &Url) -> Res {
     if method != Method::GET && method != Method::HEAD {
-        return method_not_allowed();
+        return http::get_or_head_only();
     }
     let (rel, dir) = match resolve_file_path(url.path()) {
         Ok(Resolved::File { rel, dir }) => (rel, dir),

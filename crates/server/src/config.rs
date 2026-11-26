@@ -307,14 +307,22 @@ impl Config {
         })
     }
 
-    /// The scheme + authority the client reached us on, for building absolute
-    /// URLs: `https` when a trusted proxy says so ([`crate::proxy::Client`]),
-    /// and the `Host` header's authority (the listen port never leaks).
+    /// The scheme and authority for absolute site URLs (`<site>.<authority>`):
+    /// `https` when a trusted proxy says so ([`crate::proxy::Client`]), and
+    /// `BASE_DOMAIN` with the port of the `Host` the client used, if it gave
+    /// one. The host name always comes from the config, since that is where
+    /// sites are routed, so a client that reached the server by IP address
+    /// still gets a working `http://<site>.localhost:3000/`-style URL.
     pub fn request_origin(&self, headers: &HeaderMap, https: bool) -> (String, String) {
         let scheme = if https { "https" } else { "http" }.to_owned();
-        let authority = match headers.get("host") {
-            Some(h) => String::from_utf8_lossy(h.as_bytes()).into_owned(),
-            None => format!("{}:{}", self.base_domain, self.port),
+        let port = headers
+            .get(axum::http::header::HOST)
+            .and_then(|h| h.to_str().ok())
+            .and_then(|h| h.parse::<axum::http::uri::Authority>().ok())
+            .and_then(|a| a.port_u16());
+        let authority = match port {
+            Some(p) => format!("{}:{p}", self.base_domain),
+            None => self.base_domain.clone(),
         };
         (scheme, authority)
     }
@@ -616,16 +624,19 @@ mod tests {
     #[test]
     fn origin() {
         let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t")]).expect("config");
-        let mut h = HeaderMap::new();
-        assert_eq!(
-            c.request_origin(&h, false),
-            ("http".into(), "localhost:3000".into())
-        );
-        h.insert("host", "a.example:8080".parse().expect("hv"));
-        assert_eq!(
-            c.request_origin(&h, true),
-            ("https".into(), "a.example:8080".into())
-        );
+        let origin = |host: Option<&str>, https: bool| {
+            let mut h = HeaderMap::new();
+            if let Some(host) = host {
+                h.insert("host", host.parse().expect("hv"));
+            }
+            c.request_origin(&h, https)
+        };
+        // BASE_DOMAIN (localhost here), with the port the client used.
+        assert_eq!(origin(None, false), ("http".into(), "localhost".into()));
+        assert_eq!(origin(Some("localhost:3000"), false), ("http".into(), "localhost:3000".into()));
+        assert_eq!(origin(Some("127.0.0.1:8080"), true), ("https".into(), "localhost:8080".into()));
+        assert_eq!(origin(Some("[::1]:9"), false), ("http".into(), "localhost:9".into()));
+        assert_eq!(origin(Some("other.example"), true), ("https".into(), "localhost".into()));
     }
 
     #[test]

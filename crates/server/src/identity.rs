@@ -1,12 +1,11 @@
-//! Anonymous end-user identity (`src/identity.ts`): the signed `sp_uid` cookie,
+//! Anonymous end-user identity: the signed `sp_uid` cookie,
 //! `/__me` and the per-user KV store `/__me/kv`.
 //!
 //! Every visitor of a site host gets a stable, unforgeable id with no
 //! interaction: a random UUID signed as `HMAC-SHA256(secret, "<site>:<uuid>")`
 //! and set as the HttpOnly cookie `sp_uid=<uuid>.<base64url signature>`.
 //! Binding the signature to the site stops an id minted on one host being
-//! replayed on another. The key is [`crate::Config::auth_secret`], so cookies
-//! minted by the Bun server verify here and vice versa.
+//! replayed on another. The key is [`crate::Config::auth_secret`].
 //!
 //! Per-user data lives in the site's KV table under `user:<id>:<key>`, always
 //! stored `private` (never broadcast, never visible over `/__kv`). The id comes
@@ -60,10 +59,9 @@ pub fn sign(secret: &str, site: &str, uuid: &str) -> String {
     format!("{uuid}.{}", signature(secret, site, uuid))
 }
 
-/// `verify`: the id from a cookie value, or `None` if it is malformed, tampered
-/// with, or signed for another site. The last `.` separates id and signature
-/// (base64url has no dots); an empty id is rejected. Any correctly signed
-/// string is accepted as the id, as in the TS.
+/// The id from a cookie value, or `None` if it is malformed, tampered with,
+/// or signed for another site. The last `.` separates id and signature
+/// (base64url has no dots); an empty id is rejected.
 pub fn verify(secret: &str, site: &str, cookie_value: &str) -> Option<String> {
     let dot = cookie_value.rfind('.').filter(|&d| d > 0)?;
     let (uuid, sig) = (&cookie_value[..dot], &cookie_value[dot + 1..]);
@@ -72,25 +70,17 @@ pub fn verify(secret: &str, site: &str, cookie_value: &str) -> Option<String> {
     ok.then(|| uuid.to_owned())
 }
 
-/// A header as the Fetch `Headers` object returns it: bytes as Latin-1,
-/// repeated headers joined with `sep` (`"; "` for Cookie, `", "` otherwise).
-fn header_joined(headers: &HeaderMap, name: header::HeaderName, sep: &str) -> Option<String> {
-    let mut values = headers.get_all(name).iter().peekable();
-    values.peek()?;
-    Some(
-        values
-            .map(|v| {
-                v.as_bytes()
-                    .iter()
-                    .map(|&b| char::from(b))
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join(sep),
-    )
+/// Every `Cookie` header's pairs, joined with `"; "`.
+fn cookie_header(headers: &HeaderMap) -> Option<String> {
+    let values: Vec<&str> = headers
+        .get_all(header::COOKIE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .collect();
+    (!values.is_empty()).then(|| values.join("; "))
 }
 
-/// `readCookie`: the first `name=value` pair whose trimmed name is `name`
+/// The first `name=value` pair whose trimmed name is `name`
 /// (value trimmed). `None` for no header or no such cookie.
 pub fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
     let header = header.filter(|h| !h.is_empty())?;
@@ -109,7 +99,7 @@ pub fn build_set_cookie(value: &str, https: bool) -> String {
     )
 }
 
-/// A random (version 4) UUID, lowercase hyphenated like `crypto.randomUUID()`.
+/// A random (version 4) UUID, lowercase and hyphenated.
 pub fn random_uuid() -> Result<String, getrandom::Error> {
     let mut b = [0u8; 16];
     getrandom::fill(&mut b)?;
@@ -136,7 +126,7 @@ pub struct Identity {
     pub set_cookie: Option<String>,
 }
 
-/// `resolveIdentity`: verify the request's `sp_uid`, or mint a new id when it
+/// Verify the request's `sp_uid`, or mint a new id when it
 /// is missing, tampered with or signed for another site.
 pub fn resolve_identity(
     secret: &str,
@@ -144,7 +134,7 @@ pub fn resolve_identity(
     site: &str,
     https: bool,
 ) -> Result<Identity, getrandom::Error> {
-    let cookies = header_joined(headers, header::COOKIE, "; ");
+    let cookies = cookie_header(headers);
     if let Some(raw) = read_cookie(cookies.as_deref(), COOKIE_NAME).filter(|v| !v.is_empty())
         && let Some(id) = verify(secret, site, raw)
     {
@@ -182,10 +172,14 @@ fn method_not_allowed() -> Res {
 }
 
 fn storage_error(e: &KvError) -> Res {
-    http::internal_error(&format!("me: {e}"))
+    match e {
+        // Deleted while the request was in flight.
+        KvError::NoSite => http::error(StatusCode::NOT_FOUND, "unknown site"),
+        e => http::internal_error(&format!("me: {e}")),
+    }
 }
 
-/// `handleMe`: `/__me[/...]` on `site` for the verified user `id`.
+/// `/__me[/...]` on `site` for the verified user `id`.
 pub async fn handle_me(
     state: &AppState,
     site: &str,
@@ -195,9 +189,6 @@ pub async fn handle_me(
     body: Body,
     pathname: &str,
 ) -> Res {
-    if !state.site_dir(site).exists() {
-        return http::error(StatusCode::NOT_FOUND, "unknown site");
-    }
 
     if pathname == "/__me" || pathname == "/__me/" {
         if method != Method::GET {
@@ -298,9 +289,10 @@ pub async fn handle_me(
 mod tests {
     use super::*;
 
-    // Minted by the Bun server (src/index.ts, Bun 1.4) with
-    // SINGLEPAGE_APP_TOKEN=fixture-admin-token and no SINGLEPAGE_AUTH_SECRET.
-    const BUN_DERIVED: [(&str, &str); 2] = [
+    // Known-answer cookies, signed by an independent HMAC-SHA256
+    // implementation with SINGLEPAGE_APP_TOKEN=fixture-admin-token and no
+    // SINGLEPAGE_AUTH_SECRET.
+    const DERIVED: [(&str, &str); 2] = [
         (
             "demo",
             "4c8075a4-a9ac-47ac-bfa9-31d2c1d85d07.k7L1NLIL5xKhBTmeZXQ4irGK0yd-27kitTw5M73wuJU",
@@ -311,7 +303,7 @@ mod tests {
         ),
     ];
     // ...and with SINGLEPAGE_AUTH_SECRET=fixture-explicit-secret.
-    const BUN_EXPLICIT: (&str, &str) = (
+    const EXPLICIT: (&str, &str) = (
         "demo",
         "8d8e703f-e29b-4aec-8500-86dbb83582db.y-E82kD917hE5NseBvtQl9KEAtMSzgwfPjRp3b5zeHM",
     );
@@ -321,26 +313,26 @@ mod tests {
     }
 
     #[test]
-    fn bun_cookies_verify_and_we_sign_identically() {
+    fn known_cookies_verify_and_sign_identically() {
         let secret = derived();
-        for (site, cookie) in BUN_DERIVED {
+        for (site, cookie) in DERIVED {
             let (uuid, _) = cookie.split_once('.').expect("dot");
             assert_eq!(verify(&secret, site, cookie).as_deref(), Some(uuid));
             assert_eq!(sign(&secret, site, uuid), cookie);
         }
         let explicit =
             crate::config::auth_secret(Some("fixture-explicit-secret"), "fixture-admin-token");
-        let (site, cookie) = BUN_EXPLICIT;
+        let (site, cookie) = EXPLICIT;
         assert!(verify(&explicit, site, cookie).is_some());
         assert_eq!(verify(&secret, site, cookie), None);
         // Bound to the site.
-        assert_eq!(verify(&secret, "my-site-2", BUN_DERIVED[0].1), None);
+        assert_eq!(verify(&secret, "my-site-2", DERIVED[0].1), None);
     }
 
     #[test]
     fn verify_rejects_malformed() {
         let secret = derived();
-        let (site, good) = BUN_DERIVED[0];
+        let (site, good) = DERIVED[0];
         let (uuid, sig) = good.split_once('.').expect("dot");
         for bad in [
             "".to_owned(),
@@ -404,7 +396,7 @@ mod tests {
         h.append(header::COOKIE, HeaderValue::from_static("a=1"));
         h.append(
             header::COOKIE,
-            HeaderValue::from_str(&format!("sp_uid={}", BUN_DERIVED[0].1)).expect("hv"),
+            HeaderValue::from_str(&format!("sp_uid={}", DERIVED[0].1)).expect("hv"),
         );
         let kept = resolve_identity(&secret, &h, "demo", false).expect("rng");
         assert_eq!(kept.set_cookie, None);

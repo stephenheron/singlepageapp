@@ -35,9 +35,6 @@ pub async fn handle_fn(
     body: Body,
     user_id: &str,
 ) -> Res {
-    if !state.site_dir(site).exists() {
-        return http::error(StatusCode::NOT_FOUND, "unknown site");
-    }
     let relpath = match fn_relpath(url.path()) {
         Ok(r) => r,
         Err(FnPathError::Malformed) => {

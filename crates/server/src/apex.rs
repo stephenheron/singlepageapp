@@ -120,32 +120,30 @@ fn now_ms() -> i64 {
     epoch_ms(SystemTime::now()).unwrap_or(0)
 }
 
-/// `siteTitle`: the first `<title>…</title>` (tag case-insensitive) within the
-/// first 4096 UTF-16 code units of `public/index.html`, trimmed; `None` if
-/// absent or blank.
+/// How much of `public/index.html` is searched for its `<title>`.
+const TITLE_SCAN_BYTES: u64 = 8 * 1024;
+
+/// The trimmed text of the first `<title>…</title>` (tag case-insensitive)
+/// in the first [`TITLE_SCAN_BYTES`] of `public/index.html`; `None` if there
+/// is none or it is blank.
 pub fn site_title(site_dir: &Path) -> Option<String> {
+    use std::io::Read;
     let path = site_dir.join("public").join("index.html");
     if !std::fs::metadata(&path).is_ok_and(|m| m.is_file()) {
         return None;
     }
-    let text = decode_text(&std::fs::read(&path).ok()?);
-    find_title(head_utf16(&text, 4096))
+    let mut head = Vec::new();
+    std::fs::File::open(&path)
+        .ok()?
+        .take(TITLE_SCAN_BYTES)
+        .read_to_end(&mut head)
+        .ok()?;
+    find_title(&decode_text(&head))
 }
 
-/// `s.slice(0, units)` measured in UTF-16 code units (cut at a char boundary;
-/// a split surrogate pair can't be part of a complete `<title>` match anyway).
-fn head_utf16(s: &str, units: usize) -> &str {
-    let mut used = 0;
-    for (i, c) in s.char_indices() {
-        used += c.len_utf16();
-        if used > units {
-            return &s[..i];
-        }
-    }
-    s
-}
-
-/// `/<title>([^<]*)<\/title>/i` then `.trim()`, `|| null`.
+/// The trimmed, non-empty text between the first `<title>` and the
+/// `</title>` that follows it with no other tag in between (tags matched
+/// case-insensitively).
 fn find_title(head: &str) -> Option<String> {
     const OPEN: &str = "<title>";
     const CLOSE: &str = "</title>";
@@ -153,7 +151,6 @@ fn find_title(head: &str) -> Option<String> {
     let mut from = 0;
     while let Some(off) = lower[from..].find(OPEN) {
         let start = from + off + OPEN.len();
-        // `[^<]*` can only stop at the next `<`, which must open `</title>`.
         let end = lower[start..].find('<').map_or(lower.len(), |i| start + i);
         if lower[end..].starts_with(CLOSE) {
             let title = head[start..end].trim();
@@ -198,7 +195,7 @@ pub fn utc_string(ms: i64) -> String {
     }
 }
 
-/// `escapeHtml`: `& < > "` (not `'`).
+/// Escape `&`, `<`, `>` and `"` for HTML text and double-quoted attributes.
 pub fn escape_html(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for c in s.chars() {
@@ -340,10 +337,22 @@ mod tests {
         assert_eq!(find_title("<title> \t\n </title>"), None);
         assert_eq!(find_title("<title>x"), None);
         assert_eq!(find_title("<title >x</title>"), None);
-        let long = format!("{}<title>late</title>", "é".repeat(4090));
-        assert_eq!(find_title(head_utf16(&long, 4096)), None);
-        let fits = format!("{}<title>t</title>", "😀".repeat(2040)); // 4080 units + 16
-        assert_eq!(find_title(head_utf16(&fits, 4096)).as_deref(), Some("t"));
+    }
+
+    #[test]
+    fn the_title_is_looked_for_in_the_first_8_kib() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("public")).expect("mkdir");
+        let page = |html: String| {
+            std::fs::write(dir.path().join("public/index.html"), html).expect("write");
+            site_title(dir.path())
+        };
+        // 8176 bytes of padding + 16 bytes of tags and title: exactly 8 KiB.
+        assert_eq!(page(format!("{}<title>t</title>", "é".repeat(4088))).as_deref(), Some("t"));
+        assert_eq!(page(format!("{}<title>t</title>", "é".repeat(4089))), None);
+        assert_eq!(page("\u{FEFF}<TITLE> Hi </TITLE>".to_owned()).as_deref(), Some("Hi"));
+        std::fs::remove_file(dir.path().join("public/index.html")).expect("rm");
+        assert_eq!(site_title(dir.path()), None);
     }
 
     #[test]

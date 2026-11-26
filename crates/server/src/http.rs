@@ -40,6 +40,14 @@ pub fn error(status: StatusCode, message: &str) -> Res {
     json(status, body)
 }
 
+/// 405 for a resource that answers only GET and HEAD.
+pub fn get_or_head_only() -> Res {
+    let mut res = error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
+    res.headers_mut()
+        .insert(header::ALLOW, HeaderValue::from_static("GET, HEAD"));
+    res
+}
+
 /// A `%` not followed by two hex digits, or bytes that aren't UTF-8 once
 /// decoded.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
