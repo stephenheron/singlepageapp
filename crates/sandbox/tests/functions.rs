@@ -187,12 +187,11 @@ async fn thrown_errors_report_their_message() {
             "{name}"
         );
     }
-    // A syntax error reports the engine's message.
-    env.write("server/err/syntax.js", "export default () => {");
-    let r = env.err("server/err/syntax.js").await;
-    assert!(
-        matches!(&r, RunResult::Error(m) if !m.trim().is_empty()),
-        "{r:?}"
+    // A syntax error reports the engine's message and where it is.
+    env.write("server/err/syntax.js", "export default () => {\n  let x = ;\n};");
+    assert_eq!(
+        env.err("server/err/syntax.js").await,
+        err("unexpected token in expression: ';' at server/err/syntax.js:2:11")
     );
     // Input that isn't JSON fails in the driver's JSON.parse.
     let r = env
@@ -374,7 +373,7 @@ async fn ctx_kv_errors_surface_as_thrown_errors() {
 #[tokio::test(flavor = "multi_thread")]
 async fn console_output_is_logged_with_the_call_source() {
     let env = Env::new();
-    env.write("server/log.js", r#"export default () => { console.log("persist me", 1); console.warn("w"); console.info({ a: 1 }); console.error("e"); return 1; };"#);
+    env.write("server/log.js", r#"export default () => { console.log("persist me", 1); console.warn("w"); console.info({ a: 1 }); console.error("e"); console.log(undefined, null, () => 1, new TypeError("bad"), Symbol("s"), 2n); return 1; };"#);
     let mut opts = RunOptions::new(Duration::from_secs(2));
     opts.source = Some("server/log.js".into());
     assert_eq!(
@@ -393,7 +392,8 @@ async fn console_output_is_logged_with_the_call_source() {
             line("log", "persist me 1"),
             line("warn", "w"),
             line("log", r#"{"a":1}"#),
-            line("error", "e")
+            line("error", "e"),
+            line("log", "undefined null () => 1 TypeError: bad Symbol(s) 2"),
         ]
     );
 }
@@ -482,7 +482,7 @@ async fn module_imports_across_roots_and_rejections() {
     );
     let r = env.err("server/imports/missing.js").await;
     assert!(
-        matches!(&r, RunResult::Error(m) if m.starts_with("could not load module server/imports/nope.js: ")),
+        matches!(&r, RunResult::Error(m) if m == "could not load module server/imports/nope.js: no such file"),
         "{r:?}"
     );
 }

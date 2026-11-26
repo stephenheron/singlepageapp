@@ -591,8 +591,13 @@ impl HostCalls for WorkerHost {
     fn load_module(&self, name: &str) -> Result<String, String> {
         let path = paths::resolve_script(&self.root, name)
             .ok_or_else(|| format!("module path not allowed: {name}"))?;
-        let bytes =
-            std::fs::read(&path).map_err(|e| format!("could not load module {name}: {e}"))?;
+        let bytes = std::fs::read(&path).map_err(|e| {
+            let why = match e.kind() {
+                std::io::ErrorKind::NotFound => "no such file",
+                _ => "it could not be read",
+            };
+            format!("could not load module {name}: {why}")
+        })?;
         let mtime = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         self.deps
             .lock()

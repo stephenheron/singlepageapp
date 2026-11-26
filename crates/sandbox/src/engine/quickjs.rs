@@ -463,7 +463,10 @@ fn value_message<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> String {
         && !m.is_undefined()
     {
         if let Ok(Coerced(s)) = m.get::<Coerced<String>>() {
-            return s;
+            return match syntax_error_location(obj) {
+                Some(at) => format!("{s} at {at}"),
+                None => s,
+            };
         }
         ctx.catch();
     }
@@ -476,9 +479,21 @@ fn value_message<'js>(ctx: &Ctx<'js>, v: Value<'js>) -> String {
     }
 }
 
-/// quickjs-ng says "Maximum call stack size exceeded" (a RangeError) where the
-/// QuickJS build behind src/sandbox.ts said "stack overflow"; the error text is
-/// part of the /__fn contract.
+/// Where a `SyntaxError` was found (`server/x.js:2:11`), from the first frame
+/// of its stack, so a site author can find a parse error; `None` for other
+/// errors.
+fn syntax_error_location(err: &Object<'_>) -> Option<String> {
+    let name: String = err.get("name").ok()?;
+    if name != "SyntaxError" {
+        return None;
+    }
+    let stack: String = err.get("stack").ok()?;
+    let frame = stack.lines().next()?.trim().strip_prefix("at ")?;
+    (!frame.is_empty()).then(|| frame.to_owned())
+}
+
+/// A stack exhausted by recursion is reported as "stack overflow" (the
+/// engine's own text is "Maximum call stack size exceeded").
 fn normalize_message(m: String) -> String {
     if m == "Maximum call stack size exceeded" {
         "stack overflow".to_owned()

@@ -406,9 +406,8 @@ describe("errors", () => {
     await expectError(await call("/err/top-throw"), 500, "at load");
   });
 
-  test("a syntax error is a 500 with the engine's message", async () => {
-    // QUIRK: the message text is QuickJS's ("unexpected token in expression: ''").
-    await expectError(await call("/err/syntax"), 500, /\S/);
+  test("a syntax error is a 500 with the engine's message and its location", async () => {
+    await expectError(await call("/err/syntax"), 500, /^unexpected token in expression: '' at server\/err\/syntax\.js:1:\d+$/);
   });
 
   test("a missing or non-function default export is a 500", async () => {
@@ -596,8 +595,8 @@ describe("module imports", () => {
 
   test("a missing relative module is a 500", async () => {
     await up("server/imports/missing.js", `import x from "./nope.js"; export default () => x;`);
-    // QUIRK: the message embeds the server's absolute filesystem path.
-    await expectError(await call("/imports/missing"), 500, /^could not load module server\/imports\/nope\.js: /);
+    // Site-relative path only; nothing about the server's filesystem.
+    await expectError(await call("/imports/missing"), 500, "could not load module server/imports/nope.js: no such file");
   });
 });
 

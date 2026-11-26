@@ -11,7 +11,14 @@ pub(crate) const RUNTIME: &str = include_str!("js/sandbox-runtime.js");
 /// Builds `globalThis.__ctx` on top of the raw `__host_*` functions.
 pub(crate) const PRELUDE: &str = r#"
 globalThis.__ctx = (() => {
-  const fmt = (x) => { try { return typeof x === "string" ? x : JSON.stringify(x); } catch { return String(x); } };
+  // Strings as they are, errors as "Name: message", other values as JSON
+  // where JSON can show them (else String(x): undefined, functions, symbols).
+  const fmt = (x) => {
+    if (typeof x === "string") return x;
+    if (x instanceof Error) return String(x);
+    try { const j = JSON.stringify(x); if (j !== undefined) return j; } catch {}
+    try { return String(x); } catch { return Object.prototype.toString.call(x); }
+  };
   const line = (args) => Array.prototype.map.call(args, fmt).join(" ");
   const console = {
     log: function () { __host_log("log", line(arguments)); },

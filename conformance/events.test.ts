@@ -263,8 +263,7 @@ describe("log frames", () => {
       { source: "server/log.js", level: "warn", message: "careful" },
       { source: "server/log.js", level: "error", message: "bad" },
       { source: "server/log.js", level: "log", message: "info is log" },
-      // QUIRK: JSON.stringify(undefined) is undefined, so it joins as an empty string.
-      { source: "server/log.js", level: "log", message: " null true" },
+      { source: "server/log.js", level: "log", message: "undefined null true" },
     ]);
     for (const f of logs) {
       expect(Object.keys(f.data)).toEqual(["ts", "source", "level", "message"]);

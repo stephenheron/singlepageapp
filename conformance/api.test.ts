@@ -162,7 +162,8 @@ describe("deploy keys", () => {
   });
 
   test("an unknown site is 404 before the key is checked", async () => {
-    // QUIRK: reveals site existence to unauthenticated callers (by design: avoids recreating dirs).
+    // Site names are public (they are subdomains), so answering "unknown site"
+    // before checking the key reveals nothing, and never recreates a deleted site.
     await expectJson(await srv.putFile("no-such-site", "", "public/x.txt", "x"), 404, { error: "unknown site" });
     await expectJson(await srv.deleteFile("no-such-site", "", "public/x.txt"), 404, { error: "unknown site" });
     expect(existsSync(srv.sitePath("no-such-site"))).toBe(false);
