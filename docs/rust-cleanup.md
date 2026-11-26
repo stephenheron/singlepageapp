@@ -12,7 +12,8 @@ are taken (2026-11-25). Follows `docs/rust-rewrite.md`.
   CLI (design note below).
 - [x] Stage 3: database split (design note: `docs/storage.md`).
 - [x] Stage 3: host-call format (design note: `docs/host-calls.md`).
-- [ ] Stage 3: native web APIs in the sandbox.
+- [x] Stage 3: native web APIs in the sandbox (design note:
+  `docs/sandbox-web-apis.md`).
 - [ ] Cutover.
 
 The port was done at behavioural parity with the Bun server, so it reproduces a
@@ -101,7 +102,12 @@ These are larger and each needs its own design note.
   them incrementally with Rust-backed implementations (`URL`, `Headers` /
   `Request` / `Response`, `structuredClone`, `AbortController`), measuring
   context build time and idle memory. Text encoding and base64 are already done.
-  Re-evaluate LLRT's module crates as a source.
+  Re-evaluate LLRT's module crates as a source. Done: the runtime uses no npm
+  packages. `DOMException` is the engine's own, `URL` uses the `url` crate,
+  the rest is written for the runtime, and fetch, `structuredClone` and
+  `crypto.subtle` are compiled on first use. A cold context builds in 1.2 ms
+  instead of 5.7 ms and idles at ~420 KB instead of ~1 MB. LLRT's crates
+  weren't usable; see `docs/sandbox-web-apis.md`.
 - **Host-call format.** Site code and the host exchanged JSON strings and
   base64 because deployed bundles called `__host_crypto` / `__host_random` that
   way. Replace them with binary-capable calls in the runtime and the bundler's
@@ -127,26 +133,23 @@ What lives where, now that `src/` is gone:
 | Injected client | `crates/server/src/inject.js` | `include_str!` in `inject.rs` |
 | Agent guide template | `cli/singlepage/skill-template.md` | `include_str!` in `docs.rs` |
 | `node:crypto` and Node-globals shims | `cli/bundler/shims/` (hand-written source; no longer extracted from `bundle-shims.ts`) | `builtins.rs` |
-| Sandbox runtime sources | `crates/sandbox/runtime/*.js` (the old shared modules merged with the native overrides: one copy of each) | the build below |
-| Sandbox runtime npm polyfills | `crates/sandbox/runtime/package.json` + `package-lock.json` (core-js, whatwg-fetch, event-target-shim, abortcontroller-polyfill, @ungap/structured-clone; exact pins) | the build below |
+| Sandbox runtime sources | `crates/sandbox/runtime/*.js` (no npm packages since the web-APIs item) | the build below |
 | Sandbox runtime bundle | `crates/sandbox/src/js/sandbox-runtime.js` (checked in, generated) | `include_str!` in `js.rs` |
-| Runtime licences | `crates/sandbox/THIRD_PARTY_NOTICES` (generated) | shipping the server |
 
 The runtime is built the way the bundler's Node polyfills already were: a
 generator in the CLI workspace (`cli/bundler/src/regen.rs`, run by `cargo run
 --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate`)
 bundles `runtime/index.js` with the embedded Rolldown into one IIFE and writes
-the artifact and its notices. It lives in the CLI workspace because the server
-workspace must never depend on Rolldown (`build_guard`). Building the server,
-the CLI or the image needs only Cargo; regenerating needs `npm ci --prefix
-crates/sandbox/runtime` (Node's npm and the registry) and nothing else.
+the artifact. It lives in the CLI workspace because the server workspace must
+never depend on Rolldown (`build_guard`). Building the server, the CLI or the
+image needs only Cargo, and so does regenerating the runtime (it no longer
+uses npm packages).
 
 Two staleness checks: the artifact's first line records a SHA-256 of the
-runtime's sources, `package.json` and lockfile, which `crates/sandbox/tests/artifact.rs`
-recomputes (no Rolldown or npm needed, so it always runs); and
-`cli/bundler/tests/artifacts.rs` regenerates and compares the whole output when
-the runtime's packages are installed (it catches a changed `node_modules`, a
-generator change or a Rolldown upgrade).
+runtime's sources, which `crates/sandbox/tests/artifact.rs` recomputes (no
+Rolldown needed, so it always runs); and `cli/bundler/tests/artifacts.rs`
+regenerates and compares the whole output (it catches a generator change or a
+Rolldown upgrade).
 
 The switch from `Bun.build` to Rolldown changed the bundle but not its
 behaviour: the sandbox tests and conformance suite pass unchanged. It is now
@@ -211,17 +214,16 @@ cutover.)
    new behaviour.
 3. **Stage 3**, one design note per item, in this order: move shared assets
    out of `src/` and delete the Bun server and CLI; database split; host-call
-   format; native web APIs.
+   format; native web APIs. All four are done.
 4. **Cutover** (phase 8 in `docs/rust-rewrite.md`): amd64 image build, delete
    the production site, deploy (Kamal builds `Dockerfile`), recreate the site
    with the Rust CLI.
 
 Known gaps to fold in while here:
 
-- The third-party notices (`cli/bundler/THIRD_PARTY_NOTICES`,
-  `crates/sandbox/THIRD_PARTY_NOTICES`) cover the embedded JavaScript packages
-  only; Rust crate licences need `cargo-about` or similar before either binary
-  is distributed.
+- The third-party notices (`cli/bundler/THIRD_PARTY_NOTICES`) cover the
+  embedded JavaScript packages only (the sandbox runtime has none); Rust crate
+  licences need `cargo-about` or similar before either binary is distributed.
 - `Dockerfile` has only been built for arm64.
 
 ## Not in scope

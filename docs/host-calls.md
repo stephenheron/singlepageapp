@@ -56,10 +56,21 @@ to an engine behind a stronger boundary, such as QuickJS under wasmtime.
 | `__host_sign(scheme, hash, pkcs8, data, encoding)` | bytes | |
 | `__host_verify(scheme, hash, spki, signature, data, encoding)` | boolean | a malformed signature is `false` |
 
-The text helpers `__host_utf8_encode`, `__host_utf8_encode_into`,
-`__host_utf8_decode`, `__host_atob` and `__host_btoa` back
-`TextEncoder`/`TextDecoder`/`atob`/`btoa`. The runtime captures them and then
-deletes them from the global object, so site code never sees them.
+Some helpers are internal to the runtime: it captures them and then deletes
+them from the global object, so site code never sees them.
+
+- `__host_utf8_encode`, `__host_utf8_encode_into`, `__host_utf8_decode`,
+  `__host_atob` and `__host_btoa` back `TextEncoder`/`TextDecoder`/`atob`/`btoa`.
+- `__host_url_parse(input, base?)` and `__host_url_set(href, setter, value)`
+  back `URL`. They return the URL's eleven component strings (`href`, `origin`,
+  `protocol`, `username`, `password`, `host`, `hostname`, `port`, `pathname`,
+  `search`, `hash`), or `null` for an invalid URL. The host keeps no URL state:
+  a setter gets the current `href` back with the change.
+- `__host_form_parse(query)` returns `[[name, value]]` and backs
+  `URLSearchParams`.
+
+All three URL helpers use the `url` crate (`src/web_url.rs`). See
+`docs/sandbox-web-apis.md`.
 
 `hash` is one of `SHA-1`, `SHA-256`, `SHA-384` or `SHA-512`, spelled exactly
 like that. Callers normalise case and Node's names, such as `sha256`.

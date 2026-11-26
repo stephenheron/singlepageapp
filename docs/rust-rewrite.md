@@ -54,7 +54,7 @@ plan as made; "Must stay byte-compatible" no longer binds (see that plan).
 | Cron | `croner` (JS) | `croner` crate |
 | DNS for domains | `node:dns` | `hickory-resolver` |
 | Crypto | `node:crypto` | `sha1` / `sha2` / `hmac` / `subtle` / `rand` / `uuid` |
-| Web API polyfills | `Bun.build` at startup | Same JS, bundled ahead of time with Rolldown, checked in, embedded with `include_str!` |
+| Web APIs in the sandbox | npm polyfills, `Bun.build` at startup | Written for the runtime over host calls (no npm packages), bundled ahead of time with Rolldown, checked in, embedded with `include_str!` (`docs/sandbox-web-apis.md`) |
 
 ## Layout
 
@@ -63,7 +63,7 @@ Cargo.toml            # server workspace: crates/server + crates/sandbox
 Dockerfile            # the server image (no Bun or npm)
 crates/server/        # the host (binary: singlepage-server); src/inject.js is /__inject.js
 crates/sandbox/       # QuickJS sandbox (rquickjs), used by the server
-  runtime/            #   web-API runtime sources + pinned npm polyfills (package.json)
+  runtime/            #   web-API runtime sources (no npm packages)
   src/js/             #   the runtime bundled into one checked-in script
 cli/Cargo.toml        # separate CLI workspace (own Cargo.lock and target/)
 cli/singlepage/       # the CLI (package singlepage-cli, binary: singlepage)

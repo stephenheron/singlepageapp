@@ -219,37 +219,46 @@ outside-the-site imports.
 QuickJS is a bare engine, so `crates/sandbox/runtime/` adds the web APIs
 packages expect. It's bundled ahead of time into a checked-in script
 (`crates/sandbox/src/js/sandbox-runtime.js`; see [Development](#development)),
-embedded in the server binary and evaluated into every context.
-The APIs come from existing polyfills: core-js (`URL`, `URLSearchParams`,
-`DOMException`), whatwg-fetch (`Headers`/`Request`/`Response`, with small
-patches for a runtime without `Blob`), event-target-shim,
-abortcontroller-polyfill and @ungap/structured-clone. The hand-written parts
-are what has to cross into the host — timers, secure randomness, hashing,
-signatures and `fetch` (`host-bridges.js`, `subtle.lazy.js`, `fetch.js`; the
-calls and how bytes cross are in `docs/host-calls.md`) — `TextEncoder`/`TextDecoder` and
-`atob`/`btoa` over native UTF-8 and base64 (`text.js`, `small.js`), and a
-minimal string-only `FormData`, since the available polyfills need `Blob`.
-Hashing is host-backed because pure-JS hashing in QuickJS is ~250× slower than
-native (SHA-256 of 1 MB: ~500 ms vs 2 ms; PBKDF2 at 100k iterations: ~10 s).
-The runtime is ~100 KB (minified), parsed into each new context: a fresh
-context costs a few milliseconds, and warm calls reuse pooled contexts.
+embedded in the server binary and evaluated into every context. All of it is
+written for the runtime (no npm polyfills); design and measurements are in
+`docs/sandbox-web-apis.md`:
 
-Available:
+- `DOMException` is the engine's own (quickjs-ng).
+- `URL` and `URLSearchParams` are small classes over the `url` crate's WHATWG
+  parser (`url.js`, `src/web_url.rs`).
+- `Event`, `EventTarget`, `AbortController` and `AbortSignal` are written in
+  the runtime (`events.js`, `abort.js`).
+- `fetch`, `Headers`, `Request`, `Response`, `structuredClone` and
+  `crypto.subtle` are compiled the first time site code touches them
+  (`*.lazy.js`), so a context that never uses them doesn't pay for them.
+- Timers, randomness, hashing, signatures, the network, UTF-8 and base64 are
+  host calls (`docs/host-calls.md`). Hashing is host-backed because pure-JS
+  hashing in QuickJS is ~250× slower than native (SHA-256 of 1 MB: ~500 ms vs
+  2 ms; PBKDF2 at 100k iterations: ~10 s).
 
-- `fetch`, `Request`, `Response`, `Headers` — standard shapes: `res.headers.get()`,
-  `res.json()` / `text()` / `arrayBuffer()` / `bytes()`, `clone()`, binary
-  request and response bodies, `redirect: "follow" | "manual" | "error"`,
-  `getSetCookie()`, abort via `signal`. `ctx.fetch` is the same function.
-- `URL`, `URLSearchParams`.
+The runtime is ~38 KB (minified). A new context builds in ~1.2 ms and idles at
+~420 KB; warm calls reuse pooled contexts.
+
+Available, following the web standards:
+
+- `fetch`, `Request`, `Response`, `Headers`: `res.headers.get()`,
+  `res.json()` / `text()` / `arrayBuffer()` / `bytes()`, `clone()`,
+  `Response.json()` / `redirect()` / `error()`, binary request and response
+  bodies, `redirect: "follow" | "manual" | "error"`, `getSetCookie()`, abort
+  via `signal`. Headers iterate sorted by name, with repeated values joined by
+  `", "` except `Set-Cookie`. Invalid header names or values, a body on GET or
+  HEAD, a relative URL or a status outside 200-599 throw. `ctx.fetch` is the
+  same function.
+- `URL` (with `URL.parse` and `URL.canParse`), `URLSearchParams`.
 - `TextEncoder`, `TextDecoder` (UTF-8, streaming), `atob`, `btoa`.
 - `crypto.getRandomValues`, `crypto.randomUUID`, `crypto.subtle`: `digest`;
   HMAC `importKey`/`exportKey`/`generateKey`/`sign`/`verify`; RSASSA-PKCS1-v1_5
   and ECDSA (P-256, P-384) `importKey` (spki, pkcs8, jwk)/`exportKey`
   (spki, pkcs8)/`sign`/`verify`.
 - `setTimeout`/`setInterval` and their `clear*`, `queueMicrotask`,
-  `AbortController`/`AbortSignal` (incl. `timeout()` and `any()`),
-  `EventTarget`, `Event`, `DOMException`, `structuredClone`, `performance.now`,
-  `FormData` (string fields only).
+  `AbortController`/`AbortSignal` (incl. `abort()`, `timeout()` and `any()`),
+  `EventTarget`, `Event`, `DOMException`, `structuredClone` (with
+  `transfer`), `performance.now`, `FormData` (string fields only).
 
 Not provided: streams (`Response.body` is `null`), `Blob`/`File`, `FormData` as a
 request body, and the rest of `crypto.subtle` (ciphers, key derivation,

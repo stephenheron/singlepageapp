@@ -202,13 +202,18 @@ Install packages in the project as usual (`bun add zod`). Pick packages that
 work in a browser or edge runtime: the code runs in a sandbox, not Node. A
 handler may return a `Response` as well as `ctx.json(...)`.
 
-What's available: standard `fetch`/`Request`/`Response`/`Headers`, `URL`,
-`URLSearchParams`, `TextEncoder`/`TextDecoder`, `atob`/`btoa`,
+What's available, following the web standards: `fetch`/`Request`/`Response`/`Headers`
+(including `Response.json()`, `Response.redirect()` and `getSetCookie()`),
+`URL` (with `URL.parse`/`URL.canParse`), `URLSearchParams`,
+`TextEncoder`/`TextDecoder`, `atob`/`btoa`,
 `crypto.randomUUID`/`getRandomValues`/`subtle` (digest, HMAC, and
 RSASSA-PKCS1-v1_5 / ECDSA P-256 and P-384 sign and verify),
-`setTimeout`/`setInterval`, `AbortController`, `structuredClone`, `Buffer`, and
-`node:crypto` hashes, HMAC, random, `KeyObject` and RSA/ECDSA
-`createSign`/`createVerify`. For JWTs use `jose` or `jsonwebtoken`: HS256/384/512,
+`setTimeout`/`setInterval`, `AbortController`/`AbortSignal` (`timeout()`,
+`any()`, `abort()`), `EventTarget`/`Event`, `DOMException`, `structuredClone`,
+`Buffer`, and `node:crypto` hashes, HMAC, random, `KeyObject` and RSA/ECDSA
+`createSign`/`createVerify`. Being standard, they are strict: `fetch` needs an
+absolute URL, invalid header names or values and a body on a GET throw a
+`TypeError`, and iterating `Headers` gives lower-case names in sorted order. For JWTs use `jose` or `jsonwebtoken`: HS256/384/512,
 RS256/384/512, ES256 and ES384 all work, including verifying tokens from an
 identity provider with its PEM key, certificate or JWKS (fetch the JWKS
 yourself and pass it to `createLocalJWKSet`).
