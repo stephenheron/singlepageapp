@@ -25,6 +25,7 @@ mod paths;
 mod pool;
 pub mod ssrf;
 mod text;
+mod web_url;
 mod worker;
 
 use std::time::Duration;

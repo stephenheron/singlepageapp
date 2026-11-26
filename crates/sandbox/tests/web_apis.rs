@@ -1,0 +1,225 @@
+//! The runtime's own web APIs against their standards: URL and
+//! URLSearchParams (the URL Standard, with vectors from the web-platform-tests
+//! `url/resources/urltestdata.json` and `setters_tests.json`), and the
+//! classes that replaced npm polyfills.
+#![allow(clippy::unwrap_used)]
+
+mod common;
+
+use common::*;
+use serde_json::{Value, json};
+
+/// `[input, base, parts]`: `parts` is null for a parse failure, else
+/// `[href, origin, protocol, username, password, host, hostname, port,
+/// pathname, search, hash]` (or just `[href]`).
+const URL_VECTORS: &str = r##"[
+    ["http://example\t.\norg", "http://example.org/foo/bar", ["http://example.org/", "http://example.org", "http:", "", "", "example.org", "example.org", "", "/", "", ""]],
+    ["http://f:21/ b ? d # e ", "http://example.org/foo/bar", ["http://f:21/%20b%20?%20d%20#%20e", "http://f:21", "http:", "", "", "f:21", "f", "21", "/%20b%20", "?%20d%20", "#%20e"]],
+    ["http://f:999999/c", "http://example.org/foo/bar", null],
+    ["http://[1:0::]", "http://example.net/", ["http://[1::]/", "http://[1::]", "http:", "", "", "[1::]", "[1::]", "", "/", "", ""]],
+    ["http://user:pass@foo:21/bar;par?b#c", "http://example.org/foo/bar", ["http://user:pass@foo:21/bar;par?b#c", "http://foo:21", "http:", "user", "pass", "foo:21", "foo", "21", "/bar;par", "?b", "#c"]],
+    ["http://example.com/foo/%2e%2", null, ["http://example.com/foo/%2e%2", "http://example.com", "http:", "", "", "example.com", "example.com", "", "/foo/%2e%2", "", ""]],
+    ["http://example.com////../..", null, ["http://example.com//", "http://example.com", "http:", "", "", "example.com", "example.com", "", "//", "", ""]],
+    ["http://www.google.com/foo?bar=baz# \u00bb", null, ["http://www.google.com/foo?bar=baz#%20%C2%BB", "http://www.google.com", "http:", "", "", "www.google.com", "www.google.com", "", "/foo", "?bar=baz", "#%20%C2%BB"]],
+    ["http://192.0x00A80001", null, ["http://192.168.0.1/", "http://192.168.0.1", "http:", "", "", "192.168.0.1", "192.168.0.1", "", "/", "", ""]],
+    ["http://www/foo%2Ehtml", null, ["http://www/foo%2Ehtml", "http://www", "http:", "", "", "www", "www", "", "/foo%2Ehtml", "", ""]],
+    ["https://fa\u00df.ExAmPlE/", null, ["https://xn--fa-hia.example/", "https://xn--fa-hia.example", "https:", "", "", "xn--fa-hia.example", "xn--fa-hia.example", "", "/", "", ""]],
+    ["http://\uff05\uff14\uff11.com", "http://other.com/", null],
+    ["http://[::127.0.0.1]", "http://example.org/foo/bar", ["http://[::7f00:1]/", "http://[::7f00:1]", "http:", "", "", "[::7f00:1]", "[::7f00:1]", "", "/", "", ""]],
+    ["sc://\u00f1.test/", null, ["sc://%C3%B1.test/", "null", "sc:", "", "", "%C3%B1.test", "%C3%B1.test", "", "/", "", ""]],
+    ["mailto:example.com/", null, ["mailto:example.com/", "null", "mailto:", "", "", "", "", "", "example.com/", "", ""]],
+    ["javascript:/../", null, ["javascript:/", "null", "javascript:", "", "", "", "", "", "/", "", ""]],
+    ["blob:https://example.com:443/", null, ["blob:https://example.com:443/", "https://example.com", "blob:", "", "", "", "", "", "https://example.com:443/", "", ""]],
+    ["http://a:b@c\\", null, ["http://a:b@c/", "http://c", "http:", "a", "b", "c", "c", "", "/", "", ""]],
+    ["http://example.com/foo/../../..", null, ["http://example.com/", "http://example.com", "http:", "", "", "example.com", "example.com", "", "/", "", ""]],
+    ["http://1.2.3.4.5", "http://other.com/", null],
+    ["https://x/\u0000y", null, ["https://x/%00y"]],
+    ["non-special://test:@test/x", null, ["non-special://test@test/x", "null", "non-special:", "test", "", "test", "test", "", "/x", "", ""]],
+    ["http://[www.google.com]/", null, null],
+    ["http://a b/", null, null]
+]"##;
+const SETTER_VECTORS: &str = r##"[
+    ["protocol", "a://example.net", "", "a://example.net"],
+    ["protocol", "a://example.net", "B", "b://example.net"],
+    ["host", "sc://x/", "\u0000", "sc://x/"],
+    ["host", "sc://x/", "#", "sc:///"],
+    ["hostname", "sc://x/", "\t", "sc:///"],
+    ["port", "http://example.net", "8080", "http://example.net:8080/"],
+    ["port", "https://example.net:4433", "443", "https://example.net/"],
+    ["pathname", "mailto:me@example.net", "/foo", "mailto:me@example.net"],
+    ["pathname", "foo:/some/path", "", "foo:/"],
+    ["search", "https://example.net#nav", "lang=fr", "https://example.net/?lang=fr#nav"],
+    ["search", "https://example.net?lang=en-US#nav", "?lang=fr", "https://example.net/?lang=fr#nav"],
+    ["hash", "https://example.net", "main", "https://example.net/#main"],
+    ["hash", "https://example.net?lang=en-US#nav", "#main", "https://example.net/?lang=en-US#main"],
+    ["username", "file:///home/you/index.html", "me", "file:///home/you/index.html"],
+    ["password", "file:///home/me/index.html", "secret", "file:///home/me/index.html"]
+]"##;
+
+async fn run(env: &Env, body: &str) -> Value {
+    env.js("http://unused.test", body).await
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn url_parses_the_wpt_vectors() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        &format!(
+            r#"
+    const KEYS = ["href", "origin", "protocol", "username", "password", "host", "hostname", "port", "pathname", "search", "hash"];
+    const bad = [];
+    for (const [input, base, parts] of {URL_VECTORS}) {{
+      const b = base === null ? undefined : base;
+      let u = null;
+      try {{ u = new URL(input, b); }} catch (e) {{ if (!(e instanceof TypeError)) bad.push([input, "threw " + e]); }}
+      if (URL.canParse(input, b) !== (parts !== null)) bad.push([input, "canParse"]);
+      if ((URL.parse(input, b) === null) !== (parts === null)) bad.push([input, "parse"]);
+      if (parts === null) {{ if (u) bad.push([input, "parsed as " + u.href]); continue; }}
+      if (!u) {{ bad.push([input, "failed"]); continue; }}
+      parts.forEach((want, i) => {{ if (u[KEYS[i]] !== want) bad.push([input, KEYS[i], u[KEYS[i]], want]); }});
+    }}
+    for (const [setter, href, value, want] of {SETTER_VECTORS}) {{
+      const u = new URL(href);
+      u[setter] = value;
+      if (u.href !== want) bad.push([setter, href, value, u.href, want]);
+    }}
+    return bad;"#
+        ),
+    )
+    .await;
+    assert_eq!(v, json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn url_follows_web_idl() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = (f) => { try { return f(); } catch (e) { return e.constructor.name; } };
+    const u = new URL("https://h.test/a?b=1#c");
+    return {
+      noArgs: err(() => new URL()), symbol: err(() => new URL(Symbol())), bareCall: err(() => URL("https://x")),
+      brand: err(() => Object.getOwnPropertyDescriptor(URL.prototype, "href").get.call({})),
+      tag: Object.prototype.toString.call(u), keys: Object.keys(u),
+      enumerable: Object.getOwnPropertyDescriptor(URL.prototype, "pathname").enumerable,
+      string: [String(u), JSON.stringify(u), u.toJSON()],
+      lone: new URL("https://h.test/\ud800").pathname,
+      baseObject: new URL("x", new URL("https://h.test/a/")).href,
+      undefinedBase: new URL("https://h.test", undefined).href,
+      invalidBase: err(() => new URL("x", "nope")),
+      badHref: err(() => { u.href = "nope"; }), afterBadHref: u.href,
+      parse: [URL.parse("https://h.test/x") instanceof URL, URL.parse("nope"), URL.parse("x", "https://h.test/").href],
+      sub: (() => { class Mine extends URL {} const m = new Mine("https://h.test/"); return [m instanceof Mine, m.host]; })(),
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "noArgs": "TypeError", "symbol": "TypeError", "bareCall": "TypeError", "brand": "TypeError",
+            "tag": "[object URL]", "keys": [], "enumerable": true,
+            "string": ["https://h.test/a?b=1#c", r#""https://h.test/a?b=1#c""#, "https://h.test/a?b=1#c"],
+            "lone": "/%EF%BF%BD",
+            "baseObject": "https://h.test/a/x",
+            "undefinedBase": "https://h.test/",
+            "invalidBase": "TypeError",
+            "badHref": "TypeError", "afterBadHref": "https://h.test/a?b=1#c",
+            "parse": [true, null, "https://h.test/x"],
+            "sub": [true, "h.test"],
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn url_search_params_parse_serialize_and_mutate() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = (f) => { try { return f(); } catch (e) { return e.constructor.name; } };
+    const list = (p) => [...p];
+    const p = new URLSearchParams("?a=1&b=2&a=3&c");
+    p.delete("a", "3");
+    const s = new URLSearchParams("z=1&a=2&z=0&b=3");
+    s.sort();
+    const live = new URLSearchParams("a=1&b=2");
+    const seen = [];
+    for (const [k] of live) { seen.push(k); if (k === "a") live.append("c", "3"); }
+    const set = new URLSearchParams("a=1&b=2&a=3&a=4");
+    set.set("a", "x");
+    return {
+      parsed: list(new URLSearchParams("a=b+c&%zz=%e2%82%ac&&=&x&a=%ff")),
+      encoded: new URLSearchParams([["a b", "&=+?#/~!*'()é😀"], ["\ud800", "x"]]).toString(),
+      record: list(new URLSearchParams({ b: "1", a: 2 })),
+      copy: list(new URLSearchParams(new URLSearchParams("x=1&x=2"))),
+      fromMap: list(new URLSearchParams(new Map([["m", "1"]]))),
+      badPair: err(() => new URLSearchParams([["a"]])), notPair: err(() => new URLSearchParams([1])),
+      symbolKey: err(() => new URLSearchParams({ [Symbol()]: "x" })),
+      deleted: list(p), has: [p.has("a"), p.has("a", "3"), p.has("c", ""), p.has("nope")],
+      get: [p.get("a"), p.get("nope"), p.getAll("a")], size: p.size,
+      sorted: s.toString(), seen, set: set.toString(),
+      missing: [err(() => p.append("a")), err(() => p.get())],
+      empty: [new URLSearchParams().toString(), new URLSearchParams("").size, new URLSearchParams(undefined).size, new URLSearchParams(null).toString()],
+      tag: Object.prototype.toString.call(p), iter: URLSearchParams.prototype[Symbol.iterator] === URLSearchParams.prototype.entries,
+      forEach: (() => { const out = []; new URLSearchParams("a=1&b=2").forEach((v, k, o) => out.push(k + v + (o instanceof URLSearchParams))); return out; })(),
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "parsed": [["a", "b c"], ["%zz", "€"], ["", ""], ["x", ""], ["a", "\u{fffd}"]],
+            "encoded": "a+b=%26%3D%2B%3F%23%2F%7E%21*%27%28%29%C3%A9%F0%9F%98%80&%EF%BF%BD=x",
+            "record": [["b", "1"], ["a", "2"]],
+            "copy": [["x", "1"], ["x", "2"]],
+            "fromMap": [["m", "1"]],
+            "badPair": "TypeError", "notPair": "TypeError", "symbolKey": "TypeError",
+            "deleted": [["a", "1"], ["b", "2"], ["c", ""]],
+            "has": [true, false, true, false],
+            "get": ["1", null, ["1"]], "size": 3,
+            "sorted": "a=2&b=3&z=1&z=0",
+            "seen": ["a", "b", "c"],
+            "set": "a=x&b=2",
+            "missing": ["TypeError", "TypeError"],
+            "empty": ["", 0, 0, "null="],
+            "tag": "[object URLSearchParams]", "iter": true,
+            "forEach": ["a1true", "b2true"],
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn url_and_its_search_params_stay_in_step() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const u = new URL("https://h.test/p?a=1#f");
+    const sp = u.searchParams;
+    sp.append("b", "x y");
+    const afterAppend = u.href;
+    u.search = "?c=3";
+    const afterSearch = [...sp];
+    u.href = "https://other.test/?d=4";
+    const afterHref = [...sp];
+    sp.delete("d");
+    const emptied = u.href;
+    u.hash = "";
+    return { afterAppend, afterSearch, afterHref, emptied, same: u.searchParams === sp, final: u.href, pathSet: (() => { u.pathname = "/a b"; return u.search; })() };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "afterAppend": "https://h.test/p?a=1&b=x+y#f",
+            "afterSearch": [["c", "3"]],
+            "afterHref": [["d", "4"]],
+            "emptied": "https://other.test/",
+            "same": true,
+            "final": "https://other.test/",
+            "pathSet": "",
+        })
+    );
+}

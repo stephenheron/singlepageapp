@@ -40,7 +40,7 @@ use super::{
 };
 use crate::crypto::{self, Hash};
 use crate::keys::{self, Curve, KeyKind, Scheme, SigFormat};
-use crate::{Reply, text};
+use crate::{Reply, text, web_url};
 
 pub(crate) struct QuickJs;
 
@@ -341,7 +341,8 @@ impl<'js> QjsSession<'js> {
                 Ok(Value::new_undefined(ctx.clone()))
             },
         )?;
-        install_text_natives(&g, &bytes)
+        install_text_natives(&g, &bytes)?;
+        install_url_natives(&g)
     }
 
     fn eval_script(&self, source: &str, filename: &str) -> rquickjs::Result<Value<'js>> {
@@ -614,6 +615,65 @@ fn install_text_natives<'js>(g: &Object<'js>, bytes: &Bytes<'js>) -> rquickjs::R
         },
     )?;
     Ok(())
+}
+
+/// The URL parser behind the runtime's `URL` and `URLSearchParams` (see
+/// web_url.rs). Internal like the text natives. Strings must be well formed
+/// (the runtime converts to USVString first); anything else is a TypeError.
+///
+/// - `__host_url_parse(input, base?)` -> the 11 component strings, or null
+/// - `__host_url_set(href, setter, value)` -> the 11 component strings, or
+///   null (an invalid `href` value)
+/// - `__host_form_parse(query)` -> `[[name, value], ...]`
+fn install_url_natives<'js>(g: &Object<'js>) -> rquickjs::Result<()> {
+    fn parts<'js>(ctx: &Ctx<'js>, p: Option<web_url::Parts>) -> rquickjs::Result<Value<'js>> {
+        let Some(p) = p else {
+            return Ok(Value::new_null(ctx.clone()));
+        };
+        let out = Array::new(ctx.clone())?;
+        for (i, s) in p.iter().enumerate() {
+            out.set(i, s.as_str())?;
+        }
+        Ok(out.into_value())
+    }
+    set_fn(
+        g,
+        "__host_url_parse",
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let input = arg_str(&ctx, &args, 0, "url")?;
+            let base = match args.0.get(1) {
+                None => None,
+                Some(v) if v.is_undefined() => None,
+                Some(v) => Some(js_string(&ctx, v, "base")?),
+            };
+            parts(&ctx, web_url::parse(&input, base.as_deref()))
+        },
+    )?;
+    set_fn(
+        g,
+        "__host_url_set",
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let href = arg_str(&ctx, &args, 0, "href")?;
+            let setter = arg_str(&ctx, &args, 1, "setter")?;
+            let value = arg_str(&ctx, &args, 2, "value")?;
+            parts(&ctx, web_url::set(&href, &setter, &value))
+        },
+    )?;
+    set_fn(
+        g,
+        "__host_form_parse",
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let query = arg_str(&ctx, &args, 0, "query")?;
+            let out = Array::new(ctx.clone())?;
+            for (i, (k, v)) in web_url::form_parse(&query).iter().enumerate() {
+                let pair = Array::new(ctx.clone())?;
+                pair.set(0, k.as_str())?;
+                pair.set(1, v.as_str())?;
+                out.set(i, pair)?;
+            }
+            Ok(out.into_value())
+        },
+    )
 }
 
 /// `__host_fetch`'s argument: `{ url, method, headers: [[name, value], ...],

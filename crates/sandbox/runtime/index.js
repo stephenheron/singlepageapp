@@ -15,11 +15,8 @@
 // first evaluated (abortcontroller-polyfill needs `self`; whatwg-fetch checks
 // for URLSearchParams and FormData), and ES modules evaluate in import order.
 import "./host-bridges.js"; // self/global/process, timers, crypto -> host
-// core-js for the spec-heavy ones. (Its other polyfills share ~50 KB of
-// internals each, so the small APIs come from lighter packages in small.js.)
 // DOMException is the engine's own.
-import "core-js/actual/url";
-import "core-js/actual/url-search-params";
+import "./url.js"; // URL / URLSearchParams (native parser)
 import "./small.js"; // structuredClone, atob/btoa, queueMicrotask
 import "./text.js"; // TextEncoder / TextDecoder (native UTF-8)
 import "./events.js"; // Event / EventTarget (event-target-shim)
