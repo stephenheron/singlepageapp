@@ -223,3 +223,83 @@ async fn url_and_its_search_params_stay_in_step() {
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn event_target_dispatches_as_the_dom_standard_says() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = (f) => { try { return f(); } catch (e) { return e.name; } };
+    const t = new EventTarget();
+    const log = [];
+    const a = (e) => log.push(["a", e.eventPhase, e.target === t, e.currentTarget === t, this === undefined]);
+    t.addEventListener("x", a);
+    t.addEventListener("x", a); // a duplicate is ignored
+    t.addEventListener("x", function (e) { log.push(["capture", this === t]); }, { capture: true });
+    t.addEventListener("x", { handleEvent(e) { log.push(["object", this !== t]); } });
+    t.addEventListener("x", () => log.push(["once"]), { once: true });
+    t.addEventListener("x", null);
+    const e = new Event("x", { cancelable: true });
+    const first = t.dispatchEvent(e);
+    t.dispatchEvent(new Event("x"));
+    t.removeEventListener("x", a);
+    const after = [];
+    t.addEventListener("y", (e) => { after.push(1); e.stopImmediatePropagation(); });
+    t.addEventListener("y", () => after.push(2));
+    t.dispatchEvent(new Event("y"));
+    t.addEventListener("z", (e) => e.preventDefault());
+    t.addEventListener("z", (e) => { e.preventDefault(); after.push(e.defaultPrevented); }, { passive: true });
+    const canceled = t.dispatchEvent(new Event("z", { cancelable: true }));
+    t.addEventListener("boom", () => { throw new Error("listener failed"); });
+    t.addEventListener("boom", () => after.push("still runs"));
+    t.dispatchEvent(new Event("boom"));
+    const nested = new Event("n");
+    let reentry = null;
+    t.addEventListener("n", () => { reentry = err(() => t.dispatchEvent(nested)); });
+    t.dispatchEvent(nested);
+    const ctl = new AbortController();
+    t.addEventListener("s", () => after.push("signal"), { signal: ctl.signal });
+    ctl.abort();
+    t.dispatchEvent(new Event("s"));
+    class Ping extends Event { constructor() { super("ping"); this.extra = 1; } }
+    let ping = null;
+    t.addEventListener("ping", (e) => { ping = [e instanceof Ping, e.extra, e.type]; });
+    t.dispatchEvent(new Ping());
+    return {
+      log, first, after, canceled, reentry, ping,
+      state: [e.eventPhase, e.currentTarget, e.target === t, e.defaultPrevented, e.composedPath().length],
+      fresh: (() => { const f = new Event("f"); return [f.type, f.bubbles, f.cancelable, f.composed, f.isTrusted, f.target, f.eventPhase, typeof f.timeStamp, f.returnValue]; })(),
+      consts: [Event.NONE, Event.AT_TARGET, Event.prototype.BUBBLING_PHASE],
+      unforgeable: Object.getOwnPropertyDescriptor(new Event("u"), "isTrusted").configurable,
+      errors: [err(() => new Event()), err(() => Event("x")), err(() => t.dispatchEvent({ type: "x" })), err(() => t.addEventListener("x", 5)), err(() => t.addEventListener("x", a, { signal: {} }))],
+      tags: [Object.prototype.toString.call(t), Object.prototype.toString.call(e)],
+      logged: ctx.console !== undefined,
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "log": [["capture", true], ["a", 2, true, true, true], ["object", true], ["once"], ["capture", true], ["a", 2, true, true, true], ["object", true]],
+            "first": true,
+            "after": [1, true, "still runs"],
+            "canceled": false,
+            "reentry": "InvalidStateError",
+            "ping": [true, 1, "ping"],
+            "state": [0, null, true, false, 0],
+            "fresh": ["f", false, false, false, false, null, 0, "number", true],
+            "consts": [0, 2, 3],
+            "unforgeable": false,
+            "errors": ["TypeError", "TypeError", "TypeError", "TypeError", "TypeError"],
+            "tags": ["[object EventTarget]", "[object Event]"],
+            "logged": true,
+        })
+    );
+    let logs = env.host.logs();
+    assert!(
+        logs.iter()
+            .any(|l| l.level == "error" && l.message.contains("listener failed")),
+        "{logs:?}"
+    );
+}
