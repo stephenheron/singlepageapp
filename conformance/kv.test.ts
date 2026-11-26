@@ -46,14 +46,12 @@ describe("CRUD", () => {
     expect(await g.text()).toBe('{ "x": 1,  "y": [true] }'); // stored verbatim, not re-serialised
   });
 
-  test("non-JSON bodies are stored and returned as-is", async () => {
-    // QUIRK: no validation; served back with content-type application/json.
-    await put(s.name, "raw", "not json at all");
-    const g = await kv(s.name, "raw");
-    expect(g.headers.get("content-type")).toBe(JSON_CT);
-    expect(await g.text()).toBe("not json at all");
-    await put(s.name, "empty", "");
-    expect(await (await kv(s.name, "empty")).text()).toBe("");
+  test("non-JSON bodies are rejected with 400", async () => {
+    for (const body of ["not json at all", "", "{", "1 2", "'x'", "NaN"]) {
+      const r = await put(s.name, "raw", body);
+      expect([body, r.status, r.headers.get("content-type"), await r.json()]).toEqual([body, 400, JSON_CT, { error: "value must be JSON" }]);
+    }
+    await expectAbsent(await kv(s.name, "raw"));
   });
 
   test("a missing key is 404 with body null", async () => {
@@ -149,20 +147,23 @@ describe("256 KB value cap", () => {
     expect(JSON.parse(text)).toEqual({ error: "value too large" });
   };
 
+  // A JSON string value of exactly `n` bytes.
+  const jsonText = (n: number) => `"${"a".repeat(n - 2)}"`;
+
   test("exactly 256 KB is accepted", async () => {
-    expect((await put(s.name, "max", "a".repeat(MAX))).status).toBe(200);
+    expect((await put(s.name, "max", jsonText(MAX))).status).toBe(200);
     expect((await (await kv(s.name, "max")).text()).length).toBe(MAX);
   });
 
   test("256 KB + 1 byte is 413", async () => {
-    await tooLarge(await put(s.name, "over", "a".repeat(MAX + 1)));
+    await tooLarge(await put(s.name, "over", jsonText(MAX + 1)));
     await expectAbsent(await kv(s.name, "over"));
   });
 
   test("the cap counts UTF-8 bytes, not characters", async () => {
-    // 87382 × "é" (2 bytes) = 174764 bytes: fine. 131073 × "é" = 262146 bytes: too large.
-    expect((await put(s.name, "utf8-ok", "é".repeat(87382))).status).toBe(200);
-    await tooLarge(await put(s.name, "utf8-over", "é".repeat(MAX / 2 + 1)));
+    // 87382 × "é" (2 bytes) = 174764 bytes: fine. 131072 × "é" + 2 quotes = 262146 bytes: too large.
+    expect((await put(s.name, "utf8-ok", `"${"é".repeat(87382)}"`)).status).toBe(200);
+    await tooLarge(await put(s.name, "utf8-over", `"${"é".repeat(MAX / 2)}"`));
   });
 
   test("a declared Content-Length over the cap is rejected even if the body is small", async () => {
@@ -171,7 +172,7 @@ describe("256 KB value cap", () => {
   });
 
   test("a chunked body over the cap is rejected by its actual size", async () => {
-    const big = "a".repeat(MAX + 10);
+    const big = jsonText(MAX + 10);
     const r = await srv.raw(s.name, "PUT", "/__kv/chunked", {
       headers: { "Transfer-Encoding": "chunked" },
       body: `${big.length.toString(16)}\r\n${big}\r\n0\r\n\r\n`,
@@ -179,10 +180,10 @@ describe("256 KB value cap", () => {
     await tooLarge(r);
     const ok = await srv.raw(s.name, "PUT", "/__kv/chunked-ok", {
       headers: { "Transfer-Encoding": "chunked" },
-      body: `5\r\nhello\r\n0\r\n\r\n`,
+      body: `7\r\n"hello"\r\n0\r\n\r\n`,
     });
     expect(ok.status).toBe(200);
-    expect(await (await kv(s.name, "chunked-ok")).text()).toBe("hello");
+    expect(await (await kv(s.name, "chunked-ok")).text()).toBe('"hello"');
   });
 });
 
@@ -301,18 +302,20 @@ describe("quotas", () => {
 
   test("total bytes (key + value, UTF-8) are capped", async () => {
     const s = await q.createSite("q-bytes");
-    // "k1" + 498 bytes = 500; "k2" + 249 × "é" (498 bytes) = 500 -> exactly 1000.
-    expect((await qput(s.name, "k1", "a".repeat(498))).status).toBe(200);
-    expect((await qput(s.name, "k2", "é".repeat(249))).status).toBe(200);
-    await expectQuota(await qput(s.name, "k3", ""));
+    // A JSON string of `n` bytes.
+    const text = (n: number) => `"${"a".repeat(n - 2)}"`;
+    // "k1" + 498 bytes = 500; "k2" + 248 × "é" in quotes (498 bytes) = 500 -> exactly 1000.
+    expect((await qput(s.name, "k1", text(498))).status).toBe(200);
+    expect((await qput(s.name, "k2", `"${"é".repeat(248)}"`)).status).toBe(200);
+    await expectQuota(await qput(s.name, "k3", "0"));
     // Overwriting with a smaller value frees bytes (k1 -> 490, total 990).
-    expect((await qput(s.name, "k1", "a".repeat(488))).status).toBe(200);
-    expect((await qput(s.name, "k3", "a".repeat(8))).status).toBe(200);
-    await expectQuota(await qput(s.name, "k3", "a".repeat(9))); // an overwrite that grows
+    expect((await qput(s.name, "k1", text(488))).status).toBe(200);
+    expect((await qput(s.name, "k3", text(8))).status).toBe(200);
+    await expectQuota(await qput(s.name, "k3", text(9))); // an overwrite that grows
     // Deleting frees bytes (total 500).
     await q.fetch(s.name, "/__kv/k2", { method: "DELETE" });
-    expect((await qput(s.name, "k3", "a".repeat(508))).status).toBe(200);
-    await expectQuota(await qput(s.name, "k4", "a"));
+    expect((await qput(s.name, "k3", text(508))).status).toBe(200);
+    await expectQuota(await qput(s.name, "k4", "1"));
   });
 
   test("total rows are capped; overwrites at the cap are fine", async () => {

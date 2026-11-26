@@ -104,6 +104,8 @@ pub enum KvError {
     Quota(String),
     /// `invalid kv class: <name>`.
     InvalidClass(String),
+    /// A value that isn't a JSON text.
+    NotJson,
     /// The site directory doesn't exist (the database is never created
     /// outside an existing site).
     NoSite,
@@ -116,6 +118,7 @@ impl fmt::Display for KvError {
         match self {
             KvError::Quota(msg) => f.write_str(msg),
             KvError::InvalidClass(name) => write!(f, "invalid kv class: {name}"),
+            KvError::NotJson => f.write_str("kv value must be JSON"),
             KvError::NoSite => f.write_str("site directory does not exist"),
             KvError::Db(e) => write!(f, "sqlite: {e}"),
             KvError::Io(e) => write!(f, "{e}"),
@@ -268,9 +271,10 @@ impl Storage {
         })
     }
 
-    /// `kvSet`: store `value` under `key` and notify subscribers (unless the key
-    /// is private). `cls: Some(_)` (re)classifies the key; `None` keeps an
-    /// existing key's class (new keys are readwrite). Fails with
+    /// Store `value` (a JSON text, kept byte for byte) under `key` and notify
+    /// subscribers (unless the key is private). `cls: Some(_)` (re)classifies
+    /// the key; `None` keeps an existing key's class (new keys are readwrite).
+    /// Fails with [`KvError::NotJson`] for a value that isn't JSON and with
     /// [`KvError::Quota`] when the write would exceed a site quota; the check
     /// and the write happen under one lock, so concurrent writers can't
     /// overshoot it together.
@@ -281,6 +285,9 @@ impl Storage {
         value: &str,
         cls: Option<KvClass>,
     ) -> Result<(), KvError> {
+        if serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {
+            return Err(KvError::NotJson);
+        }
         self.with(site, |conn| {
             let (proj_bytes, proj_rows) = enforce_quota(conn, &self.inner.quota, key, value)?;
             let tx = conn.transaction()?;
@@ -324,8 +331,7 @@ impl Storage {
         })
     }
 
-    /// `kvRemove`: delete `key` and notify subscribers (unless it was private;
-    /// a delete of an absent key is still announced, as in the TS).
+    /// Delete `key` and notify subscribers, unless it was private or absent.
     pub fn kv_remove(&self, site: &str, key: &str) -> Result<(), KvError> {
         self.with(site, |conn| {
             let was_private = class_of(conn, key)? == KvClass::Private;
@@ -340,7 +346,7 @@ impl Storage {
                 meta_set(&tx, ROWS_COUNTER, &rows.to_string())?;
             }
             tx.commit()?;
-            if !was_private {
+            if vlen.is_some() && !was_private {
                 self.inner.events.kv_changed(site, KvChange::Delete { key });
             }
             Ok(())

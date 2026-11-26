@@ -53,7 +53,8 @@ a per-visitor identity + private store (`user`).
 ## Key/value store — `kv`
 
 A per-site store shared by the browser and your server functions. Values are
-JSON.
+JSON (`kv.set` serialises for you; a raw `PUT /__kv/<key>` whose body isn't
+JSON is refused with 400).
 
 ```js
 await kv.set("count", 1);        // store JSON

@@ -242,7 +242,7 @@ async fn frames_subscriptions_and_teardown() {
         .await;
     assert_eq!(
         next_text(&mut ws).await,
-        r#"{"type":"kv","data":{"key":"room:1","action":"set","value":{"2":[1],"b":1}}}"#
+        r#"{"type":"kv","data":{"key":"room:1","action":"set","value":{"b":1,"2":[1.0]}}}"#
     );
     assert_eq!(
         next_text(&mut ws).await,

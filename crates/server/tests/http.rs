@@ -852,10 +852,18 @@ async fn kv_over_http() {
     let r = s.get(h, "/__kv/a/b%20c").await;
     assert_eq!(r.text(), "{ \"x\": 1 }");
     assert_eq!(r.header("content-type"), Some("application/json"));
-    // A BOM is dropped and invalid UTF-8 replaced, as req.text() does.
-    s.send("PUT", h, "/__kv/t", &[], b"\xEF\xBB\xBFa\xFFb")
+    // A BOM is dropped and invalid UTF-8 replaced.
+    s.send("PUT", h, "/__kv/t", &[], b"\xEF\xBB\xBF\"a\xFFb\"")
         .await;
-    assert_eq!(s.get(h, "/__kv/t").await.text(), "a\u{FFFD}b");
+    assert_eq!(s.get(h, "/__kv/t").await.text(), "\"a\u{FFFD}b\"");
+    // Values must be JSON.
+    for bad in [&b"plain text"[..], b"", b"{", b"1 2"] {
+        let r = s.send("PUT", h, "/__kv/bad", &[], bad).await;
+        assert_eq!(
+            (r.status, r.text().as_str()),
+            (400, r#"{"error":"value must be JSON"}"#)
+        );
+    }
     let r = s.get(h, "/__kv/missing").await;
     assert_eq!((r.status, r.text().as_str()), (404, "null"));
     let r = s.get(h, "/__kv/user:x:k").await;
@@ -872,10 +880,11 @@ async fn kv_over_http() {
     );
     assert_eq!(s.req("HEAD", h, "/__kv", &[]).await.status, 405);
     // Value cap: exactly 256 KB is fine, one more byte is 413.
-    let max = vec![b'a'; 256 * 1024];
+    let mut max = vec![b'a'; 256 * 1024];
+    (max[0], max[256 * 1024 - 1]) = (b'"', b'"');
     assert_eq!(s.send("PUT", h, "/__kv/max", &[], &max).await.status, 200);
     let mut over = max.clone();
-    over.push(b'a');
+    over.insert(1, b'a');
     let r = s.send("PUT", h, "/__kv/over", &[], &over).await;
     assert_eq!(
         (r.status, r.text().as_str()),

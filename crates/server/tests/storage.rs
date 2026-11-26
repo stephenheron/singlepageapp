@@ -266,20 +266,22 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
         Err(KvError::Quota(m)) => m,
         other => panic!("expected a quota error, got {other:?}"),
     };
+    // A JSON string value of `n` bytes.
+    let text = |n: usize| format!("\"{}\"", "a".repeat(n - 2));
     // Same arithmetic as conformance/kv.test.ts "total bytes ... are capped".
-    st.kv_set("q", "k1", &"a".repeat(498), None).expect("k1");
-    st.kv_set("q", "k2", &"é".repeat(249), None).expect("k2");
+    st.kv_set("q", "k1", &text(498), None).expect("k1");
+    st.kv_set("q", "k2", &format!("\"{}\"", "é".repeat(248)), None)
+        .expect("k2");
     assert_eq!(
-        quota(st.kv_set("q", "k3", "", None)),
+        quota(st.kv_set("q", "k3", "0", None)),
         "site storage limit exceeded (1000 bytes)"
     );
-    st.kv_set("q", "k1", &"a".repeat(488), None)
-        .expect("shrink");
-    st.kv_set("q", "k3", &"a".repeat(8), None).expect("k3");
-    quota(st.kv_set("q", "k3", &"a".repeat(9), None));
+    st.kv_set("q", "k1", &text(488), None).expect("shrink");
+    st.kv_set("q", "k3", &text(8), None).expect("k3");
+    quota(st.kv_set("q", "k3", &text(9), None));
     st.kv_remove("q", "k2").expect("rm");
-    st.kv_set("q", "k3", &"a".repeat(508), None).expect("grow");
-    quota(st.kv_set("q", "k4", "a", None));
+    st.kv_set("q", "k3", &text(508), None).expect("grow");
+    quota(st.kv_set("q", "k4", "1", None));
     // Removing a missing key changes nothing.
     st.kv_remove("q", "nope").expect("rm missing");
     let db = dir.path().join("q/data/db.sqlite");
@@ -336,6 +338,9 @@ fn classes_events_and_visibility() {
     assert_eq!(st.kv_get("c", "ghost").expect("get"), None);
     st.kv_remove("c", "plain").expect("rm private");
     st.kv_remove("c", "ghost").expect("rm absent");
+    st.kv_set("c", "temp", "1", None).expect("set");
+    st.kv_remove("c", "temp").expect("rm");
+    // Neither the private key's removal nor the absent one is announced.
     assert_eq!(
         rec.take(),
         [
@@ -344,9 +349,17 @@ fn classes_events_and_visibility() {
             "c set user:u:k=1",
             "c set USER:u:k=1",
             "c set config=2",
-            "c delete ghost",
+            "c set temp=1",
+            "c delete temp",
         ]
     );
+    // Values must be JSON; the stored text is kept byte for byte.
+    for bad in ["", "plain", "{", "1 2", "'x'", "NaN"] {
+        assert!(matches!(st.kv_set("c", "j", bad, None), Err(KvError::NotJson)), "{bad:?}");
+    }
+    st.kv_set("c", "j", " {\"b\": 1.50} ", None).expect("json");
+    assert_eq!(st.kv_get("c", "j").expect("get").as_deref(), Some(" {\"b\": 1.50} "));
+    st.kv_remove("c", "j").expect("rm");
     // NOT LIKE is case-insensitive, so USER:* is unlisted too (as in the TS).
     assert_eq!(st.kv_visible_keys("c").expect("keys"), ["config"]);
     assert_eq!(
@@ -398,7 +411,7 @@ fn close_db_lets_a_recreated_site_start_fresh() {
     let dir = tempfile::tempdir().expect("tempdir");
     site(dir.path(), "p");
     let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
-    st.kv_set("p", "k", "old", None).expect("set");
+    st.kv_set("p", "k", "\"old\"", None).expect("set");
     st.close_db("p");
     std::fs::remove_dir_all(dir.path().join("p")).expect("rm");
     assert!(matches!(st.kv_get("p", "k"), Err(KvError::NoSite)));

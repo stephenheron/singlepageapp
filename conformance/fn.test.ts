@@ -503,13 +503,15 @@ describe("ctx", () => {
     expect(await (await srv.fetch(t.name, "/__kv/undef")).text()).toBe("null");
   });
 
-  test("ctx.kv reads a client-written non-JSON value -> 500", async () => {
-    // QUIRK: ctx.kv.get JSON.parses the stored text, so a raw client value throws.
-    const t = await srv.createSite("fn-kv-raw");
-    await srv.fetch(t.name, "/__kv/raw", { method: "PUT", body: "not json" });
-    await srv.upload(t.name, t.deployKey, "server/get.js", `export default (req, ctx) => ctx.kv.get("raw");`);
-    const r = await srv.fn(t.name, "/get");
+  test("ctx.kv reads what a client wrote, and refuses values JSON can't hold", async () => {
+    const t = await srv.createSite("fn-kv-client");
+    await srv.fetch(t.name, "/__kv/doc", { method: "PUT", body: '{"from":"client"}' });
+    await srv.upload(t.name, t.deployKey, "server/get.js", `export default (req, ctx) => ctx.kv.get("doc");`);
+    expect(await (await srv.fn(t.name, "/get")).json()).toEqual({ from: "client" });
+    await srv.upload(t.name, t.deployKey, "server/fnval.js", `export default (req, ctx) => ctx.kv.set("f", () => 1);`);
+    const r = await srv.fn(t.name, "/fnval");
     expect(r.status).toBe(500);
+    expect(await r.json()).toEqual({ error: "kv value must be JSON" });
   });
 });
 

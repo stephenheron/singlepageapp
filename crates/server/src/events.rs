@@ -43,7 +43,6 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::js;
 
 /// A committed KV write that clients may see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -188,9 +187,8 @@ pub fn kv_frame(change: KvChange<'_>) -> String {
     .unwrap_or_default();
     match change {
         KvChange::Set { value, .. } => {
-            let v = js::reserialize_json(value)
-                .unwrap_or_else(|| serde_json::to_string(value).unwrap_or_default());
-            format!(r#"{{"type":"kv","data":{{"key":{key},"action":"set","value":{v}}}}}"#)
+            // Stored values are always JSON (checked on write) and go out as stored.
+            format!(r#"{{"type":"kv","data":{{"key":{key},"action":"set","value":{value}}}}}"#)
         }
         KvChange::Delete { .. } => {
             format!(r#"{{"type":"kv","data":{{"key":{key},"action":"delete"}}}}"#)
@@ -584,19 +582,13 @@ mod tests {
             }),
             r#"{"type":"kv","data":{"key":"shape:a","action":"set","value":{"n":1}}}"#
         );
+        // The stored JSON text goes out unchanged.
         assert_eq!(
             kv_frame(KvChange::Set {
                 key: "k",
-                value: "plain text"
+                value: r#"{"b":1.50,"a":[]}"#
             }),
-            r#"{"type":"kv","data":{"key":"k","action":"set","value":"plain text"}}"#
-        );
-        assert_eq!(
-            kv_frame(KvChange::Set {
-                key: "k",
-                value: " 1.50 "
-            }),
-            r#"{"type":"kv","data":{"key":"k","action":"set","value":1.5}}"#
+            r#"{"type":"kv","data":{"key":"k","action":"set","value":{"b":1.50,"a":[]}}}"#
         );
         assert_eq!(
             kv_frame(KvChange::Delete { key: "a\"b" }),

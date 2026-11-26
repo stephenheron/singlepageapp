@@ -234,6 +234,7 @@ pub async fn handle_kv(
                     StatusCode::INSUFFICIENT_STORAGE,
                     r#"{"error":"storage quota exceeded"}"#.to_owned(),
                 ),
+                Err(KvError::NotJson) => http::error(StatusCode::BAD_REQUEST, "value must be JSON"),
                 Err(e) => storage_error(&e),
             }
         }

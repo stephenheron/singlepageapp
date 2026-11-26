@@ -118,9 +118,18 @@ describe("kv frames", () => {
     await del(s.name, "shape:a");
     const d = await ws.next((f) => f.type === "kv");
     expect((d as any).raw).toBe('{"type":"kv","data":{"key":"shape:a","action":"delete"}}');
-    // A non-JSON value is delivered as the raw string.
-    await put(s.name, "shape:raw", "plain text");
-    expect((await ws.next((f) => f.type === "kv")).data).toEqual({ key: "shape:raw", action: "set", value: "plain text" });
+    // The stored JSON text is sent as written, not re-serialised.
+    await put(s.name, "shape:b", ' {"b": 1.50, "a": [] } ');
+    expect((await ws.next((f) => f.type === "kv") as any).raw).toBe('{"type":"kv","data":{"key":"shape:b","action":"set","value": {"b": 1.50, "a": [] } }}');
+    ws.close();
+  });
+
+  test("deleting an absent key broadcasts nothing", async () => {
+    const ws = await srv.events(s.name);
+    await ws.subscribe(["*"]);
+    await del(s.name, "never-set");
+    await srv.fn(s.name, "/write?op=remove&k=never-set-either");
+    expect((await ws.sync()).filter((f) => f.type === "kv")).toEqual([]);
     ws.close();
   });
 

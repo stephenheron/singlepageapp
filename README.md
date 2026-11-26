@@ -308,7 +308,13 @@ ctx.kv.setClass("count", "private");                  // reclassify in place
 
 A plain `set` with no class preserves an existing key's class; new keys default
 to `readwrite`. Client writes over `/__kv` never set a class. (Implemented in
-`kv.ts`; the `class` column is migrated into existing databases on open.)
+`kv.rs`; the `class` column is migrated into existing databases on open.)
+
+Values are JSON. The body of a `PUT /__kv/<key>` (or `/__me/kv/<key>`) must
+be a JSON text, else it is a 400 `{"error":"value must be JSON"}`; values over
+256 KB are a 413 and writes over a site quota a 507. The text is stored as
+sent and returned unchanged, both by `GET` and in the `value` of `kv` event
+frames. Deleting a key that doesn't exist succeeds but announces nothing.
 
 ### Secrets (`.env` → `ctx.env`)
 
