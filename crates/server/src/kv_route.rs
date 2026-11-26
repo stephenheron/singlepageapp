@@ -14,7 +14,7 @@ use http_body_util::BodyExt;
 
 use crate::config::MAX_KV_VALUE_BYTES;
 use crate::http::{self, Res};
-use crate::storage::{KvClass, StorageError};
+use crate::storage::{ClientWrite, KvClass, StorageError};
 use crate::state::AppState;
 use crate::static_files::decode_text;
 
@@ -202,6 +202,8 @@ pub async fn handle_kv(
         return absent();
     }
 
+    // Checked up front so a refused write is answered before its body is
+    // read; writes check again inside their own transaction.
     let class = {
         let (storage, site, key) = (storage.clone(), site.clone(), key.clone());
         match blocking(move || storage.kv_class(&site, &key)).await {
@@ -229,8 +231,12 @@ pub async fn handle_kv(
                 Ok(v) => v,
                 Err(res) => return *res,
             };
-            match blocking(move || storage.kv_set(&site, &key, &value, None)).await {
-                Ok(()) => ok(),
+            // The class may have changed while the body arrived: the write
+            // checks it again, atomically.
+            match blocking(move || storage.kv_client_set(&site, &key, &value)).await {
+                Ok(ClientWrite::Done) => ok(),
+                Ok(ClientWrite::ReadOnly) => read_only(),
+                Ok(ClientWrite::Private) => absent(),
                 Err(StorageError::Quota(_)) => http::json(
                     StatusCode::INSUFFICIENT_STORAGE,
                     r#"{"error":"storage quota exceeded"}"#.to_owned(),
@@ -243,8 +249,10 @@ pub async fn handle_kv(
             if class == KvClass::Readonly {
                 return read_only();
             }
-            match blocking(move || storage.kv_remove(&site, &key)).await {
-                Ok(()) => ok(),
+            match blocking(move || storage.kv_client_remove(&site, &key)).await {
+                Ok(ClientWrite::Done) => ok(),
+                Ok(ClientWrite::ReadOnly) => read_only(),
+                Ok(ClientWrite::Private) => absent(),
                 Err(e) => storage_error(&e),
             }
         }

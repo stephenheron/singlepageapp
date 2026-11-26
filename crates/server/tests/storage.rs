@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex};
 use rusqlite::Connection;
 use singlepage_server::config::KvQuota;
 use singlepage_server::events::{KvChange, LogEntry, StorageEvents};
-use singlepage_server::storage::{KvClass, Storage, StorageError};
+use singlepage_server::storage::{ClientWrite, KvClass, Storage, StorageError};
 
 const DEFAULT_QUOTA: KvQuota = KvQuota {
     bytes: 5 * 1024 * 1024,
@@ -399,6 +399,35 @@ fn classes_events_and_visibility() {
         st.kv_keys("c").expect("keys"),
         ["USER:u:k", "config", "secret", "user:u:k"]
     );
+}
+
+#[test]
+fn client_writes_respect_the_class_at_write_time() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    site(dir.path(), "c");
+    let (st, rec) = storage(dir.path(), DEFAULT_QUOTA);
+
+    // Absent and readwrite keys: written, removed and announced.
+    assert_eq!(st.kv_client_set("c", "open", "1").expect("set"), ClientWrite::Done);
+    assert_eq!(st.kv_client_remove("c", "open").expect("rm"), ClientWrite::Done);
+    assert_eq!(st.kv_client_remove("c", "gone").expect("rm"), ClientWrite::Done);
+    assert_eq!(rec.take(), ["c set open=1", "c delete open"]);
+
+    // A key the backend classified after the client's check (e.g. while the
+    // request body was arriving) is refused and left unchanged.
+    st.kv_set("c", "ro", "\"backend\"", Some(KvClass::Readonly)).expect("set");
+    st.kv_set("c", "pv", "\"secret\"", Some(KvClass::Private)).expect("set");
+    rec.take();
+    assert_eq!(st.kv_client_set("c", "ro", "2").expect("set"), ClientWrite::ReadOnly);
+    assert_eq!(st.kv_client_set("c", "pv", "2").expect("set"), ClientWrite::Private);
+    assert_eq!(st.kv_client_remove("c", "ro").expect("rm"), ClientWrite::ReadOnly);
+    assert_eq!(st.kv_client_remove("c", "pv").expect("rm"), ClientWrite::Private);
+    assert_eq!(st.kv_get("c", "ro").expect("get").as_deref(), Some("\"backend\""));
+    assert_eq!(st.kv_get("c", "pv").expect("get").as_deref(), Some("\"secret\""));
+    assert!(rec.take().is_empty());
+
+    // Validation and quotas still apply to client writes.
+    assert!(matches!(st.kv_client_set("c", "k", "not json"), Err(StorageError::NotJson)));
 }
 
 #[test]

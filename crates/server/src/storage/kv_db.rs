@@ -95,6 +95,29 @@ impl KvClass {
     }
 }
 
+/// The outcome of a client write ([`Storage::kv_client_set`],
+/// [`Storage::kv_client_remove`]) that didn't fail outright.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClientWrite {
+    /// Written (or, for a delete, removed or already absent).
+    Done,
+    /// Refused: the key is readonly.
+    ReadOnly,
+    /// Refused: the key is private, which clients must see as absent.
+    Private,
+}
+
+impl ClientWrite {
+    /// The refusal for a key with this existing class, if any.
+    fn denied(existing: Option<KvClass>) -> Option<ClientWrite> {
+        match existing? {
+            KvClass::Readwrite => None,
+            KvClass::Readonly => Some(ClientWrite::ReadOnly),
+            KvClass::Private => Some(ClientWrite::Private),
+        }
+    }
+}
+
 impl ToSql for KvClass {
     fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
         Ok(ToSqlOutput::from(self.as_str()))
@@ -143,17 +166,47 @@ impl Storage {
         value: &str,
         cls: Option<KvClass>,
     ) -> Result<(), StorageError> {
+        self.write(site, key, value, cls, false).map(drop)
+    }
+
+    /// A client's write (`PUT /__kv/<key>`): [`Storage::kv_set`] keeping the
+    /// key's class, but only if the key is absent or readwrite. The class is
+    /// checked in the write's transaction, so a key the backend makes readonly
+    /// or private while the request body is still arriving is not overwritten.
+    pub fn kv_client_set(
+        &self,
+        site: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<ClientWrite, StorageError> {
+        self.write(site, key, value, None, true)
+    }
+
+    /// The write behind [`Storage::kv_set`] and [`Storage::kv_client_set`].
+    /// `client`: refuse (leaving the store unchanged) if the existing key
+    /// isn't readwrite.
+    fn write(
+        &self,
+        site: &str,
+        key: &str,
+        value: &str,
+        cls: Option<KvClass>,
+        client: bool,
+    ) -> Result<ClientWrite, StorageError> {
         if serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {
             return Err(StorageError::NotJson);
         }
         let quota = &self.inner.quota;
         self.with_kv_db(site, |conn| {
             let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let is_new = tx
-                .prepare_cached("SELECT 1 FROM kv WHERE key = ?")?
-                .query_row([key], |_| Ok(()))
-                .optional()?
-                .is_none();
+            let existing: Option<KvClass> = tx
+                .prepare_cached("SELECT class FROM kv WHERE key = ?")?
+                .query_row([key], |r| r.get(0))
+                .optional()?;
+            if client && let Some(denied) = ClientWrite::denied(existing) {
+                return Ok(denied);
+            }
+            let is_new = existing.is_none();
             if is_new {
                 check_user_keys(&tx, quota, key)?;
             }
@@ -185,7 +238,7 @@ impl Storage {
                     .events
                     .kv_changed(site, KvChange::Set { key, value });
             }
-            Ok(())
+            Ok(ClientWrite::Done)
         })
     }
 
@@ -200,15 +253,37 @@ impl Storage {
 
     /// Delete `key` and notify subscribers, unless it was private or absent.
     pub fn kv_remove(&self, site: &str, key: &str) -> Result<(), StorageError> {
+        self.remove(site, key, false).map(drop)
+    }
+
+    /// A client's delete (`DELETE /__kv/<key>`): [`Storage::kv_remove`], but
+    /// only if the key is absent or readwrite, checked atomically with the
+    /// delete.
+    pub fn kv_client_remove(&self, site: &str, key: &str) -> Result<ClientWrite, StorageError> {
+        self.remove(site, key, true)
+    }
+
+    fn remove(&self, site: &str, key: &str, client: bool) -> Result<ClientWrite, StorageError> {
         self.with_kv_db(site, |conn| {
-            let removed: Option<KvClass> = conn
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            if client {
+                let existing: Option<KvClass> = tx
+                    .prepare_cached("SELECT class FROM kv WHERE key = ?")?
+                    .query_row([key], |r| r.get(0))
+                    .optional()?;
+                if let Some(denied) = ClientWrite::denied(existing) {
+                    return Ok(denied);
+                }
+            }
+            let removed: Option<KvClass> = tx
                 .prepare_cached("DELETE FROM kv WHERE key = ? RETURNING class")?
                 .query_row([key], |r| r.get(0))
                 .optional()?;
+            tx.commit()?;
             if removed.is_some_and(|c| c != KvClass::Private) {
                 self.inner.events.kv_changed(site, KvChange::Delete { key });
             }
-            Ok(())
+            Ok(ClientWrite::Done)
         })
     }
 
