@@ -16,7 +16,6 @@ files:
     | .singlepage.credentials.json
   .singlepage.credentials.json:
     | {
-    |   "adminToken": "env-admin",
     |   "deployKey": "new-key",
     |   "nested": {
     |     "b": 1,

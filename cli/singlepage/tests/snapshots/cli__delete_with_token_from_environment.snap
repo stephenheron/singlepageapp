@@ -1,0 +1,24 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage delete
+stdin: "gsite\n"
+exit: 0
+stdout:
+  | This permanently deletes "gsite" on http://localhost:PORT: deployed files, KV data, logs, cron schedules and custom domains. Local files are untouched.
+  | ✓ Deleted site "gsite".
+  |   Run `singlepage init` to create a fresh site from this directory.
+stderr:
+  | Type the site name to confirm: 
+  | <no trailing newline>
+requests:
+  DELETE /api/sites/gsite
+    authorization: Bearer admin-tok
+files:
+  .gitignore:
+    | .singlepage.credentials.json
+  .singlepage.credentials.json:
+    | {}
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"gsite"}

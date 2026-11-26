@@ -168,12 +168,12 @@ pub async fn rotate_key() -> anyhow::Result<()> {
     let cfg = load_config()?;
     let mut creds = load_creds()?;
     let admin = require_admin(&creds, "rotating the deploy key")?;
-    let api = Api::new(&cfg.endpoint, Token::Admin, admin.clone());
+    let api = Api::new(&cfg.endpoint, Token::Admin, admin);
     let res = api
         .call(Method::POST, &[&cfg.site, "deploy-key"], Body::None)
         .await?;
     let rotated: RotatedKey = res.json()?;
-    creds.admin_token = Some(admin);
+    // Only the deploy key is saved; an admin token from the environment stays there.
     creds.deploy_key = Some(rotated.deploy_key);
     save_creds(&creds)?;
     println!("✓ Rotated the deploy key for \"{}\".", cfg.site);
@@ -195,7 +195,7 @@ pub async fn delete() -> anyhow::Result<()> {
     if prompt("Type the site name to confirm:").as_deref() != Some(cfg.site.as_str()) {
         bail!("confirmation didn't match; nothing was deleted");
     }
-    let api = Api::new(&cfg.endpoint, Token::Admin, admin.clone());
+    let api = Api::new(&cfg.endpoint, Token::Admin, admin);
     let res = api.call(Method::DELETE, &[&cfg.site], Body::None).await?;
     if res.status == StatusCode::NOT_FOUND {
         bail!(
@@ -204,10 +204,10 @@ pub async fn delete() -> anyhow::Result<()> {
         );
     }
     res.check()?;
-    // The site's deploy key died with it.
-    creds.deploy_key = None;
-    creds.admin_token = Some(admin);
-    save_creds(&creds)?;
+    // The site's deploy key died with it. Nothing else is changed.
+    if creds.deploy_key.take().is_some() {
+        save_creds(&creds)?;
+    }
     println!("✓ Deleted site \"{}\".", cfg.site);
     println!("  Run `singlepage init` to create a fresh site from this directory.");
     Ok(())

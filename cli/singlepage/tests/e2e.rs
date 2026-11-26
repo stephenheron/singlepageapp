@@ -262,6 +262,12 @@ fn rotate_key_replaces_the_deploy_key() {
     let r = p.run(&["rotate-key"], "", &[("SINGLEPAGE_APP_TOKEN", "nope")]);
     assert_eq!(r.code, Some(1));
     assert!(r.stderr.starts_with("error: unauthorized"), "{r:?}");
+    // The right one from the environment: used, and not written to the file.
+    let r = p.run(&["rotate-key"], "", &[("SINGLEPAGE_APP_TOKEN", ADMIN)]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let creds = p.creds();
+    assert!(creds.get("adminToken").is_none(), "{creds}");
+    assert!(creds["deployKey"].is_string(), "{creds}");
 }
 
 #[test]

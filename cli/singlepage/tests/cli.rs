@@ -541,6 +541,22 @@ fn rotate_key() {
     );
 }
 
+/// An admin token from the environment is used, not saved.
+#[test]
+fn rotate_key_without_a_credentials_file() {
+    snap!(
+        cli(&["rotate-key"])
+            .admin()
+            .config("s")
+            .route(Route::new(
+                "POST",
+                "/api/sites/s/deploy-key",
+                200,
+                json!({ "name": "s", "deployKey": "new-key" })
+            ))
+    );
+}
+
 #[test]
 fn rotate_key_no_token() {
     snap!(cli(&["rotate-key"]).config("s"));
@@ -563,6 +579,24 @@ fn delete_confirmed() {
         200,
         json!({ "ok": true, "name": "gsite", "deleted": true })
     )));
+}
+
+/// An admin token from the environment is used, not saved.
+#[test]
+fn delete_with_token_from_environment() {
+    snap!(
+        cli(&["delete"])
+            .admin()
+            .config("gsite")
+            .file(".singlepage.credentials.json", r#"{"deployKey":"k"}"#)
+            .stdin("gsite\n")
+            .route(Route::new(
+                "DELETE",
+                "/api/sites/gsite",
+                200,
+                json!({ "ok": true, "name": "gsite", "deleted": true })
+            ))
+    );
 }
 
 #[test]
