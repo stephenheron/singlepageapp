@@ -1,9 +1,10 @@
-// structuredClone (@ungap/structured-clone), atob/btoa and queueMicrotask.
+// structuredClone, atob/btoa and queueMicrotask.
 // atob/btoa are native (__host_atob / __host_btoa): the `base-64` package's
 // string-building loops are slow in QuickJS. They accept what the HTML
 // standard's forgiving-base64 decode accepts and throw its
 // InvalidCharacterError DOMException otherwise.
-import structuredClone from "@ungap/structured-clone";
+import CLONE_SOURCE from "./structured-clone.lazy.js"; // as text (see regen.rs)
+import { needArgs } from "./webidl.js";
 
 const g = globalThis;
 const nativeAtob = g.__host_atob;
@@ -25,7 +26,17 @@ const atob = (input) => {
   return out;
 };
 
-if (typeof g.structuredClone === "undefined") g.structuredClone = (value) => structuredClone(value);
+// structuredClone is compiled on first use (structured-clone.lazy.js).
+const indirectEval = eval;
+let clone;
+function structuredClone(value, options = undefined) {
+  needArgs(arguments.length, 1, "structuredClone");
+  if (options !== undefined && options !== null && typeof options !== "object") throw new TypeError("structuredClone: options must be an object");
+  const transfer = options && options.transfer !== undefined ? [...options.transfer] : [];
+  return (clone ??= indirectEval(CLONE_SOURCE)())(value, transfer);
+}
+
+if (typeof g.structuredClone === "undefined") g.structuredClone = structuredClone;
 if (typeof g.btoa === "undefined") g.btoa = btoa;
 if (typeof g.atob === "undefined") g.atob = atob;
 // The whole of the `queue-microtask` package, minus the dependency.

@@ -356,3 +356,83 @@ async fn abort_signals_follow_the_dom_standard() {
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn structured_clone_follows_the_html_standard() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const err = (f) => { try { f(); return "no error"; } catch (e) { return [e.name, e instanceof DOMException]; } };
+    const shared = { n: 1 };
+    const buf = new ArrayBuffer(8);
+    const src = {
+      prims: [undefined, null, true, 1.5, -0, NaN, 10n, "s"],
+      wrappers: [new Boolean(false), new Number(2), new String("w"), Object(3n)],
+      date: new Date(5), re: /a+/gi, holes: [1, , 3], extra: Object.assign([1], { k: "v" }),
+      map: new Map([[shared, shared]]), set: new Set([shared]), a: shared, b: shared,
+      views: [new Uint8Array(buf, 1, 2), new DataView(buf, 4), new Float64Array([1.5])],
+      err: new RangeError("bad"), dom: new DOMException("gone", "AbortError"),
+      inst: new (class Point { constructor() { this.x = 1; } })(),
+    };
+    src.self = src;
+    Object.defineProperty(src, "hidden", { value: 1, enumerable: false });
+    const c = structuredClone(src);
+    const t = new ArrayBuffer(4);
+    new Uint8Array(t)[0] = 9;
+    const moved = structuredClone({ t }, { transfer: [t] });
+    const kept = new ArrayBuffer(2);
+    const failedTransfer = err(() => structuredClone({ kept, f() {} }, { transfer: [kept] }));
+    return {
+      prims: c.prims.map((x) => (typeof x === "bigint" ? x.toString() + "n" : Object.is(x, -0) ? "-0" : Number.isNaN(x) ? "NaN" : x)),
+      wrappers: c.wrappers.map((w) => [typeof w, String(w.valueOf())]),
+      date: [c.date instanceof Date, c.date.getTime(), c.date !== src.date],
+      re: [c.re.source, c.re.flags, c.re !== src.re],
+      holes: [c.holes.length, 1 in c.holes, c.extra.k],
+      identity: [c.self === c, c.a === c.b, c.a !== shared, c.map.keys().next().value === c.a, c.set.has(c.a)],
+      views: [c.views[0].buffer === c.views[1].buffer, c.views[0].byteOffset, c.views[0].length, c.views[1].byteOffset, c.views[2][0], c.views[0].buffer !== buf],
+      err: [c.err instanceof RangeError, c.err.message, c.err !== src.err],
+      dom: [c.dom instanceof DOMException, c.dom.name, c.dom.message],
+      inst: [Object.getPrototypeOf(c.inst) === Object.prototype, c.inst.x],
+      hidden: "hidden" in c,
+      subclass: (() => { class Bytes extends Uint8Array {} const b = structuredClone(new Bytes([7])); return [b instanceof Uint8Array, b instanceof Bytes, b[0]]; })(),
+      transfer: [t.byteLength, t.detached, moved.t.byteLength, new Uint8Array(moved.t)[0]],
+      failedTransfer, keptAfterFailure: kept.detached,
+      errors: {
+        fn: err(() => structuredClone(() => 1)), sym: err(() => structuredClone(Symbol())),
+        weak: err(() => structuredClone(new WeakMap())), promise: err(() => structuredClone(Promise.resolve())),
+        url: err(() => structuredClone(new URL("https://h.test"))), nested: err(() => structuredClone({ deep: [{ f: Math.max }] })),
+        twice: err(() => structuredClone(null, { transfer: [t, t] })), notBuffer: err(() => structuredClone(null, { transfer: [new Uint8Array(1)] })),
+        none: (() => { try { structuredClone(); } catch (e) { return e.name; } })(),
+      },
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "prims": [null, null, true, 1.5, "-0", "NaN", "10n", "s"],
+            "wrappers": [["object", "false"], ["object", "2"], ["object", "w"], ["object", "3"]],
+            "date": [true, 5, true],
+            "re": ["a+", "gi", true],
+            "holes": [3, false, "v"],
+            "identity": [true, true, true, true, true],
+            "views": [true, 1, 2, 4, 1.5, true],
+            "err": [true, "bad", true],
+            "dom": [true, "AbortError", "gone"],
+            "inst": [true, 1],
+            "hidden": false,
+            "subclass": [true, false, 7],
+            "transfer": [0, true, 4, 9],
+            "failedTransfer": ["DataCloneError", true],
+            "keptAfterFailure": false,
+            "errors": {
+                "fn": ["DataCloneError", true], "sym": ["DataCloneError", true],
+                "weak": ["DataCloneError", true], "promise": ["DataCloneError", true],
+                "url": ["DataCloneError", true], "nested": ["DataCloneError", true],
+                "twice": ["DataCloneError", true], "notBuffer": ["DataCloneError", true],
+                "none": "TypeError",
+            },
+        })
+    );
+}
