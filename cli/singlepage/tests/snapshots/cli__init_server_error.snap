@@ -5,11 +5,9 @@ expression: transcript
 $ singlepage init
 stdin: "http://localhost:PORT\n"
 exit: 1
-stdout:
-  | Single Page API endpoint [http://localhost]: 
-  | <no trailing newline>
+stdout: (empty)
 stderr:
-  | Server error 409: site exists
+  | Single Page API endpoint [http://localhost:3000]: error: server error 409: site exists
 requests:
   POST /api/sites
     authorization: Bearer admin-tok

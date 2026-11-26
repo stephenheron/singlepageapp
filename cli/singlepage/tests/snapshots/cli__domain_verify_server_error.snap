@@ -6,7 +6,7 @@ $ singlepage domain verify x.example.com
 exit: 1
 stdout: (empty)
 stderr:
-  | ✗ Server error 502
+  | error: server error 502: bad gateway
 requests:
   POST /api/sites/ds/domains/x.example.com/verify
     authorization: Bearer admin-tok

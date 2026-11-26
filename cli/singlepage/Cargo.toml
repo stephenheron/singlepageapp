@@ -1,7 +1,7 @@
 [package]
 name = "singlepage-cli"
 version = "0.1.0"
-description = "The `singlepage` CLI (Rust port of src/cli.ts)"
+description = "The `singlepage` CLI"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
@@ -23,14 +23,18 @@ singlepage-bundler = { path = "../bundler" }
 # sandbox must not get); env proxies are configured explicitly in http.rs.
 reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
-# Reads/writes the JSON files through an order-preserving JS-style value (js.rs);
-# serde_json does the parsing. float_roundtrip as in the server crate.
-serde = "1.0.229"
+# The project's JSON files and the API's request / response bodies.
+serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }
-# The site URL's hostname for the DNS instructions (WHATWG parser, like `new URL`).
+# Endpoint validation and API URL building.
 url = "2.5.9"
 # `watch`: FSEvents on macOS, inotify on Linux. 8.x: 9.x needs Rust 1.91.
 notify = "8.2.2"
+# Argument parsing, help and usage errors.
+clap = { version = "4.6.10", features = ["derive"] }
+anyhow = "1.0.105"
+# Checks `.env` before syncing it; the server parses it with the same crate.
+dotenvy = "0.15.7"
 
 [dev-dependencies]
 insta = "1.49.0"

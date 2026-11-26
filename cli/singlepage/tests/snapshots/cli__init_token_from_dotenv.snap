@@ -6,15 +6,18 @@ $ singlepage init
 stdin: "  http://localhost:PORT  \r\n"
 exit: 0
 stdout:
-  | Single Page API endpoint [http://localhost]: 
-  | ✓ Created site "golden-dotenv"
-  |   URL:         http://golden-dotenv.localhost:3000/
-  |   Config:      ./singlepage.json
-  |   Credentials: ./.singlepage.credentials.json (gitignored — keep it secret)
-  |   Secrets:     ./.env (gitignored — site secrets, read as ctx.env)
-  |   Dirs:        public/  server/  cron/
-  |   Agent guide: ./.claude/skills/singlepage/SKILL.md  +  ./AGENTS.md
-stderr: (empty)
+  | ✓ Created site "golden-dotenv" at http://golden-dotenv.localhost:3000/
+  | 
+  |   Config        singlepage.json
+  |   Credentials   .singlepage.credentials.json (gitignored; keep it secret)
+  |   Site secrets  .env (gitignored; read by server code as ctx.env)
+  |   Directories   public/ server/ cron/
+  |   Agent guide   .claude/skills/singlepage/SKILL.md, AGENTS.md
+  | 
+  | Run `singlepage watch` to deploy.
+stderr:
+  | Single Page API endpoint [http://localhost:3000]: 
+  | <no trailing newline>
 requests:
   POST /api/sites
     authorization: Bearer dotenv-admin

@@ -6,7 +6,7 @@ $ singlepage domain list
 exit: 1
 stdout: (empty)
 stderr:
-  | An admin token is required to manage domains. Set SINGLEPAGE_APP_TOKEN and retry.
+  | error: managing domains needs the admin token: set SINGLEPAGE_APP_TOKEN in the environment and retry
 requests:
 files:
   singlepage.json:

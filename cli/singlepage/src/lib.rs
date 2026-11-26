@@ -1,38 +1,115 @@
-//! The `singlepage` CLI: a Rust port of src/cli.ts at behavioural parity.
-//! Files it writes are byte-identical to the Bun CLI's for the same inputs,
-//! and it makes the same HTTP requests, so either CLI works with either
-//! server and with projects created by the other.
+//! The `singlepage` CLI: create a site, deploy and live-sync a project
+//! directory to it, and manage its deploy key and custom domains.
 
 pub mod commands;
 pub mod docs;
+pub mod domain;
 pub mod dotenv;
 pub mod http;
-pub mod js;
 pub mod project;
 pub mod sync;
 pub mod ui;
 pub mod watch;
 
-pub const USAGE: &str = "Usage: singlepage <init|watch|rotate-key|regen-docs|delete|domain>";
+use clap::{Parser, Subcommand};
 
-/// Run the CLI with `args` (without the program name); returns the exit code
-/// for the usage path (commands exit the process themselves on failure).
-pub async fn run(args: &[String]) -> i32 {
-    // Bun loads dotenv files from the working directory at startup.
+/// Create, deploy and manage a Single Page site.
+///
+/// Run the commands from the project directory. Admin commands use the admin
+/// token from .singlepage.credentials.json or SINGLEPAGE_APP_TOKEN; `watch`
+/// uses the site's deploy key.
+#[derive(Debug, Parser)]
+#[command(name = "singlepage", version, arg_required_else_help = true)]
+pub struct Cli {
+    #[command(subcommand)]
+    pub command: Command,
+}
+
+#[derive(Debug, Subcommand)]
+pub enum Command {
+    /// Create a site for this directory and scaffold the project.
+    ///
+    /// Needs the admin token. Writes singlepage.json, the credentials file,
+    /// a gitignored .env, the public/ server/ cron/ directories and the agent
+    /// guide.
+    Init {
+        /// The server's API endpoint, e.g. https://example.com (prompted for
+        /// when omitted).
+        #[arg(long, value_name = "URL")]
+        endpoint: Option<String>,
+    },
+    /// Upload the project, then keep the site in sync with local changes.
+    Watch,
+    /// Issue a new deploy key for the site; the old one stops working.
+    RotateKey,
+    /// Re-render the agent guide (SKILL.md and the AGENTS.md block).
+    RegenDocs,
+    /// Permanently delete this project's site on the server.
+    ///
+    /// Removes deployed files, KV data, logs, cron schedules and custom
+    /// domains. Asks for the site name as confirmation. Local files stay.
+    Delete,
+    /// Manage the site's custom domains.
+    #[command(subcommand)]
+    Domain(DomainCommand),
+}
+
+#[derive(Debug, Subcommand)]
+pub enum DomainCommand {
+    /// List the site's custom domains and their status.
+    List,
+    /// Attach a domain, print the DNS records to create, and wait about a
+    /// minute for them to resolve.
+    Add {
+        /// The domain, e.g. shop.example.com.
+        domain: String,
+        /// Make it the primary domain (the default for the first one).
+        #[arg(long, conflicts_with = "no_primary")]
+        primary: bool,
+        /// Don't make it the primary domain.
+        #[arg(long)]
+        no_primary: bool,
+    },
+    /// Re-check a pending domain's DNS now.
+    Verify {
+        /// The domain, e.g. shop.example.com.
+        domain: String,
+    },
+    /// Make a domain the canonical host that the site's other hosts redirect to.
+    Primary {
+        /// The domain, e.g. shop.example.com.
+        #[arg(required_unless_present = "none", conflicts_with = "none")]
+        domain: Option<String>,
+        /// Clear the primary domain instead (stops the redirects).
+        #[arg(long)]
+        none: bool,
+    },
+    /// Detach a domain from the site.
+    Remove {
+        /// The domain, e.g. shop.example.com.
+        domain: String,
+    },
+}
+
+/// Run one command in the current directory.
+pub async fn run(cli: Cli) -> anyhow::Result<()> {
     let env = dotenv::DotEnv::load(&std::env::current_dir().unwrap_or_default());
-    let cmd = args.first().map(String::as_str).unwrap_or("");
-    match cmd {
-        "init" => commands::init(&env).await,
-        "watch" => watch::watch(&env).await,
-        "rotate-key" => commands::rotate_key(&env).await,
-        "regen-docs" => commands::regen_docs(),
-        "delete" => commands::delete(&env).await,
-        "domain" => commands::domain(&args[1..], &env).await,
-        _ => {
-            println!("{USAGE}");
-            // `process.exit(cmd ? 1 : 0)`: no command (or "") is not an error.
-            return i32::from(!cmd.is_empty());
-        }
+    match cli.command {
+        Command::Init { endpoint } => commands::init(endpoint, &env).await,
+        Command::Watch => watch::watch(&env).await,
+        Command::RotateKey => commands::rotate_key(&env).await,
+        Command::RegenDocs => commands::regen_docs(),
+        Command::Delete => commands::delete(&env).await,
+        Command::Domain(cmd) => domain::run(cmd, &env).await,
     }
-    0
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::CommandFactory as _;
+
+    #[test]
+    fn cli_definition_is_valid() {
+        super::Cli::command().debug_assert();
+    }
 }

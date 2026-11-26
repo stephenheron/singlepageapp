@@ -5,12 +5,12 @@ expression: transcript
 $ singlepage domain verify "a b.example.com"
 exit: 0
 stdout:
-  | … a b.example.com is pending: null
+  | … a b.example.com is pending: resolves to 198.51.100.1
   | 
-  |   Point a b.example.com at the server with ONE of:
-  |     a b.example.com  CNAME  ds.<BASE_DOMAIN>     (subdomains like shop.example.com — preferred)
-  |   or, for a bare domain (CNAME isn't allowed there):
-  |     a b.example.com  A     <server IP>
+  |   Point a b.example.com at the server with one of:
+  |     a b.example.com  CNAME  ds.localhost     (for subdomains like shop.example.com; preferred)
+  |   or, for a bare domain (which can't have a CNAME):
+  |     a b.example.com  A      <server IP>
   |   Behind Cloudflare? Set the record to "DNS only" (grey cloud), or it won't verify.
 stderr: (empty)
 requests:

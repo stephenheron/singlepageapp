@@ -5,10 +5,8 @@ expression: transcript
 $ singlepage init
 stdin: "http://localhost:1\n"
 exit: 1
-stdout:
-  | Single Page API endpoint [http://localhost]: 
-  | <no trailing newline>
+stdout: (empty)
 stderr:
-  | Could not reach http://localhost:1: Connection refused (os error 61)
+  | Single Page API endpoint [http://localhost:3000]: error: cannot reach http://localhost:1: Connection refused (os error N)
 requests:
 files:

@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage deploy
+exit: 2
+stdout: (empty)
+stderr:
+  | error: unrecognized subcommand 'deploy'
+  | 
+  | Usage: singlepage <COMMAND>
+  | 
+  | For more information, try '--help'.
+requests:
+files:

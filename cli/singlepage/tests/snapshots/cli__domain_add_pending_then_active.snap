@@ -7,15 +7,15 @@ exit: 0
 stdout:
   | ✓ Attached example.org to "ds".
   | 
-  |   Point example.org at the server with ONE of:
-  |     example.org  CNAME  ds.example.net     (subdomains like shop.example.com — preferred)
-  |   or, for a bare domain (CNAME isn't allowed there):
-  |     example.org  A     203.0.113.7
-  |     example.org  AAAA  2001:db8::7
+  |   Point example.org at the server with one of:
+  |     example.org  CNAME  ds.example.net     (for subdomains like shop.example.com; preferred)
+  |   or, for a bare domain (which can't have a CNAME):
+  |     example.org  A      203.0.113.7
+  |     example.org  AAAA   2001:db8::7
   |   Behind Cloudflare? Set the record to "DNS only" (grey cloud), or it won't verify.
   | 
-  | Waiting for DNS (no A/AAAA records for example.org (expected 203.0.113.7, 2001:db8::7))...
-  | ✓ example.org is active — https://example.org/
+  | Waiting for DNS: no A/AAAA records for example.org (expected 203.0.113.7, 2001:db8::7)
+  | ✓ example.org is active: https://example.org/
   |   (The first visit takes a moment while the TLS certificate is issued.)
 stderr: (empty)
 requests:

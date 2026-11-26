@@ -3,15 +3,14 @@ source: singlepage/tests/cli.rs
 expression: transcript
 ---
 $ singlepage domain frob x
-exit: 1
+exit: 2
 stdout: (empty)
 stderr:
-  | Usage:
-  |   singlepage domain list
-  |   singlepage domain add <domain> [--primary | --no-primary]
-  |   singlepage domain verify <domain>
-  |   singlepage domain primary <domain>     (or --none to clear)
-  |   singlepage domain remove <domain>
+  | error: unrecognized subcommand 'frob'
+  | 
+  | Usage: singlepage domain <COMMAND>
+  | 
+  | For more information, try '--help'.
 requests:
 files:
   singlepage.json:

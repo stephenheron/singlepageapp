@@ -1,0 +1,11 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage --version
+exit: 0
+stdout:
+  | singlepage 0.1.0
+stderr: (empty)
+requests:
+files:

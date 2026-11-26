@@ -82,7 +82,7 @@ impl Scenario {
         let stub = Stub::start();
         let port = stub.port().to_string();
         let denorm = |t: &str| t.replace("PORT", &port);
-        let norm = |t: &str| t.replace(&format!(":{port}"), ":PORT");
+        let norm = |t: &str| normalize(&t.replace(&format!(":{port}"), ":PORT"));
 
         let tmp = tempfile::tempdir().expect("tempdir");
         let project = tmp.path().join(self.dir);
@@ -192,6 +192,20 @@ impl Scenario {
     }
 }
 
+/// OS error numbers differ between platforms.
+fn normalize(text: &str) -> String {
+    let mut out = String::new();
+    let mut rest = text;
+    while let Some(i) = rest.find("(os error ") {
+        let (head, tail) = rest.split_at(i + "(os error ".len());
+        out.push_str(head);
+        out.push('N');
+        rest = tail.trim_start_matches(|c: char| c.is_ascii_digit());
+    }
+    out.push_str(rest);
+    out
+}
+
 fn shell_words(args: &[&str]) -> String {
     args.iter()
         .map(|a| {
@@ -288,12 +302,10 @@ fn site_created(name: &str, key: &str) -> Value {
 }
 
 macro_rules! snap {
-    ($scenario:expr) => {
-{
+    ($scenario:expr) => {{
         let transcript = $scenario.run();
         insta::assert_snapshot!(transcript)
-    }
-    };
+    }};
 }
 
 // --- usage ------------------------------------------------------------------------
@@ -311,6 +323,26 @@ fn usage_empty_arg() {
 #[test]
 fn usage_help_flag() {
     snap!(cli(&["--help"]));
+}
+
+#[test]
+fn usage_version_flag() {
+    snap!(cli(&["--version"]));
+}
+
+#[test]
+fn usage_command_help() {
+    snap!(cli(&["domain", "add", "--help"]));
+}
+
+#[test]
+fn usage_unknown_command() {
+    snap!(cli(&["deploy"]));
+}
+
+#[test]
+fn usage_domain_without_subcommand() {
+    snap!(cli(&["domain"]));
 }
 
 // --- init -------------------------------------------------------------------------
@@ -481,7 +513,17 @@ fn delete_mismatch() {
 
 #[test]
 fn delete_no_stdin() {
-    snap!(delete_project().stdin("gsite"));
+    snap!(delete_project());
+}
+
+#[test]
+fn delete_answer_without_newline() {
+    snap!(delete_project().stdin("gsite").route(Route::new(
+        "DELETE",
+        "/api/sites/gsite",
+        200,
+        json!({ "ok": true, "name": "gsite", "deleted": true })
+    )));
 }
 
 #[test]
@@ -626,9 +668,15 @@ fn domain_add_pending_then_active() {
 #[test]
 fn domain_add_both_flags() {
     snap!(
-        cli(&["domain", "add", "a.example.com", "--primary", "--no-primary"])
-            .admin()
-            .config("ds")
+        cli(&[
+            "domain",
+            "add",
+            "a.example.com",
+            "--primary",
+            "--no-primary"
+        ])
+        .admin()
+        .config("ds")
     );
 }
 
@@ -754,11 +802,7 @@ fn domain_remove() {
 
 #[test]
 fn domain_flag_as_target() {
-    snap!(
-        cli(&["domain", "add", "--primary"])
-            .admin()
-            .config("ds")
-    );
+    snap!(cli(&["domain", "add", "--primary"]).admin().config("ds"));
 }
 
 #[test]
@@ -791,8 +835,14 @@ fn watch_initial() {
                 "singlepage.json",
                 r#"{"endpoint":"http://localhost:PORT","site":"ws","cron":{}}"#
             )
-            .file(".singlepage.credentials.json", r#"{"deployKey":"file-key"}"#)
-            .file(".env", "API_KEY=1\nexport SINGLEPAGE_DEPLOY_KEY=dotenv-key\n")
+            .file(
+                ".singlepage.credentials.json",
+                r#"{"deployKey":"file-key"}"#
+            )
+            .file(
+                ".env",
+                "API_KEY=1\nexport SINGLEPAGE_DEPLOY_KEY=dotenv-key\n"
+            )
             .file("public/index.html", "<h1>hi</h1>\n")
             .file("public/.hidden", "secret")
             .file("public/.well-known/x.txt", "x")

@@ -4,34 +4,35 @@
 use std::io::Write as _;
 use std::path::Path;
 
+use anyhow::{Context as _, bail};
+use serde::{Deserialize, Serialize};
+use url::Url;
+
 use crate::dotenv::DotEnv;
-use crate::js::{self, Js, Obj};
-use crate::ui::die;
 
 pub const CONFIG: &str = "singlepage.json";
 pub const CREDS: &str = ".singlepage.credentials.json";
 pub const ENV_FILE: &str = ".env";
 pub const SCAFFOLD_DIRS: [&str; 3] = ["public", "server", "cron"];
 
-/// `await Bun.file(path).text()`: `None` if unreadable; a UTF-8 BOM is dropped
-/// and invalid UTF-8 becomes U+FFFD, as Bun decodes.
-pub fn read_text(path: impl AsRef<Path>) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    let bytes = bytes.strip_prefix(b"\xef\xbb\xbf").unwrap_or(&bytes);
-    Some(String::from_utf8_lossy(bytes).into_owned())
+/// Read a text file; `None` if it doesn't exist. A UTF-8 BOM is dropped.
+pub fn read_text(path: impl AsRef<Path>) -> anyhow::Result<Option<String>> {
+    let path = path.as_ref();
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(Some(match text.strip_prefix('\u{feff}') {
+            Some(t) => t.to_string(),
+            None => text,
+        })),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e).with_context(|| format!("cannot read {}", path.display())),
+    }
 }
 
-/// `await Bun.file(path).json()`: `None` if unreadable or not JSON.
-pub fn read_json(path: impl AsRef<Path>) -> Option<Js> {
-    Js::parse(&read_text(path)?)
+pub fn write_file(path: impl AsRef<Path>, text: &str) -> anyhow::Result<()> {
+    write_with_mode(path.as_ref(), text, None)
 }
 
-/// `Bun.write(path, text)`; exits like an uncaught write error would.
-pub fn write_file(path: impl AsRef<Path>, text: &str) {
-    write_with_mode(path.as_ref(), text, None);
-}
-
-fn write_with_mode(path: &Path, text: &str, mode: Option<u32>) {
+fn write_with_mode(path: &Path, text: &str, mode: Option<u32>) -> anyhow::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
     opts.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -41,87 +42,187 @@ fn write_with_mode(path: &Path, text: &str, mode: Option<u32>) {
     }
     #[cfg(not(unix))]
     let _ = mode;
-    let res = opts
-        .open(path)
-        .and_then(|mut f| f.write_all(text.as_bytes()));
-    if let Err(e) = res {
-        die(&format!("Cannot write {}: {e}", path.display()));
-    }
+    opts.open(path)
+        .and_then(|mut f| f.write_all(text.as_bytes()))
+        .with_context(|| format!("cannot write {}", path.display()))
 }
 
-/// The site config. `endpoint` has trailing slashes stripped.
+fn to_pretty_json(value: &impl Serialize) -> String {
+    // Serializing plain structs and maps cannot fail.
+    serde_json::to_string_pretty(value).unwrap_or_default() + "\n"
+}
+
+/// The server's API endpoint: an http(s) origin. Trailing slashes are dropped.
+pub fn parse_endpoint(text: &str) -> anyhow::Result<Url> {
+    let url = Url::parse(text.trim()).with_context(|| format!("invalid endpoint {text:?}"))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        bail!("invalid endpoint {text:?}: use an http:// or https:// URL");
+    }
+    if url.host().is_none() {
+        bail!("invalid endpoint {text:?}: no host");
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        bail!("invalid endpoint {text:?}: credentials don't belong in the URL");
+    }
+    if !url.path().trim_matches('/').is_empty() || url.query().is_some() || url.fragment().is_some()
+    {
+        bail!("invalid endpoint {text:?}: give just the origin, like https://example.com");
+    }
+    Ok(url)
+}
+
+/// The endpoint as written to files and shown to the user (no trailing `/`).
+pub fn endpoint_str(url: &Url) -> String {
+    url.origin().ascii_serialization()
+}
+
+/// The fields of `singlepage.json` the CLI reads. Other keys (`cron`, ...)
+/// belong to the server and are left alone.
+#[derive(Debug, Default, Deserialize)]
+struct ConfigFile {
+    endpoint: Option<String>,
+    site: Option<String>,
+    url: Option<String>,
+}
+
+/// An initialised project's config.
 #[derive(Debug, Clone)]
 pub struct Config {
-    pub endpoint: String,
+    pub endpoint: Url,
     pub site: String,
+    /// The site's public URL, as the server reported it at `init`.
     pub url: Option<String>,
 }
 
-/// Read `singlepage.json`, or exit with the Bun CLI's messages.
-pub fn load_config() -> Config {
-    let Some(cfg) = read_json(CONFIG) else {
-        die(&format!(
-            "No {CONFIG} found here. Run `singlepage init` first."
-        ));
-    };
-    let field = |k: &str| cfg.get(k).filter(|v| v.truthy());
-    let (Some(endpoint), Some(site)) = (field("endpoint"), field("site")) else {
-        die(&format!(
-            "{CONFIG} is missing \"endpoint\" or \"site\". Run `singlepage init`."
-        ));
-    };
-    Config {
-        endpoint: endpoint.to_js_string().trim_end_matches('/').to_string(),
-        site: site.to_js_string(),
-        url: field("url").map(Js::to_js_string),
+impl Config {
+    pub fn endpoint_str(&self) -> String {
+        endpoint_str(&self.endpoint)
     }
 }
 
-/// The credentials file as an object (`{}` when absent or unreadable).
-pub fn load_creds() -> Obj {
-    match read_json(CREDS) {
-        Some(Js::Obj(o)) => o,
-        _ => Obj::default(),
+/// Read `singlepage.json`; an error if it is missing or incomplete.
+pub fn load_config() -> anyhow::Result<Config> {
+    let Some(text) = read_text(CONFIG)? else {
+        bail!("no {CONFIG} here; run `singlepage init` first");
+    };
+    let file: ConfigFile =
+        serde_json::from_str(&text).with_context(|| format!("cannot parse {CONFIG}"))?;
+    let (Some(endpoint), Some(site)) = (
+        file.endpoint.filter(|s| !s.is_empty()),
+        file.site.filter(|s| !s.is_empty()),
+    ) else {
+        bail!("{CONFIG} has no \"endpoint\" or \"site\"; run `singlepage init`");
+    };
+    Ok(Config {
+        endpoint: parse_endpoint(&endpoint).with_context(|| format!("in {CONFIG}"))?,
+        site,
+        url: file.url.filter(|s| !s.is_empty()),
+    })
+}
+
+/// Write a new `singlepage.json`.
+pub fn write_config(endpoint: &Url, site: &str, url: &str) -> anyhow::Result<()> {
+    let config = serde_json::json!({
+        "endpoint": endpoint_str(endpoint),
+        "site": site,
+        "url": url,
+        "cron": {},
+    });
+    write_file(CONFIG, &to_pretty_json(&config))
+}
+
+/// `.singlepage.credentials.json`. Unknown keys are kept.
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct Credentials {
+    #[serde(rename = "adminToken", skip_serializing_if = "Option::is_none")]
+    pub admin_token: Option<String>,
+    #[serde(rename = "deployKey", skip_serializing_if = "Option::is_none")]
+    pub deploy_key: Option<String>,
+    #[serde(flatten)]
+    pub other: serde_json::Map<String, serde_json::Value>,
+}
+
+/// The credentials file (empty when absent).
+pub fn load_creds() -> anyhow::Result<Credentials> {
+    match read_text(CREDS)? {
+        None => Ok(Credentials::default()),
+        Some(text) => serde_json::from_str(&text).with_context(|| format!("cannot parse {CREDS}")),
     }
 }
 
-/// Write the credentials file and make sure it is gitignored. A newly created
-/// file is owner-only (0600); the Bun CLI created it with the default mode.
-pub fn save_creds(creds: &Obj) {
-    let text = Js::Obj(creds.clone()).pretty() + "\n";
-    write_with_mode(Path::new(CREDS), &text, Some(0o600));
-    ensure_gitignored(CREDS);
+/// Write the credentials file and make sure it is gitignored. A newly
+/// created file is owner-only (0600).
+pub fn save_creds(creds: &Credentials) -> anyhow::Result<()> {
+    write_with_mode(Path::new(CREDS), &to_pretty_json(creds), Some(0o600))?;
+    ensure_gitignored(CREDS)
 }
 
 /// Append `entry` to ./.gitignore unless a line already matches it.
-pub fn ensure_gitignored(entry: &str) {
-    let contents = read_text(".gitignore").unwrap_or_default();
-    if contents.split('\n').any(|l| js::trim(l) == entry) {
-        return;
+pub fn ensure_gitignored(entry: &str) -> anyhow::Result<()> {
+    let contents = read_text(".gitignore")?.unwrap_or_default();
+    if contents.lines().any(|l| l.trim() == entry) {
+        return Ok(());
     }
-    let prefix = if !contents.is_empty() && !contents.ends_with('\n') {
-        "\n"
-    } else {
+    let sep = if contents.is_empty() || contents.ends_with('\n') {
         ""
+    } else {
+        "\n"
     };
-    write_file(".gitignore", &format!("{contents}{prefix}{entry}\n"));
+    write_file(".gitignore", &format!("{contents}{sep}{entry}\n"))
 }
 
-/// `creds[key] ?? process.env[var]`: the credentials file wins, the
-/// environment (including Bun-style dotenv files) is the fallback.
-fn resolve(creds: &Obj, key: &str, var: &str, env: &DotEnv) -> Option<Js> {
-    match creds.get(key) {
-        Some(Js::Null) | None => env.var(var).map(Js::Str),
-        Some(v) => Some(v.clone()),
+/// The credentials file's value, else the environment variable; empty
+/// values count as unset.
+fn resolve(file: Option<&String>, var: &str, env: &DotEnv) -> Option<String> {
+    file.cloned()
+        .filter(|v| !v.is_empty())
+        .or_else(|| env.var(var).filter(|v| !v.is_empty()))
+}
+
+pub const ADMIN_TOKEN_VAR: &str = "SINGLEPAGE_APP_TOKEN";
+pub const DEPLOY_KEY_VAR: &str = "SINGLEPAGE_DEPLOY_KEY";
+
+pub fn admin_token(creds: &Credentials, env: &DotEnv) -> Option<String> {
+    resolve(creds.admin_token.as_ref(), ADMIN_TOKEN_VAR, env)
+}
+
+pub fn deploy_key(creds: &Credentials, env: &DotEnv) -> Option<String> {
+    resolve(creds.deploy_key.as_ref(), DEPLOY_KEY_VAR, env)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_are_origins() {
+        let ok = |s: &str| endpoint_str(&parse_endpoint(s).expect(s));
+        assert_eq!(ok("http://localhost:3000"), "http://localhost:3000");
+        assert_eq!(ok(" https://Example.COM// "), "https://example.com");
+        assert_eq!(ok("https://example.com:443/"), "https://example.com");
+        for bad in [
+            "localhost:3000",
+            "ftp://example.com",
+            "https://example.com/api",
+            "https://example.com/?x=1",
+            "https://user:pw@example.com",
+            "",
+        ] {
+            assert!(parse_endpoint(bad).is_err(), "{bad}");
+        }
     }
-}
 
-/// The admin token, if one is configured and truthy.
-pub fn admin_token(creds: &Obj, env: &DotEnv) -> Option<Js> {
-    resolve(creds, "adminToken", "SINGLEPAGE_APP_TOKEN", env).filter(Js::truthy)
-}
-
-/// The deploy key, if one is configured and truthy.
-pub fn deploy_key(creds: &Obj, env: &DotEnv) -> Option<Js> {
-    resolve(creds, "deployKey", "SINGLEPAGE_DEPLOY_KEY", env).filter(Js::truthy)
+    #[test]
+    fn credentials_keep_unknown_keys() {
+        let mut c: Credentials =
+            serde_json::from_str(r#"{"deployKey":"k","extra":{"a":1},"adminToken":null}"#)
+                .expect("parse");
+        assert_eq!(c.deploy_key.as_deref(), Some("k"));
+        assert_eq!(c.admin_token, None);
+        c.deploy_key = Some("new".into());
+        assert_eq!(
+            to_pretty_json(&c),
+            "{\n  \"deployKey\": \"new\",\n  \"extra\": {\n    \"a\": 1\n  }\n}\n"
+        );
+    }
 }

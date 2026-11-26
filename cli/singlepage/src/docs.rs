@@ -1,8 +1,6 @@
 //! The agent guide `init` / `regen-docs` install, rendered from one template
-//! (src/skill-template.md, shared with the Bun CLI) into a Claude skill (the
+//! (src/skill-template.md) into a Claude skill (the
 //! whole file is ours) and a managed block in AGENTS.md (other content kept).
-
-use crate::js;
 
 pub const SKILL_TEMPLATE: &str = include_str!("../../../src/skill-template.md");
 
@@ -25,26 +23,26 @@ pub struct SkillVars<'a> {
     pub endpoint: &'a str,
 }
 
-/// Fill the template's `{{SITE}}` / `{{URL}}` / `{{ENDPOINT}}` placeholders
-/// (in that order, with JS `replaceAll` semantics).
+/// Fill the template's `{{SITE}}` / `{{URL}}` / `{{ENDPOINT}}` placeholders.
 pub fn render_skill(template: &str, vars: &SkillVars) -> String {
-    let s = js::replace_all(template, "{{SITE}}", vars.site);
-    let s = js::replace_all(&s, "{{URL}}", vars.url);
-    js::replace_all(&s, "{{ENDPOINT}}", vars.endpoint)
+    template
+        .replace("{{SITE}}", vars.site)
+        .replace("{{URL}}", vars.url)
+        .replace("{{ENDPOINT}}", vars.endpoint)
 }
 
 /// The full Claude SKILL.md (frontmatter + rendered body).
 pub fn build_skill_md(vars: &SkillVars) -> String {
     format!(
         "{SKILL_FRONTMATTER}{}\n",
-        js::trim(&render_skill(SKILL_TEMPLATE, vars))
+        render_skill(SKILL_TEMPLATE, vars).trim()
     )
 }
 
 /// Insert or replace our delimited block in an existing AGENTS.md, leaving any
 /// surrounding content untouched.
 pub fn upsert_agents_block(existing: &str, body: &str) -> String {
-    let block = format!("{AGENTS_BEGIN}\n{}\n{AGENTS_END}", js::trim(body));
+    let block = format!("{AGENTS_BEGIN}\n{}\n{AGENTS_END}", body.trim());
     let (mut before, mut after) = (existing, "");
     if let (Some(start), Some(end)) = (existing.find(AGENTS_BEGIN), existing.find(AGENTS_END))
         && end > start
@@ -52,18 +50,13 @@ pub fn upsert_agents_block(existing: &str, body: &str) -> String {
         before = &existing[..start];
         after = &existing[end + AGENTS_END.len()..];
     }
-    let parts = [
-        before.trim_end_matches(js::is_js_space),
-        &block,
-        after.trim_start_matches(js::is_js_space),
-    ];
+    let parts = [before.trim_end(), &block, after.trim_start()];
     let kept: Vec<&str> = parts.into_iter().filter(|p| !p.is_empty()).collect();
     kept.join("\n\n") + "\n"
 }
 
 #[cfg(test)]
 mod tests {
-    //! Ported from src/cli.test.ts.
     use super::*;
 
     const VARS: SkillVars = SkillVars {

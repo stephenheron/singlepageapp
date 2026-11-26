@@ -6,7 +6,7 @@ $ singlepage rotate-key
 exit: 1
 stdout: (empty)
 stderr:
-  | An admin token is required to rotate a deploy key. Set SINGLEPAGE_APP_TOKEN and retry.
+  | error: rotating the deploy key needs the admin token: set SINGLEPAGE_APP_TOKEN in the environment and retry
 requests:
 files:
   singlepage.json:

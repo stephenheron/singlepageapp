@@ -7,6 +7,6 @@ stdin: "http://localhost:PORT\n"
 exit: 1
 stdout: (empty)
 stderr:
-  | An admin token is required to create a site. Set SINGLEPAGE_APP_TOKEN (e.g. in a .env file) and retry.
+  | error: creating a site needs the admin token: set SINGLEPAGE_APP_TOKEN in the environment and retry
 requests:
 files:

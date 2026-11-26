@@ -6,6 +6,6 @@ $ singlepage regen-docs
 exit: 1
 stdout: (empty)
 stderr:
-  | No singlepage.json found here. Run `singlepage init` first.
+  | error: no singlepage.json here; run `singlepage init` first
 requests:
 files:

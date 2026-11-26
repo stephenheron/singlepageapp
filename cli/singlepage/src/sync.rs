@@ -1,6 +1,5 @@
-//! The `watch` sync engine (src/cli.ts `snapshotFiles`, `pump`, `reconcile`
-//! and `makeCodeSync`), independent of HTTP, the bundler and the terminal so
-//! it can be tested with fakes.
+//! The `watch` sync engine, independent of HTTP, the bundler and the
+//! terminal so it can be tested with fakes.
 //!
 //! - Byte-for-byte files: everything under `public/ server/ cron/` except code
 //!   entries, plus `singlepage.json` and `.env`. Each is described by a cheap
@@ -14,8 +13,8 @@
 //!   once and the last good bundle stays live; a deleted entry's bundle is
 //!   removed. Passes never overlap; a request during a pass runs one more.
 //!
-//! Scanning follows `Bun.Glob("**/*").scan({ onlyFiles: true })`: names
-//! starting with `.` (files and directories) are skipped, and so are symlinks.
+//! Scanning skips names starting with `.` (files and directories) and
+//! symlinks.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::future::Future;
@@ -27,7 +26,6 @@ use std::time::SystemTime;
 
 use tokio::sync::{Notify, Semaphore};
 
-use crate::js;
 use crate::project::{CONFIG, CREDS, ENV_FILE, SCAFFOLD_DIRS};
 use crate::ui::Console;
 
@@ -80,8 +78,7 @@ fn sig_of(m: &std::fs::Metadata) -> Sig {
     (m.modified().ok(), m.len())
 }
 
-/// A sync directory could not be scanned. The Bun CLI dies on this (an
-/// unhandled ENOENT from the glob), and so does `watch`.
+/// A sync directory could not be scanned.
 #[derive(Debug)]
 pub struct ScanError {
     pub dir: &'static str,
@@ -90,17 +87,11 @@ pub struct ScanError {
 
 impl std::fmt::Display for ScanError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self.error.kind() {
-            io::ErrorKind::NotFound => {
-                write!(f, "ENOENT: no such file or directory, open '{}'", self.dir)
-            }
-            io::ErrorKind::NotADirectory => {
-                write!(f, "ENOTDIR: not a directory, open '{}'", self.dir)
-            }
-            _ => write!(f, "{}: {}", self.dir, self.error),
-        }
+        write!(f, "cannot read {}/: {}", self.dir, self.error)
     }
 }
+
+impl std::error::Error for ScanError {}
 
 /// Every regular, non-hidden, non-symlink file under `project/dir`, as
 /// `dir/...` paths. Errors below the top directory are skipped.
@@ -139,36 +130,29 @@ pub fn scan_dir(project: &Path, dir: &str) -> io::Result<Vec<String>> {
     Ok(out)
 }
 
-/// Names of the `SINGLEPAGE_*` variables a `.env` defines (empty = safe).
-pub fn env_operator_vars(text: &str) -> Vec<String> {
-    text.split('\n')
-        .map(js::trim)
-        .filter_map(|l| {
-            // /^(export\s+)?SINGLEPAGE_[A-Za-z0-9_]*\s*=/
-            let mut rest = l;
-            if let Some(r) = l.strip_prefix("export")
-                && r.starts_with(js::is_js_space)
-            {
-                rest = r.trim_start_matches(js::is_js_space);
-            }
-            let name = rest.strip_prefix("SINGLEPAGE_")?;
-            let ident = name
-                .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
-                .unwrap_or(name.len());
-            if !name[ident..]
-                .trim_start_matches(js::is_js_space)
-                .starts_with('=')
-            {
-                return None;
-            }
-            // l.replace(/^export\s+/, "").split("=")[0].trim()
-            let stripped = match l.strip_prefix("export") {
-                Some(r) if r.starts_with(js::is_js_space) => r.trim_start_matches(js::is_js_space),
-                _ => l,
-            };
-            Some(js::trim(stripped.split('=').next().unwrap_or("")).to_string())
-        })
-        .collect()
+/// Why `.env` must not be synced, if it mustn't: it defines `SINGLEPAGE_*`
+/// operator variables (which would leak into the site's `ctx.env`), or it
+/// isn't a valid dotenv file. Parsed with the same crate as the server.
+pub fn env_file_problem(text: &str) -> Option<String> {
+    let mut operator_vars = Vec::new();
+    for entry in dotenvy::from_read_iter(text.as_bytes()) {
+        match entry {
+            Ok((name, _)) if name.starts_with("SINGLEPAGE_") => operator_vars.push(name),
+            Ok(_) => {}
+            Err(e) => return Some(format!("it isn't a valid dotenv file: {e}")),
+        }
+    }
+    if operator_vars.is_empty() {
+        return None;
+    }
+    Some(format!(
+        "it defines operator variables that would leak to the site:\n{}\n    Move SINGLEPAGE_* out of {ENV_FILE} (into ./{CREDS} or your shell environment); keep only site secrets in {ENV_FILE}.",
+        operator_vars
+            .iter()
+            .map(|n| format!("      {n}"))
+            .collect::<Vec<_>>()
+            .join("\n")
+    ))
 }
 
 #[derive(Default)]
@@ -294,17 +278,14 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
         if rel != ENV_FILE {
             return false;
         }
-        let Some(text) = crate::project::read_text(self.project.join(rel)) else {
-            return false; // vanished: the normal delete path handles it
+        let Ok(Some(text)) = crate::project::read_text(self.project.join(rel)) else {
+            return false; // vanished or unreadable: the normal paths report it
         };
-        let bad = env_operator_vars(&text);
-        if bad.is_empty() {
+        let Some(problem) = env_file_problem(&text) else {
             return false;
-        }
-        self.con.err(&format!(
-            "  ✗ refusing to sync {ENV_FILE} — it defines operator vars that would leak to the site:\n{}\n    Move SINGLEPAGE_* out of {ENV_FILE} (use ./{CREDS} or your shell env); keep only site secrets in {ENV_FILE}.",
-            bad.iter().map(|n| format!("      {n}")).collect::<Vec<_>>().join("\n")
-        ));
+        };
+        self.con
+            .err(&format!("  ✗ not syncing {ENV_FILE}: {problem}"));
         true
     }
 
@@ -486,9 +467,10 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
         }
         code.reported.insert(rel.to_string(), error.to_string());
         drop(code);
+        let indented: Vec<String> = error.lines().map(|l| format!("      {l}")).collect();
         self.con.err(&format!(
-            "  ✗ build {rel} — keeping the last good version on the server:\n{}",
-            js::indent_lines(error, "      ")
+            "  ✗ build {rel} failed; the last good version stays on the server:\n{}",
+            indented.join("\n")
         ));
     }
 

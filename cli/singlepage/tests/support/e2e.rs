@@ -287,8 +287,8 @@ impl Project {
     /// `init` against `server`; asserts success.
     pub fn init(&self, server: &Server) -> Run {
         let r = self.run(
-            &["init"],
-            &format!("{}\n", server.endpoint()),
+            &["init", "--endpoint", &server.endpoint()],
+            "",
             &[("SINGLEPAGE_APP_TOKEN", ADMIN)],
         );
         assert_eq!(r.code, Some(0), "init failed: {r:?}");

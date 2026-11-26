@@ -6,7 +6,7 @@ $ singlepage regen-docs
 exit: 1
 stdout: (empty)
 stderr:
-  | singlepage.json is missing "endpoint" or "site". Run `singlepage init`.
+  | error: singlepage.json has no "endpoint" or "site"; run `singlepage init`
 requests:
 files:
   singlepage.json:

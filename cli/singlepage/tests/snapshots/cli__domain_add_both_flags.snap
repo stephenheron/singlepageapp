@@ -3,10 +3,14 @@ source: singlepage/tests/cli.rs
 expression: transcript
 ---
 $ singlepage domain add a.example.com --primary --no-primary
-exit: 1
+exit: 2
 stdout: (empty)
 stderr:
-  | Pick one of --primary / --no-primary.
+  | error: the argument '--primary' cannot be used with '--no-primary'
+  | 
+  | Usage: singlepage domain add --primary <DOMAIN>
+  | 
+  | For more information, try '--help'.
 requests:
 files:
   singlepage.json:

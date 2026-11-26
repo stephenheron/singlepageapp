@@ -6,7 +6,7 @@ $ singlepage watch
 exit: 1
 stdout: (empty)
 stderr:
-  | No deploy key found. Run `singlepage init` (new site) or `singlepage rotate-key` (existing site) to issue one.
+  | error: no deploy key in .singlepage.credentials.json or SINGLEPAGE_DEPLOY_KEY; run `singlepage init` (new site) or `singlepage rotate-key` (existing site) to issue one
 requests:
 files:
   singlepage.json:

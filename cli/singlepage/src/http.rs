@@ -1,80 +1,204 @@
-//! The management API client. One shared reqwest client; env proxies
-//! (`HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`) apply as with Bun's fetch.
+//! The management API client: `Authorization: Bearer <token>` requests to
+//! `<endpoint>/api/sites/...`, with server errors turned into messages.
 
 use std::sync::OnceLock;
 
-use reqwest::Method;
-
-use crate::js::Js;
-
-pub struct Response {
-    pub status: u16,
-    pub body: Vec<u8>,
-}
-
-impl Response {
-    /// `res.ok`
-    pub fn ok(&self) -> bool {
-        (200..300).contains(&self.status)
-    }
-
-    /// `await res.text()`
-    pub fn text(&self) -> String {
-        let b = self
-            .body
-            .strip_prefix(b"\xef\xbb\xbf")
-            .unwrap_or(&self.body);
-        String::from_utf8_lossy(b).into_owned()
-    }
-
-    /// `await res.json()` (`None` when the body isn't JSON).
-    pub fn json(&self) -> Option<Js> {
-        Js::parse(&self.text())
-    }
-}
+use anyhow::{Context as _, anyhow};
+use reqwest::{Method, StatusCode};
+use serde::de::DeserializeOwned;
+use url::Url;
 
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    CLIENT.get_or_init(|| {
-        reqwest::Client::builder()
-            .build()
-            .unwrap_or_else(|_| reqwest::Client::new())
-    })
+    CLIENT.get_or_init(reqwest::Client::new)
 }
 
 pub enum Body {
     None,
-    /// `JSON.stringify(v)` with `content-type: application/json`.
-    Json(String),
-    /// Raw upload bytes. No content-type: the Bun CLI sent a MIME type from
-    /// the file extension, but neither server reads it.
+    Json(serde_json::Value),
     Bytes(Vec<u8>),
 }
 
-/// One request with `authorization: Bearer <token>`. `Err` is the transport
-/// error message (what the Bun CLI prints after "Could not reach ...").
-pub async fn send(method: Method, url: &str, token: &str, body: Body) -> Result<Response, String> {
-    let mut req = client()
-        .request(method, url)
-        .header("authorization", format!("Bearer {token}"));
-    req = match body {
-        Body::None => req,
-        Body::Json(s) => req.header("content-type", "application/json").body(s),
-        Body::Bytes(b) => req.body(b),
-    };
-    let res = req.send().await.map_err(|e| error_message(&e))?;
-    let status = res.status().as_u16();
-    let body = res.bytes().await.map_err(|e| error_message(&e))?.to_vec();
-    Ok(Response { status, body })
+pub struct Response {
+    pub status: StatusCode,
+    pub body: Vec<u8>,
+    /// What the token was, for the 401 message.
+    token: Token,
 }
 
-/// The most specific cause in the error chain ("Connection refused (os error 61)").
-fn error_message(e: &reqwest::Error) -> String {
+/// Which credential a client sends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Token {
+    /// The operator's admin token (SINGLEPAGE_APP_TOKEN).
+    Admin,
+    /// The site's deploy key.
+    Deploy,
+}
+
+impl Response {
+    /// The server's explanation of a failed request: the `error` field of a
+    /// JSON body, else the body text.
+    pub fn error_message(&self) -> String {
+        #[derive(serde::Deserialize)]
+        struct ErrorBody {
+            error: String,
+        }
+        match serde_json::from_slice::<ErrorBody>(&self.body) {
+            Ok(e) => e.error,
+            Err(_) => String::from_utf8_lossy(&self.body).trim().to_string(),
+        }
+    }
+
+    /// `status: message`, for log lines and errors.
+    pub fn describe(&self) -> String {
+        let msg = self.error_message();
+        if msg.is_empty() {
+            self.status.to_string()
+        } else {
+            format!("{}: {msg}", self.status.as_u16())
+        }
+    }
+
+    /// Fail unless the status is 2xx.
+    pub fn check(self) -> anyhow::Result<Response> {
+        if self.status == StatusCode::UNAUTHORIZED {
+            return Err(match self.token {
+                Token::Admin => anyhow!(
+                    "unauthorized: the admin token doesn't match the server's SINGLEPAGE_APP_TOKEN"
+                ),
+                Token::Deploy => anyhow!(
+                    "unauthorized: the server rejected the deploy key; run `singlepage rotate-key` for a new one"
+                ),
+            });
+        }
+        if !self.status.is_success() {
+            return Err(anyhow!("server error {}", self.describe()));
+        }
+        Ok(self)
+    }
+
+    /// Check the status and parse the JSON body.
+    pub fn json<T: DeserializeOwned>(self) -> anyhow::Result<T> {
+        let res = self.check()?;
+        serde_json::from_slice(&res.body).context("unexpected response from the server")
+    }
+}
+
+/// A token-authenticated client for one endpoint.
+pub struct Api {
+    endpoint: Url,
+    token: String,
+    kind: Token,
+}
+
+impl Api {
+    pub fn new(endpoint: &Url, kind: Token, token: String) -> Api {
+        Api {
+            endpoint: endpoint.clone(),
+            token,
+            kind,
+        }
+    }
+
+    /// `<endpoint>/api/sites/<segments...>`, each segment percent-encoded.
+    pub fn url(&self, segments: &[&str]) -> Url {
+        let mut url = self.endpoint.clone();
+        url.set_query(None);
+        if let Ok(mut path) = url.path_segments_mut() {
+            path.clear().extend(["api", "sites"]).extend(segments);
+        }
+        url
+    }
+
+    /// Send one request. `Err` only when the server could not be reached.
+    pub async fn send(&self, method: Method, url: Url, body: Body) -> anyhow::Result<Response> {
+        let mut req = client().request(method, url).bearer_auth(&self.token);
+        req = match body {
+            Body::None => req,
+            Body::Json(v) => req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(v.to_string()),
+            Body::Bytes(b) => req.body(b),
+        };
+        let unreachable = || {
+            format!(
+                "cannot reach {}",
+                crate::project::endpoint_str(&self.endpoint)
+            )
+        };
+        let res = req
+            .send()
+            .await
+            .map_err(root_cause)
+            .with_context(unreachable)?;
+        let status = res.status();
+        let body = res
+            .bytes()
+            .await
+            .map_err(root_cause)
+            .with_context(unreachable)?;
+        Ok(Response {
+            status,
+            body: body.to_vec(),
+            token: self.kind,
+        })
+    }
+
+    pub async fn call(
+        &self,
+        method: Method,
+        segments: &[&str],
+        body: Body,
+    ) -> anyhow::Result<Response> {
+        self.send(method, self.url(segments), body).await
+    }
+}
+
+/// The most specific cause in reqwest's error chain ("Connection refused (os error 61)").
+fn root_cause(e: reqwest::Error) -> anyhow::Error {
     let mut msg = e.to_string();
-    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(e);
+    let mut src: Option<&dyn std::error::Error> = std::error::Error::source(&e);
     while let Some(s) = src {
         msg = s.to_string();
         src = s.source();
     }
-    msg
+    anyhow!(msg)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn urls_encode_each_segment() {
+        let api = Api::new(
+            &Url::parse("http://localhost:3000").expect("url"),
+            Token::Admin,
+            "t".into(),
+        );
+        assert_eq!(
+            api.url(&["my site", "domains", "a/b?c"]).as_str(),
+            "http://localhost:3000/api/sites/my%20site/domains/a%2Fb%3Fc"
+        );
+        let mut files = api.url(&["s", "files"]);
+        files
+            .query_pairs_mut()
+            .append_pair("path", "public/a b.css");
+        assert_eq!(
+            files.as_str(),
+            "http://localhost:3000/api/sites/s/files?path=public%2Fa+b.css"
+        );
+    }
+
+    #[test]
+    fn error_messages_prefer_the_json_error_field() {
+        let res = |status: u16, body: &str| Response {
+            status: StatusCode::from_u16(status).expect("status"),
+            body: body.as_bytes().to_vec(),
+            token: Token::Admin,
+        };
+        assert_eq!(res(409, r#"{"error":"taken"}"#).describe(), "409: taken");
+        assert_eq!(res(502, "bad gateway\n").describe(), "502: bad gateway");
+        assert_eq!(res(500, "").describe(), "500 Internal Server Error");
+    }
 }

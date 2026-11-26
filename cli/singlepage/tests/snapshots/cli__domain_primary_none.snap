@@ -5,7 +5,7 @@ expression: transcript
 $ singlepage domain primary --none
 exit: 0
 stdout:
-  | ✓ Cleared primary domain (was shop.example.com). No host redirects now.
+  | ✓ Cleared the primary domain (was shop.example.com). No host redirects now.
 stderr: (empty)
 requests:
   GET /api/sites/ds/domains

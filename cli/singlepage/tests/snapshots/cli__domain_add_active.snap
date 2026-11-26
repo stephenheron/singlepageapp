@@ -6,7 +6,7 @@ $ singlepage domain add shop.example.com --primary
 exit: 0
 stdout:
   | ✓ Attached shop.example.com to "ds" (primary).
-  | ✓ shop.example.com is active — https://shop.example.com/
+  | ✓ shop.example.com is active: https://shop.example.com/
   |   (The first visit takes a moment while the TLS certificate is issued.)
 stderr: (empty)
 requests:

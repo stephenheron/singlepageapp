@@ -6,7 +6,7 @@ $ singlepage domain add taken.example.com
 exit: 1
 stdout: (empty)
 stderr:
-  | ✗ taken.example.com is attached to another site
+  | error: server error 409: taken.example.com is attached to another site
 requests:
   POST /api/sites/ds/domains
     authorization: Bearer admin-tok

@@ -3,15 +3,15 @@ source: singlepage/tests/cli.rs
 expression: transcript
 ---
 $ singlepage domain add --primary
-exit: 1
+exit: 2
 stdout: (empty)
 stderr:
-  | Usage:
-  |   singlepage domain list
-  |   singlepage domain add <domain> [--primary | --no-primary]
-  |   singlepage domain verify <domain>
-  |   singlepage domain primary <domain>     (or --none to clear)
-  |   singlepage domain remove <domain>
+  | error: the following required arguments were not provided:
+  |   <DOMAIN>
+  | 
+  | Usage: singlepage domain add --primary <DOMAIN>
+  | 
+  | For more information, try '--help'.
 requests:
 files:
   singlepage.json:

@@ -1,0 +1,21 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage domain add --help
+exit: 0
+stdout:
+  | Attach a domain, print the DNS records to create, and wait about a minute for them to resolve
+  | 
+  | Usage: singlepage domain add [OPTIONS] <DOMAIN>
+  | 
+  | Arguments:
+  |   <DOMAIN>  The domain, e.g. shop.example.com
+  | 
+  | Options:
+  |       --primary     Make it the primary domain (the default for the first one)
+  |       --no-primary  Don't make it the primary domain
+  |   -h, --help        Print help
+stderr: (empty)
+requests:
+files:

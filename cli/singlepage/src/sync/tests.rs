@@ -246,10 +246,7 @@ async fn missing_sync_dir_is_a_scan_error() {
     let t = T::new();
     std::fs::remove_dir(t.dir.path().join("cron")).expect("rmdir");
     let e = t.engine.start().expect_err("cron is missing");
-    assert_eq!(
-        e.to_string(),
-        "ENOENT: no such file or directory, open 'cron'"
-    );
+    assert!(e.to_string().starts_with("cannot read cron/: "), "{e}");
 }
 
 #[tokio::test]
@@ -321,7 +318,7 @@ async fn env_guard_refuses_operator_vars_without_retrying() {
     let t = T::new();
     t.write(
         ".env",
-        "OK=1\nexport SINGLEPAGE_APP_TOKEN=x\n SINGLEPAGE_DEPLOY_KEY = y\n#SINGLEPAGE_C=1\n",
+        "OK=1\nexport SINGLEPAGE_APP_TOKEN=x\nSINGLEPAGE_DEPLOY_KEY=y\n#SINGLEPAGE_C=1\n",
     );
     t.initial().await;
     assert_eq!(t.up.take(), []);
@@ -329,7 +326,7 @@ async fn env_guard_refuses_operator_vars_without_retrying() {
     assert_eq!(
         err,
         [
-            "  ✗ refusing to sync .env — it defines operator vars that would leak to the site:\n      SINGLEPAGE_APP_TOKEN\n      SINGLEPAGE_DEPLOY_KEY\n    Move SINGLEPAGE_* out of .env (use ./.singlepage.credentials.json or your shell env); keep only site secrets in .env."
+            "  ✗ not syncing .env: it defines operator variables that would leak to the site:\n      SINGLEPAGE_APP_TOKEN\n      SINGLEPAGE_DEPLOY_KEY\n    Move SINGLEPAGE_* out of .env (into ./.singlepage.credentials.json or your shell environment); keep only site secrets in .env."
         ]
     );
     // Skipped counts as reconciled: no repeat on the next pass.
@@ -342,13 +339,20 @@ async fn env_guard_refuses_operator_vars_without_retrying() {
 }
 
 #[test]
-fn env_operator_var_detection() {
+fn env_file_problems() {
     assert_eq!(
-        env_operator_vars(
-            "A=1\nSINGLEPAGE_X=1\nexport\tSINGLEPAGE_Y =2\r\nexportSINGLEPAGE_Z=3\nSINGLEPAGE_=4\nSINGLEPAGE_W\nXSINGLEPAGE_V=1"
-        ),
-        ["SINGLEPAGE_X", "SINGLEPAGE_Y", "SINGLEPAGE_"]
+        env_file_problem("A=1\n# SINGLEPAGE_X=1\nB=\"two words\"\n"),
+        None
     );
+    let p = env_file_problem("A=1\nSINGLEPAGE_X=1\nexport SINGLEPAGE_Y=2\nXSINGLEPAGE_V=1\n")
+        .expect("operator vars");
+    assert!(
+        p.contains("      SINGLEPAGE_X\n      SINGLEPAGE_Y\n"),
+        "{p}"
+    );
+    assert!(!p.contains("XSINGLEPAGE_V"), "{p}");
+    let p = env_file_problem("A=1\nnot a dotenv line\n").expect("invalid");
+    assert!(p.starts_with("it isn't a valid dotenv file: "), "{p}");
 }
 
 #[tokio::test]
@@ -399,7 +403,7 @@ async fn failed_build_keeps_the_last_good_bundle() {
     assert_eq!(
         err,
         [
-            "  ✗ build server/a.ts — keeping the last good version on the server:\n      server/a.ts:1:1: bad thing\n      second line"
+            "  ✗ build server/a.ts failed; the last good version stays on the server:\n      server/a.ts:1:1: bad thing\n      second line"
         ]
     );
     assert!(t.bundler.take().len() >= 2);
@@ -442,7 +446,7 @@ async fn colliding_entries_are_reported() {
     assert_eq!(
         err,
         [
-            "  ✗ build server/a.js — keeping the last good version on the server:\n      server/a.js and server/a.ts would both upload as server/a.js; rename one"
+            "  ✗ build server/a.js failed; the last good version stays on the server:\n      server/a.js and server/a.ts would both upload as server/a.js; rename one"
         ]
     );
 }
