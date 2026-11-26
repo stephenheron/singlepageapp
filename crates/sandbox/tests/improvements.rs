@@ -162,8 +162,8 @@ async fn detached_work_past_the_grace_retires_the_context() {
         env.run("server/bg.js", json!({}), 300).await,
         RunResult::Ok(r#""ok""#.into())
     );
-    tokio::time::sleep(Duration::from_millis(800)).await;
-    assert_eq!(env.sb.pool_snapshot(SITE, "server/bg.js").unwrap().live, 0);
+    // Retired once deadline (300 ms) + grace (200 ms) have passed.
+    assert!(eventually(|| env.sb.pool_snapshot(SITE, "server/bg.js").unwrap().live == 0).await);
     tokio::time::sleep(Duration::from_millis(1700)).await;
     assert!(
         env.host.kv_entry(SITE, "done").is_none(),
@@ -506,13 +506,19 @@ async fn ttl_expiry_never_races_a_checkout() {
             &format!("let n = 0; export default async (req) => {{ if (req.wait) await new Promise((r) => setTimeout(r, req.wait)); return [{i}, ++n]; }};"),
         );
     }
+    // Run a fixed number of calls rather than for a fixed time, so a slow
+    // machine makes the test slower, not weaker.
+    const CALLS: usize = 300;
     let t0 = Instant::now();
     let fresh = AtomicUsize::new(0);
+    let total = AtomicUsize::new(0);
     let callers = (0..12).map(|c| {
-        let (env, fresh) = (&env, &fresh);
+        let (env, fresh, total) = (&env, &fresh, &total);
         async move {
             let mut n = 0;
-            while t0.elapsed() < Duration::from_millis(1500) {
+            while total.fetch_add(1, Ordering::Relaxed) < CALLS
+                && t0.elapsed() < Duration::from_secs(30)
+            {
                 let h = (c + n) % 4;
                 let wait = if n % 3 == 0 { 2 } else { 0 };
                 let r = env
@@ -532,7 +538,7 @@ async fn ttl_expiry_never_races_a_checkout() {
         }
     });
     let calls: usize = join_all(callers).await.into_iter().sum();
-    assert!(calls > 200, "only {calls} calls");
+    assert!(calls >= CALLS, "only {calls} calls in {:?}", t0.elapsed());
     // Contexts really did expire under the callers (each fresh one counts 1).
     let fresh = fresh.into_inner();
     assert!(
