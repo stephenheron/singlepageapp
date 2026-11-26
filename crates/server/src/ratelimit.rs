@@ -96,7 +96,7 @@ impl Buckets {
     }
 }
 
-/// The token buckets (`allow` in the TS, with its module state).
+/// The token buckets.
 #[derive(Debug)]
 pub struct RateLimiter {
     epoch: Instant,

@@ -95,8 +95,8 @@ pub async fn read_limited_body(
     if declared.is_some_and(|n| n > limit) {
         // Read and discard the body first (bounded), so an honest client
         // finishes sending and gets the response rather than a reset. The
-        // declared length may be a lie (the TS answers without reading), so
-        // stop as soon as the client goes quiet.
+        // declared length may be a lie, so stop as soon as the client goes
+        // quiet.
         drain_until_idle(body, drain_cap).await;
         return Err(Box::new(too_large()));
     }

@@ -251,7 +251,7 @@ fn render_card(c: &SiteCard, now: i64) -> String {
     )
 }
 
-/// Everything before `${grid}` in the TS template, verbatim.
+/// Everything before the card grid.
 const PAGE_HEAD: &str = r#"<!doctype html>
 <html lang="en">
 <head>

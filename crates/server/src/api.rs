@@ -40,8 +40,8 @@ use crate::sites;
 use crate::state::AppState;
 use crate::static_files::decode_text;
 
-/// A matched API route. Path captures are still percent-encoded, exactly as
-/// the TS regexes see them (`decodeURIComponent` happens in each handler).
+/// A matched API route. Path captures are still percent-encoded (each
+/// handler decodes its own).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ApiRoute {
     /// `POST /api/sites`
@@ -61,7 +61,7 @@ pub enum ApiRoute {
     Files { name: String },
 }
 
-/// Match in the TS order; `None` is `404 {"error":"not found"}`.
+/// The route for a method and path; `None` is `404 {"error":"not found"}`.
 pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
     if method == Method::POST && pathname == "/api/sites" {
         return Some(ApiRoute::CreateSite);
@@ -420,8 +420,8 @@ async fn rotate_key(state: &AppState, headers: &HeaderMap, raw_name: &str) -> Re
     if !is_admin(state, headers) {
         return unauthorized();
     }
-    // Deliberate fix: the TS doesn't slug-check this name, so `..%2Fx`
-    // rotated a "key" for a directory outside the sites dir.
+    // Only slug-shaped names can be sites (`..%2Fx` must not reach the
+    // filesystem).
     let name = match decode_segment(raw_name) {
         Ok(n) => n,
         Err(res) => return *res,

@@ -97,13 +97,6 @@ fn is_decimal_literal(s: &str) -> bool {
     i == b.len()
 }
 
-/// `Math.round`: halves round towards +∞ (`Math.round(-2.5) === -2`).
-pub fn round(x: f64) -> f64 {
-    // std rounds halves away from zero; only negative halves differ.
-    let r = x.round();
-    if x - r == 0.5 { r + 1.0 } else { r }
-}
-
 /// `Number.prototype.toString()` (radix 10), i.e. `String(n)`: the shortest
 /// round-tripping digits, written out plainly for decimal exponents in
 /// `-6..=21` and in `1.5e+21` form outside that.
@@ -145,82 +138,6 @@ pub fn number_to_string(x: f64) -> String {
         }
     };
     format!("{sign}{body}")
-}
-
-/// `String(value)` for a value produced by `JSON.parse`.
-pub fn json_to_string(v: &serde_json::Value) -> String {
-    use serde_json::Value;
-    match v {
-        Value::Null => "null".to_owned(),
-        Value::Bool(b) => b.to_string(),
-        Value::Number(n) => number_to_string(n.as_f64().unwrap_or(f64::NAN)),
-        Value::String(s) => s.clone(),
-        // Array.prototype.join(","): null/undefined elements become "".
-        Value::Array(items) => items
-            .iter()
-            .map(|i| match i {
-                Value::Null => String::new(),
-                other => json_to_string(other),
-            })
-            .collect::<Vec<_>>()
-            .join(","),
-        Value::Object(_) => "[object Object]".to_owned(),
-    }
-}
-
-/// `decodeURIComponent` failed (`URIError: URI malformed`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct UriError;
-
-/// `decodeURIComponent`: every `%XX` escape is decoded (nothing is reserved);
-/// a truncated escape, a non-hex digit, or escapes that don't form valid UTF-8
-/// (overlong, surrogate, > U+10FFFF, stray continuation) are an error.
-pub fn decode_uri_component(s: &str) -> Result<String, UriError> {
-    let bytes = s.as_bytes();
-    let mut out = String::with_capacity(s.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] != b'%' {
-            // Copy the run up to the next escape verbatim (keeps it valid UTF-8).
-            let next = s[i..].find('%').map_or(s.len(), |off| i + off);
-            out.push_str(&s[i..next]);
-            i = next;
-            continue;
-        }
-        let first = hex_byte(bytes, i)?;
-        i += 3;
-        if first < 0x80 {
-            out.push(char::from(first));
-            continue;
-        }
-        let len = match first {
-            0xC0..=0xDF => 2,
-            0xE0..=0xEF => 3,
-            0xF0..=0xF7 => 4,
-            _ => return Err(UriError),
-        };
-        let mut seq = [first, 0, 0, 0];
-        for slot in seq.iter_mut().take(len).skip(1) {
-            if bytes.get(i) != Some(&b'%') {
-                return Err(UriError);
-            }
-            *slot = hex_byte(bytes, i)?;
-            i += 3;
-        }
-        // std's validator rejects exactly what the spec does (overlongs,
-        // surrogates, out-of-range code points, bad continuation bytes).
-        let decoded = std::str::from_utf8(&seq[..len]).map_err(|_| UriError)?;
-        out.push_str(decoded);
-    }
-    Ok(out)
-}
-
-fn hex_byte(bytes: &[u8], at: usize) -> Result<u8, UriError> {
-    let hex = |b: Option<&u8>| b.and_then(|b| char::from(*b).to_digit(16)).ok_or(UriError);
-    let hi = hex(bytes.get(at + 1))?;
-    let lo = hex(bytes.get(at + 2))?;
-    // Both digits are < 16, so this always fits in a byte.
-    u8::try_from(hi * 16 + lo).map_err(|_| UriError)
 }
 
 // --- JSON.stringify(JSON.parse(text)) ------------------------------------------
@@ -506,55 +423,9 @@ mod tests {
     }
 
     #[test]
-    fn json_strings() {
-        let s = |j: &str| json_to_string(&serde_json::from_str(j).expect("json"));
-        // Measured against Bun: String(JSON.parse(j)).
-        assert_eq!(s("[1,[2,null],{\"a\":1}]"), "1,2,,[object Object]");
-        assert_eq!(s("true"), "true");
-        assert_eq!(s("null"), "null");
-        assert_eq!(s("1e21"), "1e+21");
-        assert_eq!(s("\"x\""), "x");
-    }
-
-    #[test]
     fn trim_matches_js() {
         assert_eq!(trim("\u{FEFF}\u{A0} a b \u{3000}"), "a b");
         assert_eq!(trim("\u{85}x\u{85}"), "\u{85}x\u{85}");
-    }
-
-    #[test]
-    fn math_round() {
-        assert_eq!(round(2.5), 3.0);
-        assert_eq!(round(-2.5), -2.0);
-        assert_eq!(round(1.4), 1.0);
-        assert_eq!(round(-0.4), -0.0);
-    }
-
-    #[test]
-    fn decode() {
-        assert_eq!(
-            decode_uri_component("/a%20b/%2F%3f").as_deref(),
-            Ok("/a b//?")
-        );
-        assert_eq!(decode_uri_component("caf%C3%A9").as_deref(), Ok("café"));
-        assert_eq!(decode_uri_component("%F0%9F%98%80").as_deref(), Ok("😀"));
-        assert_eq!(decode_uri_component("%00").as_deref(), Ok("\0"));
-        assert_eq!(decode_uri_component("plain/é").as_deref(), Ok("plain/é"));
-        for bad in [
-            "%",
-            "%z1",
-            "%1",
-            "%%41",
-            "%FF",
-            "%C3",
-            "%C3%41",
-            "%C0%AF",
-            "%ED%A0%80",
-            "%F4%90%80%80",
-            "%80",
-        ] {
-            assert_eq!(decode_uri_component(bad), Err(UriError), "{bad}");
-        }
     }
 
     #[test]

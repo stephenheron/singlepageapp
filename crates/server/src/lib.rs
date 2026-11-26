@@ -5,11 +5,11 @@
 //!
 //! | Module         | TS source            | Role |
 //! | -------------- | -------------------- | ---- |
-//! | [`app`]        | `index.ts`           | Request dispatch in Bun's exact route order. |
-//! | [`config`]     | `config.ts`          | Env config, request origin. |
+//! | [`app`]        | `index.ts`           | Request dispatch: Host and path routing. |
+//! | [`config`]     | `config.ts`          | Typed env config, request origin. |
 //! | [`state`]      | —                    | Shared [`AppState`] handed to every handler. |
 //! | [`sites`]      | `sites.ts`           | Host → site resolution, `site_dir`, TLS ask gate. |
-//! | [`static_files`] | `sites.ts`         | `public/` serving, HTML injection, ranges. |
+//! | [`static_files`] | `sites.ts`         | `public/` serving: HTML injection, validators, ranges. |
 //! | [`apex`]       | `sites.ts`           | Apex listing page. |
 //! | [`inject`]     | `sites.ts`           | `/__inject.js` (embedded `src/client/inject.js`). |
 //! | [`domains`]    | `domains.ts`         | Custom domains: records, index, DNS checks, sweep. |
@@ -25,7 +25,7 @@
 //! | [`functions`]  | `server.ts`          | `/__fn`: request marshalling, sandbox run, `toResponse`. |
 //! | [`sandbox_host`] | `sandbox.ts` imports | The sandbox's KV / log / `.env` host over [`kv`] and [`env`]. |
 //! | [`cron`]       | `cron.ts`            | Cron schedules from `singlepage.json`. |
-//! | [`http`]       | —                    | Response helpers reproducing Bun's wire details. |
+//! | [`http`]       | —                    | Response helpers, the JSON error shape, percent-decoding. |
 //! | [`js`]         | —                    | JS built-in semantics the TS code relies on. |
 //! | [`memory`]     | —                    | Host memory detection; sizes the sandbox context cap. |
 //! | [`mime`]       | —                    | Extension → Content-Type for static files. |

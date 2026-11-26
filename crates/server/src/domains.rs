@@ -1,4 +1,4 @@
-//! Custom domains (`src/domains.ts`): map a real hostname (`shop.example.com`)
+//! Custom domains: map a real hostname (`shop.example.com`)
 //! onto a site, alongside its `<site>.<BASE_DOMAIN>` subdomain.
 //!
 //! Lifecycle: an admin attaches a domain (`pending`); the server resolves it
@@ -9,9 +9,8 @@
 //! check (a transient DNS failure must not take a live site offline).
 //!
 //! Storage: each site's list is the JSON array under `custom_domains` in its
-//! backend-only meta table, in exactly the TS shape (so records written by the
-//! Bun server load unchanged). The meta table is the source of truth; every
-//! operation reads it, as the TS does. In memory there are only indexes, built
+//! backend-only meta table (the shape [`DomainRecord`] serialises to). The
+//! meta table is the source of truth; every operation reads it. In memory there are only indexes, built
 //! eagerly at startup and updated by each change: hostname → owning site for
 //! every attached domain (conflict checks, the sweep), and the routing view
 //! (active hostname → site, site → active primary), so request routing never
