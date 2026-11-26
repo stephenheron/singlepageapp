@@ -11,14 +11,13 @@ use std::time::Duration;
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use singlepage_sandbox::{FnPathError, RunOptions, RunResult, fn_relpath};
+use singlepage_sandbox::{FnPathError, Reply, RunOptions, RunResult, fn_relpath};
 use serde_json::value::RawValue;
 use url::Url;
 
 use crate::http::{self, Res};
 use crate::kv_route::read_body_capped;
 use crate::state::AppState;
-use crate::static_files::decode_text;
 
 /// Wall-clock budget per request (`SERVER_DEADLINE_MS`): allows slow outbound fetches.
 pub const SERVER_DEADLINE: Duration = Duration::from_secs(60);
@@ -42,13 +41,14 @@ pub async fn handle_fn(
         }
         Err(FnPathError::OutsideServerDir) => return not_found(),
     };
-    let body = read_text_body(method, body, state.config().max_body_bytes).await;
-    let request = marshal_request(method, url, headers, body);
+    let body = read_body(method, body, state.config().max_body_bytes).await;
+    let request = marshal_request(method, url, headers);
 
     let opts = RunOptions {
         deadline: SERVER_DEADLINE,
         source: Some(relpath.clone()),
         user: Some(user_id.to_owned()),
+        body: Some(body),
     };
     let result = state
         .sandbox()
@@ -62,7 +62,7 @@ pub async fn handle_fn(
 /// why; it is also written to the site's logs under `source`.
 pub fn response_for(state: &AppState, site: &str, source: &str, result: RunResult) -> Res {
     match result {
-        RunResult::Ok(json) => match to_response(&json) {
+        RunResult::Ok(reply) => match to_response(reply) {
             Ok(res) => res,
             Err(why) => {
                 if let Err(e) = state.storage().append_log(site, source, "error", &why) {
@@ -88,21 +88,23 @@ fn not_found() -> Res {
     http::error(StatusCode::NOT_FOUND, "not found")
 }
 
-/// The body as text (UTF-8, BOM dropped, invalid sequences replaced); never
-/// read for GET and HEAD. A body over the global cap (only possible when
-/// chunked: a declared length over it was refused up front) or one that fails
-/// mid-read is `""`.
-async fn read_text_body(method: &Method, body: Body, cap: u64) -> String {
+/// The request body's bytes; never read for GET and HEAD. A body over the
+/// global cap (only possible when chunked: a declared length over it was
+/// refused up front) or one that fails mid-read is empty. The handler sees it
+/// as `req.bytes` and, decoded as UTF-8, `req.body` (see the sandbox's
+/// `RunOptions::body`).
+async fn read_body(method: &Method, body: Body, cap: u64) -> Vec<u8> {
     if method == Method::GET || method == Method::HEAD {
-        return String::new();
+        return Vec::new();
     }
     match read_body_capped(body, cap, cap).await {
-        Ok(Some(bytes)) => decode_text(&bytes),
-        _ => String::new(),
+        Ok(Some(bytes)) => bytes.to_vec(),
+        _ => Vec::new(),
     }
 }
 
-/// The `req` object handed to user code.
+/// The `req` object handed to user code, without its body (the sandbox adds
+/// `body` and `bytes` from [`RunOptions::body`]).
 #[derive(serde::Serialize)]
 struct Request<'a> {
     method: &'a str,
@@ -113,11 +115,10 @@ struct Request<'a> {
     /// Lower-cased names; a header sent more than once has its values joined
     /// with `", "` (`"; "` for `cookie`). Values are decoded as UTF-8.
     headers: BTreeMap<String, String>,
-    body: String,
 }
 
 /// The JSON text of the `req` object for this request.
-pub fn marshal_request(method: &Method, url: &Url, headers: &HeaderMap, body: String) -> String {
+pub fn marshal_request(method: &Method, url: &Url, headers: &HeaderMap) -> String {
     let query = url.query_pairs().into_owned().collect();
     let mut hdrs: BTreeMap<String, String> = BTreeMap::new();
     for (name, value) in headers {
@@ -135,13 +136,13 @@ pub fn marshal_request(method: &Method, url: &Url, headers: &HeaderMap, body: St
         path: url.path(),
         query,
         headers: hdrs,
-        body,
     };
     serde_json::to_string(&req).unwrap_or_default()
 }
 
 const DEFAULT_TEXT_TYPE: &str = "text/plain; charset=utf-8";
 const JSON_TYPE: &str = "application/json";
+const BYTES_TYPE: &str = "application/octet-stream";
 
 /// A `{ status?, headers?, body }` descriptor as the sandbox driver hands it
 /// over (from `ctx.json` / `ctx.text` / `ctx.html`, a returned `Response`, or
@@ -156,7 +157,7 @@ struct Descriptor<'a> {
     body: &'a RawValue,
 }
 
-/// The handler's return value (as JSON text) to a response.
+/// What the handler returned to a response.
 ///
 /// An object with a `body` property is a descriptor:
 /// - `status` is an integer from 200 to 599 (default 200);
@@ -164,22 +165,27 @@ struct Descriptor<'a> {
 ///   sent more than once) or a list of `[name, value]` pairs; values are
 ///   strings or numbers; names are case-insensitive and replace the default
 ///   Content-Type;
-/// - a string `body` is sent as is (default `text/plain; charset=utf-8`), any
-///   other JSON value is sent as JSON (default `application/json`), `null` is
-///   an empty body; 204, 205 and 304 never carry a body.
+/// - a string `body` is sent as is (default `text/plain; charset=utf-8`), a
+///   binary one (the reply's `body` bytes, from a `Response`, an
+///   `ArrayBuffer` or a typed array) is sent exactly (default
+///   `application/octet-stream`), any other JSON value is sent as JSON
+///   (default `application/json`), `null` is an empty body; 204, 205 and 304
+///   never carry a body.
 ///
 /// Anything else is sent unchanged as JSON. `Err` says what was invalid.
-pub fn to_response(json: &str) -> Result<Res, String> {
-    let is_descriptor = serde_json::from_str::<HashMap<String, &RawValue>>(json)
+pub fn to_response(reply: Reply) -> Result<Res, String> {
+    let Reply { json, body } = reply;
+    let is_descriptor = serde_json::from_str::<HashMap<String, &RawValue>>(&json)
         .is_ok_and(|fields| fields.contains_key("body"));
     if !is_descriptor {
-        return Ok(http::json(StatusCode::OK, json.to_owned()));
+        return Ok(http::json(StatusCode::OK, json));
     }
-    let d: Descriptor = serde_json::from_str(json).map_err(|e| format!("invalid response: {e}"))?;
-    descriptor_response(d)
+    let d: Descriptor =
+        serde_json::from_str(&json).map_err(|e| format!("invalid response: {e}"))?;
+    descriptor_response(d, body)
 }
 
-fn descriptor_response(d: Descriptor) -> Result<Res, String> {
+fn descriptor_response(d: Descriptor, bytes: Option<Vec<u8>>) -> Result<Res, String> {
     let status = match &d.status {
         None | Some(serde_json::Value::Null) => StatusCode::OK,
         Some(s) => response_status(s)?,
@@ -195,10 +201,13 @@ fn descriptor_response(d: Descriptor) -> Result<Res, String> {
     }
 
     let raw = d.body.get();
-    let (text, default_type) = match serde_json::from_str::<serde_json::Value>(raw) {
-        Ok(serde_json::Value::String(s)) => (s, Some(DEFAULT_TEXT_TYPE)),
-        Ok(serde_json::Value::Null) => (String::new(), None),
-        _ => (raw.to_owned(), Some(JSON_TYPE)),
+    let (body, default_type): (Vec<u8>, _) = match bytes {
+        Some(b) => (b, Some(BYTES_TYPE)),
+        None => match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(serde_json::Value::String(s)) => (s.into_bytes(), Some(DEFAULT_TEXT_TYPE)),
+            Ok(serde_json::Value::Null) => (Vec::new(), None),
+            _ => (raw.as_bytes().to_vec(), Some(JSON_TYPE)),
+        },
     };
     if let Some(ct) = default_type
         && !headers.contains_key(header::CONTENT_TYPE)
@@ -210,7 +219,7 @@ fn descriptor_response(d: Descriptor) -> Result<Res, String> {
     let mut res = axum::http::Response::new(if null_body {
         Body::empty()
     } else {
-        Body::from(text)
+        Body::from(body)
     });
     *res.status_mut() = status;
     *res.headers_mut() = headers;
@@ -311,7 +320,15 @@ mod tests {
     }
 
     fn ok(json: &str) -> Res {
-        to_response(json).unwrap_or_else(|e| panic!("{json}: {e}"))
+        to_response(json.into()).unwrap_or_else(|e| panic!("{json}: {e}"))
+    }
+
+    fn ok_bytes(json: &str, body: &[u8]) -> Res {
+        let reply = Reply {
+            json: json.to_owned(),
+            body: Some(body.to_vec()),
+        };
+        to_response(reply).unwrap_or_else(|e| panic!("{json}: {e}"))
     }
 
     #[tokio::test]
@@ -408,7 +425,7 @@ mod tests {
             (r#"{"headers":[["x"]],"body":"x"}"#, r#"invalid response header ["x"]: must be a [name, value] pair"#),
             (r#"{"headers":"ab","body":"x"}"#, r#"invalid response headers "ab": must be an object or a list of [name, value] pairs"#),
         ] {
-            assert_eq!(to_response(json).err().as_deref(), Some(why), "{json}");
+            assert_eq!(to_response(json.into()).err().as_deref(), Some(why), "{json}");
         }
     }
 
@@ -422,7 +439,8 @@ mod tests {
             "0", "99", "100", "101", "199", "600", "999", "201.5", "-1", "true", r#""201""#, "[]",
             "{}",
         ] {
-            let err = to_response(&format!(r#"{{"status":{st},"body":"x"}}"#)).expect_err(st);
+            let err = to_response(format!(r#"{{"status":{st},"body":"x"}}"#).as_str().into())
+                .expect_err(st);
             assert_eq!(
                 err,
                 format!("invalid response status {st}: must be an integer from 200 to 599")
@@ -464,8 +482,7 @@ mod tests {
             HeaderValue::from_bytes("café".as_bytes()).expect("hv"),
         );
         let req: serde_json::Value =
-            serde_json::from_str(&marshal_request(&Method::POST, &url, &h, "hi".to_owned()))
-                .expect("json");
+            serde_json::from_str(&marshal_request(&Method::POST, &url, &h)).expect("json");
         assert_eq!(
             req,
             serde_json::json!({
@@ -473,37 +490,58 @@ mod tests {
                 "path": "/__fn/sp%20ace",
                 "query": { "b": "1", "a": "3", "c": "", "%zz": "\u{fffd}", " x": "a b", "empty": "" },
                 "headers": { "host": "s.localhost", "x-dup": "1, 2", "cookie": "a=1; b=2", "x-utf8": "café" },
-                "body": "hi",
             })
         );
         let json = marshal_request(
             &Method::GET,
             &Url::parse("http://s.localhost/__fn").expect("url"),
             &HeaderMap::new(),
-            String::new(),
         );
         assert_eq!(
             json,
-            r#"{"method":"GET","path":"/__fn","query":{},"headers":{},"body":""}"#
+            r#"{"method":"GET","path":"/__fn","query":{},"headers":{}}"#
         );
     }
 
     #[tokio::test]
-    async fn bodies_are_read_as_text_except_for_get_and_head() {
-        assert_eq!(read_text_body(&Method::GET, Body::from("x"), 10).await, "");
-        assert_eq!(read_text_body(&Method::HEAD, Body::from("x"), 10).await, "");
+    async fn bodies_are_read_as_bytes_except_for_get_and_head() {
+        assert_eq!(read_body(&Method::GET, Body::from("x"), 10).await, b"");
+        assert_eq!(read_body(&Method::HEAD, Body::from("x"), 10).await, b"");
         assert_eq!(
-            read_text_body(&Method::POST, Body::from("\u{feff}bom body"), 100).await,
-            "bom body"
+            read_body(&Method::POST, Body::from("\u{feff}bom body"), 100).await,
+            "\u{feff}bom body".as_bytes()
         );
         assert_eq!(
-            read_text_body(&Method::DELETE, Body::from(vec![0x68, 0x69, 0xff]), 100).await,
-            "hi\u{fffd}"
+            read_body(&Method::DELETE, Body::from(vec![0x68, 0x69, 0xff]), 100).await,
+            [0x68, 0x69, 0xff]
         );
         // Over the cap: as if reading threw.
         assert_eq!(
-            read_text_body(&Method::PUT, Body::from("0123456789x"), 10).await,
-            ""
+            read_body(&Method::PUT, Body::from("0123456789x"), 10).await,
+            b""
         );
+    }
+
+    #[tokio::test]
+    async fn binary_bodies_are_sent_exactly() {
+        let bytes = [0u8, 0xff, 0x80, b'\n', 0xc3];
+        let res = ok_bytes(r#"{"status":201,"headers":[],"body":null}"#, &bytes);
+        assert_eq!(res.status(), 201);
+        assert_eq!(
+            res.headers().get(header::CONTENT_TYPE).map(HeaderValue::as_bytes),
+            Some(&b"application/octet-stream"[..])
+        );
+        let body = res.into_body().collect().await.expect("body").to_bytes();
+        assert_eq!(&body[..], bytes);
+        // A given content-type wins; null-body statuses still drop the bytes.
+        let (_, h, b) = parts(ok_bytes(
+            r#"{"headers":{"content-type":"image/png"},"body":null}"#,
+            b"\x89PNG",
+        ))
+        .await;
+        assert_eq!(header(&h, "content-type"), ["image/png"]);
+        assert_eq!(b, "\u{fffd}PNG");
+        let (s, _, b) = parts(ok_bytes(r#"{"status":204,"body":null}"#, b"x")).await;
+        assert_eq!((s, b.as_str()), (204, ""));
     }
 }

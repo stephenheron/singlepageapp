@@ -3,10 +3,17 @@
 //! The worker's event loop, timers, async host work, deadlines and the context
 //! pool are engine-agnostic and only talk to these traits.
 //!
-//! An engine exposes the `__host_*` functions (names and argument conventions
-//! are part of the sandbox contract; see [`HostCalls`]), evaluates the runtime,
-//! prelude and the user's module, starts calls through the driver, runs pending
-//! jobs and settles the promises of async host calls by [`OpId`].
+//! An engine exposes the `__host_*` functions the runtime, the prelude and the
+//! bundler's `node:crypto` shim call (see [`HostCalls`] and
+//! `docs/host-calls.md`), evaluates the runtime, prelude and the user's
+//! module, starts calls through the driver, runs pending jobs and settles the
+//! promises of async host calls by [`OpId`].
+//!
+//! Every host call is expressible as bytes in, bytes out: arguments and
+//! results are strings, numbers, byte arrays and small records of those
+//! ([`FetchRequest`], [`FetchResponse`]), never engine values, so an engine
+//! behind a stronger boundary (QuickJS under wasmtime) can marshal them as
+//! bytes.
 
 use std::rc::Rc;
 use std::sync::Arc;
@@ -15,12 +22,16 @@ use std::time::Instant;
 
 pub(crate) mod quickjs;
 
+pub(crate) use crate::fetch::{FetchRequest, FetchResponse};
+
 /// Identifies one pending async host call (a fetch or a sleep) whose promise
 /// the worker settles later.
 pub(crate) type OpId = u64;
 
-/// The host functions every engine installs on the global object. Called
-/// synchronously from JS on the worker thread; must not panic.
+/// The host functions that need the worker's state, which every engine
+/// installs on the global object. Called synchronously from JS on the worker
+/// thread; must not panic. (The stateless ones, crypto and text, call
+/// `crate::crypto` and `crate::text` directly.)
 pub(crate) trait HostCalls {
     /// `__host_kv_get(key)` -> string | null
     fn kv_get(&self, key: &str) -> Result<Option<String>, String>;
@@ -30,21 +41,16 @@ pub(crate) trait HostCalls {
     fn kv_set_class(&self, key: &str, class: &str) -> Result<(), String>;
     /// `__host_kv_remove(key)`
     fn kv_remove(&self, key: &str) -> Result<(), String>;
-    /// `__host_kv_keys()` -> JSON array text
-    fn kv_keys(&self) -> Result<String, String>;
+    /// `__host_kv_keys()` -> string[]
+    fn kv_keys(&self) -> Result<Vec<String>, String>;
     /// `__host_log(level, message)`
     fn log(&self, level: &str, message: &str);
-    /// `__host_crypto(json)` -> json
-    fn crypto(&self, args_json: &str) -> String;
-    /// `__host_random(n)` -> base64
-    fn random(&self, n: f64) -> String;
-    /// `__host_uuid()` -> string
-    fn uuid(&self) -> String;
-    /// `__host_fetch(json)` -> Promise<json>: start the request; the worker
-    /// settles the op with the response JSON.
-    fn start_fetch(&self, args_json: String) -> OpId;
-    /// `__host_sleep(json)` -> Promise<"fired" | "cancelled">
-    fn start_sleep(&self, args_json: &str) -> Result<OpId, String>;
+    /// `__host_fetch(request)` -> Promise<response>: start the request; the
+    /// worker settles the op with [`Settlement::Fetch`].
+    fn start_fetch(&self, req: FetchRequest) -> OpId;
+    /// `__host_sleep(id, ms)` -> Promise<"fired" | "cancelled">; the worker
+    /// settles the op with [`Settlement::Sleep`].
+    fn start_sleep(&self, id: f64, ms: f64) -> OpId;
     /// `__host_clear_sleep(id)`
     fn clear_sleep(&self, id: f64);
     /// Module normaliser: site-relative name or the exact error message.
@@ -104,11 +110,19 @@ impl Interrupt {
     }
 }
 
+/// How an async host call ended.
+pub(crate) enum Settlement {
+    /// A sleep: "fired", or "cancelled" (cleared, or cut off at the deadline).
+    Sleep(&'static str),
+    /// A fetch: the response, or why it failed (the promise rejects).
+    Fetch(Result<FetchResponse, String>),
+}
+
 /// Where the driver promise of the current call stands.
 pub(crate) enum CallStatus {
     Pending,
-    /// The JSON text the driver resolved to, or the error message.
-    Done(Result<String, String>),
+    /// What the driver resolved to, or the error message.
+    Done(Result<crate::Reply, String>),
 }
 
 /// A live engine context, entered for the worker's whole lifetime.
@@ -123,19 +137,26 @@ pub(crate) trait Session {
         entry_name: &str,
         entry_source: &str,
     ) -> Result<(), String>;
-    /// Set `__input` / `__user` / `__env` and evaluate the driver.
-    fn start_call(
-        &mut self,
-        driver: &str,
-        input: &str,
-        user: &str,
-        env_json: &str,
-    ) -> Result<(), String>;
+    /// Set the call's globals (`__input`, `__body`, `__user`, `__env`) and
+    /// evaluate the driver.
+    fn start_call(&mut self, driver: &str, call: &CallInput<'_>) -> Result<(), String>;
     /// Run pending jobs (promise reactions) until the queue is empty.
     fn run_jobs(&mut self);
     fn call_status(&mut self) -> CallStatus;
-    /// Resolve the promise of async host call `op` with `value`.
-    fn settle(&mut self, op: OpId, value: &str);
+    /// Settle the promise of async host call `op`.
+    fn settle(&mut self, op: OpId, outcome: Settlement);
+}
+
+/// What one call hands the driver.
+pub(crate) struct CallInput<'a> {
+    /// JSON text of the handler's first argument.
+    pub input: &'a str,
+    /// The request body (`/__fn`), which the driver exposes on the input.
+    pub body: Option<&'a [u8]>,
+    /// The verified caller id, or "" for none.
+    pub user: &'a str,
+    /// JSON text of `ctx.env`.
+    pub env_json: &'a str,
 }
 
 pub(crate) trait Engine {

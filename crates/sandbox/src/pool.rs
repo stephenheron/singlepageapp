@@ -435,6 +435,7 @@ impl Sandbox {
         let (reply_tx, reply_rx) = oneshot::channel();
         let mut job = Some(Job {
             input: input_json.to_owned(),
+            body: opts.body,
             user: opts.user.unwrap_or_default(),
             source: opts.source.unwrap_or_else(|| "server".to_owned()),
             deadline: opts.deadline,

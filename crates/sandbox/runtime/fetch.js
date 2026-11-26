@@ -1,8 +1,11 @@
 // Headers / Request / Response from whatwg-fetch, plus a `fetch` that sends the
 // request to the host (src/fetch.rs, which applies the SSRF guard)
-// instead of whatwg-fetch's XMLHttpRequest one.
+// instead of whatwg-fetch's XMLHttpRequest one. Bodies cross as bytes:
+//
+//   __host_fetch({ url, method, headers: [[name, value]], body: Uint8Array | null, redirect })
+//     -> Promise<{ status, statusText, url, redirected, headers, body: Uint8Array | null }>
+//     (rejects with the reason the request failed)
 import { Headers, Request, Response } from "whatwg-fetch";
-import { bytesToB64, b64ToBytes } from "./host-bridges.js";
 
 // --- Small fixes on top of whatwg-fetch -----------------------------------------
 // It targets browsers with Blob/FileReader, which the sandbox doesn't have.
@@ -75,39 +78,35 @@ async function fetch(input, init = {}) {
     throw new TypeError("FormData bodies aren't supported in server code; send a string, URLSearchParams or bytes");
   }
 
-  const payload = {
+  const request = {
     url: req.url,
     method: req.method,
     headers: [...req.headers],
+    body: null,
     redirect: init.redirect || (input && input.redirect) || "follow",
   };
   if (req._bodyInit != null) {
-    if (req._bodyArrayBuffer) payload.bodyB64 = bytesToB64(new Uint8Array(await req.arrayBuffer()));
-    else payload.body = req._bodyText;
+    request.body = req._bodyArrayBuffer ? new Uint8Array(await req.arrayBuffer()) : new TextEncoder().encode(req._bodyText);
   }
 
   // An abort settles the caller's promise now; the host request still runs to
   // completion in the background and its result is dropped.
-  const pending = __host_fetch(JSON.stringify(payload)).then((j) => JSON.parse(j));
+  const pending = __host_fetch(request);
   const raw = await new Promise((resolve, reject) => {
     const onAbort = () => reject(signal.reason);
     if (signal) signal.addEventListener("abort", onAbort);
     pending.then(
       (v) => (signal && signal.removeEventListener("abort", onAbort), resolve(v)),
-      (e) => (signal && signal.removeEventListener("abort", onAbort), reject(e)),
+      (e) => (signal && signal.removeEventListener("abort", onAbort), reject(new TypeError(`fetch failed: ${e.message}`))),
     );
   });
-  if (raw.error) throw new TypeError(`fetch failed: ${raw.error}`);
 
-  const body = raw.bodyB64 !== undefined ? b64ToBytes(raw.bodyB64) : raw.body;
   const inRange = raw.status >= 200 && raw.status <= 599;
-  const res = new Response(body, { status: inRange ? raw.status : 200, statusText: raw.statusText, headers: raw.headers, url: raw.url });
+  const res = new Response(raw.body, { status: inRange ? raw.status : 200, statusText: raw.statusText, headers: raw.headers, url: raw.url });
   if (!inRange) {
     res.status = raw.status;
     res.ok = false;
   }
-  // whatwg-fetch adds a text/plain content-type for string bodies; keep the server's.
-  if (!raw.headers.some(([k]) => k === "content-type")) res.headers.delete("content-type");
   res.redirected = !!raw.redirected;
   res.type = "basic";
   return res;

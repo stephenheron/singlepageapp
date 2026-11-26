@@ -62,8 +62,8 @@ impl SandboxEnv {
 /// The parsed `body` of a `ctx.json(...)` response; panics unless `Ok`.
 pub fn body(r: &RunResult) -> Value {
     match r {
-        RunResult::Ok(json) => {
-            let v: Value = serde_json::from_str(json).unwrap();
+        RunResult::Ok(reply) => {
+            let v: Value = serde_json::from_str(&reply.json).unwrap();
             match v.get("body").and_then(Value::as_str) {
                 Some(b) => serde_json::from_str(b).unwrap_or(Value::String(b.into())),
                 None => v,

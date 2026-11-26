@@ -1,6 +1,7 @@
-// Web APIs inside the sandbox, the SSRF-guarded fetch, and the raw __host_*
-// functions deployed bundles call directly (first ported from the Bun server's
-// sandbox tests), run through /__fn against a real server.
+// Web APIs inside the sandbox, the SSRF-guarded fetch, and the __host_*
+// functions the runtime and the bundler's node:crypto shim call (first ported
+// from the Bun server's sandbox tests), run through /__fn against a real
+// server.
 //
 // fetch reaches a local target server through SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
@@ -8,6 +9,8 @@ import { createHash, createHmac } from "node:crypto";
 import { startServer, NETWORK, type TestServer, type CreatedSite } from "./harness.ts";
 
 const FIVE_MB = 5 * 1024 * 1024;
+// Every byte value, and not valid UTF-8.
+const BINARY_5MB = Uint8Array.from({ length: FIVE_MB }, (_, i) => (i * 7) % 256);
 
 let target: ReturnType<typeof Bun.serve>;
 let origin: string;
@@ -36,6 +39,8 @@ beforeAll(async () => {
         }
         case "/binary":
           return new Response(new Uint8Array([0, 255, 128, 7]));
+        case "/binary-5mb":
+          return new Response(BINARY_5MB);
         case "/redirect":
           return new Response(null, { status: 302, headers: { location: "/json" } });
         case "/redirect-307":
@@ -307,39 +312,44 @@ describe("web APIs", () => {
   });
 });
 
-describe("__host_* functions (called directly by deployed bundles)", () => {
-  test("__host_crypto digest and hmac: JSON in, JSON out", async () => {
+describe("__host_* functions (bytes in, bytes out)", () => {
+  test("__host_digest, __host_hmac and __host_hmac_verify take and return Uint8Arrays", async () => {
     const v = await run(`
+      const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+      const enc = new TextEncoder();
+      const mac = __host_hmac("SHA-512", enc.encode("k"), enc.encode("msg"));
+      let bad = null;
+      try { __host_digest("SHA-256", "abc"); } catch (e) { bad = e.constructor.name + ": " + e.message; }
       return {
-        digest: __host_crypto(JSON.stringify({ op: "digest", hash: "sha256", dataB64: btoa("abc") })),
-        hmac: __host_crypto(JSON.stringify({ op: "hmac", hash: "sha512", keyB64: btoa("k"), dataB64: btoa("msg") })),
-        sha1: __host_crypto(JSON.stringify({ op: "digest", hash: "sha1", dataB64: "" })),
-        badHash: __host_crypto(JSON.stringify({ op: "digest", hash: "md5", dataB64: "" })),
-        badJson: JSON.parse(__host_crypto("{nope")),
-        type: typeof __host_crypto,
+        digest: hex(__host_digest("SHA-256", enc.encode("abc"))),
+        hmac: hex(mac), isU8: mac instanceof Uint8Array,
+        verifies: __host_hmac_verify("SHA-512", enc.encode("k"), enc.encode("msg"), mac),
+        tampered: __host_hmac_verify("SHA-512", enc.encode("k"), enc.encode("msG"), mac),
+        bad,
       };`);
-    expect(v.digest).toBe(JSON.stringify({ b64: createHash("sha256").update("abc").digest("base64") }));
-    expect(v.hmac).toBe(JSON.stringify({ b64: createHmac("sha512", "k").update("msg").digest("base64") }));
-    expect(v.sha1).toBe(JSON.stringify({ b64: createHash("sha1").update("").digest("base64") }));
-    expect(v.badHash).toBe('{"error":"unsupported hash md5"}');
-    expect(typeof v.badJson.error).toBe("string"); // message text is engine-specific
-    expect(v.type).toBe("function");
+    expect(v).toEqual({
+      digest: createHash("sha256").update("abc").digest("hex"),
+      hmac: createHmac("sha512", "k").update("msg").digest("hex"),
+      isU8: true,
+      verifies: true,
+      tampered: false,
+      bad: "TypeError: data must be a Uint8Array",
+    });
   });
 
-  test("__host_random(n) returns n random bytes as base64, clamped to [0, 65536]", async () => {
+  test("__host_random(n) returns n random bytes, n at most 65536", async () => {
     const v = await run(`
-      const len = (b64) => atob(b64).length;
+      const err = (n) => { try { __host_random(n); return null; } catch (e) { return e.constructor.name; } };
       return {
-        sixteen: len(__host_random(16)), zero: __host_random(0), neg: __host_random(-5),
-        frac: len(__host_random(3.9)), huge: len(__host_random(1e9)),
-        differs: __host_random(32) !== __host_random(32), type: typeof __host_random(1),
+        lens: [__host_random(16).length, __host_random(0).length, __host_random(65536).length],
+        differs: __host_random(32).join() !== __host_random(32).join(),
+        errors: [err(-1), err(3.5), err(65537), err("8")],
+        uuid: __host_uuid(),
       };`);
-    expect(v).toEqual({ sixteen: 16, zero: "", neg: "", frac: 3, huge: 65536, differs: true, type: "string" });
-  });
-
-  test("__host_uuid returns a v4 UUID", async () => {
-    const v = await run(`return __host_uuid();`);
-    expect(v).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+    expect(v.lens).toEqual([16, 0, 65536]);
+    expect(v.differs).toBe(true);
+    expect(v.errors).toEqual(["RangeError", "RangeError", "RangeError", "TypeError"]);
+    expect(v.uuid).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   });
 
   test("the full host function surface is present", async () => {
@@ -347,8 +357,10 @@ describe("__host_* functions (called directly by deployed bundles)", () => {
       return Object.getOwnPropertyNames(globalThis).filter((k) => k.startsWith("__host_")).sort();`);
     expect(v).toEqual([
       "__host_clear_sleep",
-      "__host_crypto",
+      "__host_digest",
       "__host_fetch",
+      "__host_hmac",
+      "__host_hmac_verify",
       "__host_kv_get",
       "__host_kv_keys",
       "__host_kv_remove",
@@ -361,14 +373,16 @@ describe("__host_* functions (called directly by deployed bundles)", () => {
     ]);
   });
 
-  test("__host_fetch: JSON request in, JSON response out", async () => {
+  test("__host_fetch: a request object in, a response object with a byte body out", async () => {
     const v = await run(`
-      const out = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/json" })));
-      const bin = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/binary" })));
-      const blocked = JSON.parse(await __host_fetch(JSON.stringify({ url: "http://10.0.0.1/" })));
-      const posted = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/echo", method: "POST", bodyB64: btoa("\\u0000\\u00ff"), headers: [["x-custom", "c"]] })));
-      return { out, bin, blocked, posted };`);
-    expect(Object.keys(v.out)).toEqual(["status", "statusText", "url", "redirected", "headers", "body"]);
+      const mk = (url, more) => ({ url, method: "GET", headers: [], body: null, redirect: "follow", ...more });
+      const out = await __host_fetch(mk(origin + "/json"));
+      const bin = await __host_fetch(mk(origin + "/binary"));
+      const posted = await __host_fetch(mk(origin + "/echo", { method: "POST", body: new Uint8Array([0, 255]), headers: [["x-custom", "c"]] }));
+      let blocked = null;
+      try { await __host_fetch(mk("http://10.0.0.1/")); } catch (e) { blocked = e.message; }
+      return { keys: Object.keys(out), out: { ...out, body: new TextDecoder().decode(out.body) }, bin: [...bin.body], posted: [...posted.body], postedHeaders: posted.headers, blocked };`);
+    expect(v.keys).toEqual(["status", "statusText", "url", "redirected", "headers", "body"]);
     expect(v.out.status).toBe(200);
     expect(v.out.statusText).toBe("OK");
     expect(v.out.url).toBe(`${origin}/json`);
@@ -377,11 +391,10 @@ describe("__host_* functions (called directly by deployed bundles)", () => {
     expect(v.out.headers).toContainEqual(["x-test", "yes"]);
     expect(v.out.headers).toContainEqual(["content-type", "application/json;charset=utf-8"]);
     expect(v.out.headers.some(([k]: [string]) => k === "content-length")).toBe(false);
-    expect(v.bin.body).toBeUndefined();
-    expect(v.bin.bodyB64).toBe(Buffer.from([0, 255, 128, 7]).toString("base64"));
-    expect(v.blocked).toEqual({ error: "host not allowed (10.0.0.1)" });
-    expect(v.posted.headers).toContainEqual(["x-custom", "c"]);
-    expect(v.posted.bodyB64).toBe(Buffer.from([0, 255]).toString("base64"));
+    expect(v.bin).toEqual([0, 255, 128, 7]);
+    expect(v.posted).toEqual([0, 255]);
+    expect(v.postedHeaders).toContainEqual(["x-custom", "c"]);
+    expect(v.blocked).toBe("host not allowed (10.0.0.1)");
   });
 });
 
@@ -427,6 +440,26 @@ describe("fetch", () => {
       form: { m: "POST", ct: "application/x-www-form-urlencoded;charset=UTF-8", c: "", bytes: [...Buffer.from("a=b+c")] },
       bin: { m: "POST", ct: "", c: "", bytes: [0, 200, 255] },
     });
+  });
+
+  test("5 MB of binary data comes through arrayBuffer() exactly", async () => {
+    const v = await run(`
+      const t = Date.now();
+      const bytes = new Uint8Array(await (await fetch(origin + "/binary-5mb")).arrayBuffer());
+      const ms = Date.now() - t;
+      const hex = [...new Uint8Array(await crypto.subtle.digest("SHA-256", bytes))].map((b) => b.toString(16).padStart(2, "0")).join("");
+      return { len: bytes.length, hex, fast: ms < 2000 };`);
+    expect(v).toEqual({ len: FIVE_MB, hex: createHash("sha256").update(BINARY_5MB).digest("hex"), fast: true });
+  });
+
+  test("a fetched binary Response returned by a handler is sent byte for byte", async () => {
+    await srv.upload(s.name, s.deployKey, "server/proxy.js", `export default () => fetch(${JSON.stringify(origin)} + "/binary-5mb");`);
+    const r = await srv.fn(s.name, "/proxy");
+    expect(r.status).toBe(200);
+    expect(r.headers.get("content-type")).toBe("application/octet-stream");
+    const got = new Uint8Array(await r.arrayBuffer());
+    expect(got.length).toBe(FIVE_MB);
+    expect(Buffer.from(got).equals(Buffer.from(BINARY_5MB))).toBe(true);
   });
 
   test("binary and compressed responses", async () => {
@@ -510,13 +543,11 @@ describe("fetch", () => {
   });
 
   test("the 5 MB response cap", async () => {
-    // text(), not arrayBuffer(): converting a multi-MB string body to bytes runs
-    // the pure-JS TextEncoder and takes longer than the 60 s deadline.
-    // QUIRK: (performance) e.g. `await (await fetch(big)).arrayBuffer()` on 5 MB of text.
     const v = await run(`
-      const tryIt = async (p) => { try { return (await (await fetch(origin + p)).text()).length; } catch (e) { return e.message; } };
-      return [await tryIt("/exact-5mb"), await tryIt("/over-5mb"), await tryIt("/over-5mb-chunked")];`);
-    expect(v).toEqual([FIVE_MB, "fetch failed: response too large", "fetch failed: response too large"]);
+      const tryIt = async (p) => { try { return (await (await fetch(origin + p)).arrayBuffer()).byteLength; } catch (e) { return e.message; } };
+      const text = (await (await fetch(origin + "/exact-5mb")).text()).length;
+      return [await tryIt("/exact-5mb"), text, await tryIt("/over-5mb"), await tryIt("/over-5mb-chunked")];`);
+    expect(v).toEqual([FIVE_MB, FIVE_MB, "fetch failed: response too large", "fetch failed: response too large"]);
   });
 
   test("AbortSignal.timeout and AbortController abort a slow request", async () => {

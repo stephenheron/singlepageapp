@@ -30,9 +30,9 @@ use tokio::sync::oneshot;
 
 use crate::RunResult;
 use crate::config::SandboxConfig;
-use crate::crypto;
 use crate::engine::{
-    ActiveEngine, CallStatus, Engine, HostCalls, Interrupt, Limits, OpId, Session,
+    ActiveEngine, CallInput, CallStatus, Engine, FetchRequest, FetchResponse, HostCalls, Interrupt,
+    Limits, OpId, Session, Settlement,
 };
 use crate::fetch::Fetcher;
 use crate::host::SandboxHost;
@@ -44,13 +44,14 @@ pub(crate) type Deps = Arc<Mutex<HashMap<PathBuf, Option<SystemTime>>>>;
 
 pub(crate) enum Msg {
     Run(Job),
-    /// An async host call finished with this JSON result.
-    OpDone(OpId, String),
+    /// A fetch finished.
+    FetchDone(OpId, Result<FetchResponse, String>),
     Shutdown,
 }
 
 pub(crate) struct Job {
     pub input: String,
+    pub body: Option<Vec<u8>>,
     pub user: String,
     pub source: String,
     pub deadline: Duration,
@@ -224,7 +225,7 @@ impl Worker<'_> {
             job = loop {
                 match self.rx.recv() {
                     Ok(Msg::Run(j)) => break j,
-                    Ok(Msg::OpDone(..)) => continue, // abandoned work; nothing is pending when idle
+                    Ok(Msg::FetchDone(..)) => continue, // abandoned work; nothing is pending when idle
                     Ok(Msg::Shutdown) | Err(_) => return,
                 }
             };
@@ -247,16 +248,19 @@ impl Worker<'_> {
         self.interrupt.reset_fired();
         self.interrupt.set_limit(deadline);
         let env = env_json(&self.spec.host.read_env(&self.spec.site));
-        let outcome = match self
-            .session
-            .start_call(js::DRIVER, &job.input, &job.user, &env)
-        {
+        let call = CallInput {
+            input: &job.input,
+            body: job.body.as_deref(),
+            user: &job.user,
+            env_json: &env,
+        };
+        let outcome = match self.session.start_call(js::DRIVER, &call) {
             Err(msg) => self.error_result(msg),
             Ok(()) => loop {
                 self.session.run_jobs();
                 if let CallStatus::Done(r) = self.session.call_status() {
                     break match r {
-                        Ok(json) => RunResult::Ok(json),
+                        Ok(reply) => RunResult::Ok(reply),
                         Err(msg) => self.error_result(msg),
                     };
                 }
@@ -294,12 +298,12 @@ impl Worker<'_> {
     /// Deliver the next event to the session, waiting for one until `limit`.
     fn wait(&mut self, limit: Instant) -> Wait {
         if let Some((op, outcome)) = self.host.pop_ready() {
-            self.session.settle(op, outcome);
+            self.session.settle(op, Settlement::Sleep(outcome));
             return Wait::Progress;
         }
         let now = Instant::now();
         if let Some((op, outcome)) = self.host.pop_due_timer(now) {
-            self.session.settle(op, outcome);
+            self.session.settle(op, Settlement::Sleep(outcome));
             return Wait::Progress;
         }
         if now >= limit {
@@ -307,9 +311,9 @@ impl Worker<'_> {
         }
         let wake = self.host.next_timer_due().map_or(limit, |t| t.min(limit));
         match self.rx.recv_timeout(wake.saturating_duration_since(now)) {
-            Ok(Msg::OpDone(op, json)) => {
+            Ok(Msg::FetchDone(op, outcome)) => {
                 if self.host.finish_fetch(op) {
-                    self.session.settle(op, &json);
+                    self.session.settle(op, Settlement::Fetch(outcome));
                 }
             }
             Ok(Msg::Run(j)) => {
@@ -485,9 +489,8 @@ impl HostCalls for WorkerHost {
         self.host.kv_remove(&self.site, key).map_err(|e| e.message)
     }
 
-    fn kv_keys(&self) -> Result<String, String> {
-        let keys = self.host.kv_keys(&self.site).map_err(|e| e.message)?;
-        serde_json::to_string(&keys).map_err(|e| e.to_string())
+    fn kv_keys(&self) -> Result<Vec<String>, String> {
+        self.host.kv_keys(&self.site).map_err(|e| e.message)
     }
 
     fn log(&self, level: &str, message: &str) {
@@ -495,25 +498,13 @@ impl HostCalls for WorkerHost {
             .append_log(&self.site, &self.source.borrow(), level, message);
     }
 
-    fn crypto(&self, args_json: &str) -> String {
-        crypto::host_crypto(args_json)
-    }
-
-    fn random(&self, n: f64) -> String {
-        crypto::host_random(n)
-    }
-
-    fn uuid(&self) -> String {
-        crypto::host_uuid()
-    }
-
-    fn start_fetch(&self, args_json: String) -> OpId {
+    fn start_fetch(&self, req: FetchRequest) -> OpId {
         let op = self.op();
         let tx = self.tx.clone();
         let fetcher = self.fetcher.clone();
         let task = async move {
-            let out = fetcher.fetch(args_json).await;
-            let _ = tx.send(Msg::OpDone(op, out));
+            let out = fetcher.fetch(req).await;
+            let _ = tx.send(Msg::FetchDone(op, out));
         };
         match self.rt.borrow().as_ref() {
             Some(rt) => {
@@ -524,9 +515,9 @@ impl HostCalls for WorkerHost {
             }
             None => {
                 // run_module was polled outside a tokio runtime.
-                let _ = self.tx.send(Msg::OpDone(
+                let _ = self.tx.send(Msg::FetchDone(
                     op,
-                    r#"{"error":"no async runtime for fetch"}"#.to_owned(),
+                    Err("no async runtime for fetch".to_owned()),
                 ));
                 let mut p = self.pending.borrow_mut();
                 p.fetches.insert(op, None);
@@ -536,18 +527,9 @@ impl HostCalls for WorkerHost {
         op
     }
 
-    fn start_sleep(&self, args_json: &str) -> Result<OpId, String> {
-        let v: serde_json::Value = serde_json::from_str(args_json).map_err(|e| e.to_string())?;
-        let js_id = v
-            .get("id")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(f64::NAN)
-            .to_bits();
-        let ms = v
-            .get("ms")
-            .and_then(serde_json::Value::as_f64)
-            .unwrap_or(f64::NAN)
-            .max(0.0);
+    fn start_sleep(&self, id: f64, ms: f64) -> OpId {
+        let js_id = id.to_bits();
+        let ms = ms.max(0.0);
         let now = Instant::now();
         let until = self.run_deadline.get().saturating_duration_since(now);
         let until_ms = until.as_secs_f64() * 1000.0;
@@ -571,7 +553,7 @@ impl HostCalls for WorkerHost {
         );
         p.sleeps.insert(js_id, op);
         self.sync_inflight(&p);
-        Ok(op)
+        op
     }
 
     fn clear_sleep(&self, id: f64) {

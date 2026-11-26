@@ -1,10 +1,20 @@
 //! The rquickjs (native quickjs-ng) engine.
 //!
 //! Teardown order is what keeps `JS_FreeRuntime` sound: the session's JS values
-//! (the pending-op resolvers, the call promise) are dropped inside
-//! `Context::with`, then the `Context`, then the `Runtime`. No JS value is ever
-//! stored outside the session, and host functions only capture Rust state
-//! (`Rc<dyn HostCalls>` and the resolver map, which is emptied first).
+//! (the pending-op resolvers, the call promise, the captured `toBase64`) are
+//! dropped inside `Context::with`, then the `Context`, then the `Runtime`. No
+//! JS value is ever stored outside the session, and host functions only
+//! capture Rust state (`Rc<dyn HostCalls>`) and the session's shared cells,
+//! which are emptied first.
+//!
+//! Bytes cross the boundary as `Uint8Array`s. From Rust to JS they are copied
+//! into a new array allocated on the engine's heap (so they count against the
+//! context's memory limit). From JS to Rust, rquickjs offers no safe way to
+//! read typed-array memory (`as_bytes` is `unsafe`, and this crate forbids
+//! `unsafe`), so [`Bytes::read`] has the engine's native
+//! `Uint8Array.prototype.toBase64` (captured before any site code runs)
+//! encode the array and decodes that in Rust: two linear passes in native
+//! code, a few milliseconds for 5 MB.
 
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -12,7 +22,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use rquickjs::context::EvalOptions;
-use rquickjs::function::Rest;
+use rquickjs::function::{Rest, This};
 use rquickjs::loader::{ImportAttributes, Loader, Resolver};
 use rquickjs::module::Declared;
 use rquickjs::prelude::Coerced;
@@ -24,8 +34,12 @@ use rquickjs::{
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 
-use super::{CallStatus, Engine, HostCalls, Interrupt, Limits, OpId, Session};
-use crate::text;
+use super::{
+    CallInput, CallStatus, Engine, FetchRequest, FetchResponse, HostCalls, Interrupt, Limits, OpId,
+    Session, Settlement,
+};
+use crate::crypto::{self, Hash};
+use crate::{Reply, text};
 
 pub(crate) struct QuickJs;
 
@@ -45,6 +59,9 @@ type Intrinsics = (
     rquickjs::context::intrinsic::Promise,
     rquickjs::context::intrinsic::WeakRef,
 );
+
+/// The most `[name, value]` pairs a fetch request may carry.
+const MAX_FETCH_HEADERS: usize = 1000;
 
 struct HostResolver(Rc<dyn HostCalls>);
 struct HostLoader(Rc<dyn HostCalls>);
@@ -86,6 +103,64 @@ fn throw_error(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
     }
 }
 
+/// Throw `new TypeError(message)`.
+fn throw_type(ctx: &Ctx<'_>, message: &str) -> rquickjs::Error {
+    Exception::throw_type(ctx, message)
+}
+
+/// Copies bytes between JS `Uint8Array`s and Rust (see the module docs).
+#[derive(Clone)]
+struct Bytes<'js>(Rc<RefCell<Option<Function<'js>>>>);
+
+impl<'js> Bytes<'js> {
+    /// Capture `Uint8Array.prototype.toBase64` (before any site code runs).
+    fn capture(ctx: &Ctx<'js>) -> rquickjs::Result<Self> {
+        let proto: Object = ctx
+            .globals()
+            .get::<_, Object>("Uint8Array")?
+            .get("prototype")?;
+        Ok(Self(Rc::new(RefCell::new(Some(proto.get("toBase64")?)))))
+    }
+
+    fn clear(&self) {
+        let f = self.0.borrow_mut().take();
+        drop(f);
+    }
+
+    /// The bytes of `v`, which must be a `Uint8Array` (or a subclass, like
+    /// `Buffer`); `what` names the argument in the TypeError otherwise.
+    fn read(
+        &self,
+        ctx: &Ctx<'js>,
+        v: Option<&Value<'js>>,
+        what: &str,
+    ) -> rquickjs::Result<Vec<u8>> {
+        let arr = v
+            .and_then(Value::as_object)
+            .filter(|o| o.is_typed_array::<u8>())
+            .and_then(|o| TypedArray::<u8>::from_object(o.clone()).ok())
+            .ok_or_else(|| throw_type(ctx, &format!("{what} must be a Uint8Array")))?;
+        let Some(raw) = arr.as_raw() else {
+            return Err(throw_type(ctx, &format!("{what} is detached")));
+        };
+        if raw.is_empty() {
+            return Ok(Vec::new());
+        }
+        let Some(to_base64) = self.0.borrow().clone() else {
+            return Err(throw_error(ctx, "the context is shutting down"));
+        };
+        let b64: rquickjs::String = to_base64.call((This(arr),))?;
+        STANDARD
+            .decode(b64.to_string()?)
+            .map_err(|e| throw_error(ctx, &format!("{what}: {e}")))
+    }
+
+    /// A new `Uint8Array` holding a copy of `bytes`.
+    fn write(ctx: &Ctx<'js>, bytes: &[u8]) -> rquickjs::Result<Value<'js>> {
+        Ok(TypedArray::<u8>::new_copy(ctx.clone(), bytes)?.into_value())
+    }
+}
+
 impl Engine for QuickJs {
     fn with_session<R>(
         limits: Limits,
@@ -106,6 +181,7 @@ impl Engine for QuickJs {
                 host,
                 ops: Rc::new(RefCell::new(HashMap::new())),
                 call: None,
+                bytes: None,
             };
             let out = f(&mut session);
             session.teardown();
@@ -125,6 +201,8 @@ struct QjsSession<'js> {
     /// resolve / reject functions of pending async host calls
     ops: Ops<'js>,
     call: Option<Promise<'js>>,
+    /// Set by `install`.
+    bytes: Option<Bytes<'js>>,
 }
 
 impl<'js> QjsSession<'js> {
@@ -134,14 +212,19 @@ impl<'js> QjsSession<'js> {
         // never happen while the map is borrowed.
         let ops = std::mem::take(&mut *self.ops.borrow_mut());
         drop(ops);
+        if let Some(b) = self.bytes.take() {
+            b.clear();
+        }
         // Free unreachable cycles (e.g. host functions that captured the map)
         // while the context is still fully alive.
         self.ctx.run_gc();
     }
 
-    fn install(&self) -> rquickjs::Result<()> {
+    fn install(&mut self) -> rquickjs::Result<()> {
         let g = self.ctx.globals();
         let host = &self.host;
+        let bytes = Bytes::capture(&self.ctx)?;
+        self.bytes = Some(bytes.clone());
 
         let h = host.clone();
         set_fn(
@@ -199,7 +282,13 @@ impl<'js> QjsSession<'js> {
             &g,
             "__host_kv_keys",
             move |ctx: Ctx<'js>, _args: Rest<Value<'js>>| match h.kv_keys() {
-                Ok(json) => Ok(rquickjs::String::from_str(ctx.clone(), &json)?.into_value()),
+                Ok(keys) => {
+                    let out = Array::new(ctx.clone())?;
+                    for (i, k) in keys.iter().enumerate() {
+                        out.set(i, k.as_str())?;
+                    }
+                    Ok(out.into_value())
+                }
                 Err(msg) => Err(throw_error(&ctx, &msg)),
             },
         )?;
@@ -212,42 +301,18 @@ impl<'js> QjsSession<'js> {
                 Ok(Value::new_undefined(ctx.clone()))
             },
         )?;
-        let h = host.clone();
-        set_fn(
-            &g,
-            "__host_crypto",
-            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-                let out = h.crypto(&arg_string(&ctx, &args, 0)?);
-                Ok(rquickjs::String::from_str(ctx.clone(), &out)?.into_value())
-            },
-        )?;
-        let h = host.clone();
-        set_fn(
-            &g,
-            "__host_random",
-            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-                let out = h.random(arg_number(&ctx, &args, 0)?);
-                Ok(rquickjs::String::from_str(ctx.clone(), &out)?.into_value())
-            },
-        )?;
-        let h = host.clone();
-        set_fn(
-            &g,
-            "__host_uuid",
-            move |ctx: Ctx<'js>, _args: Rest<Value<'js>>| {
-                Ok(rquickjs::String::from_str(ctx.clone(), &h.uuid())?.into_value())
-            },
-        )?;
+        install_crypto_natives(&g, &bytes)?;
 
         let h = host.clone();
         let ops = self.ops.clone();
+        let b = bytes.clone();
         set_fn(
             &g,
             "__host_fetch",
             move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-                let json = arg_string(&ctx, &args, 0)?;
+                let req = fetch_request(&ctx, &b, args.0.first())?;
                 let (promise, resolve, reject) = Promise::new(&ctx)?;
-                let op = h.start_fetch(json);
+                let op = h.start_fetch(req);
                 ops.borrow_mut().insert(op, (resolve, reject));
                 Ok(promise.into_value())
             },
@@ -258,17 +323,11 @@ impl<'js> QjsSession<'js> {
             &g,
             "__host_sleep",
             move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-                let json = arg_string(&ctx, &args, 0)?;
+                let id = arg_number(&ctx, &args, 0, "sleep id")?;
+                let ms = arg_number(&ctx, &args, 1, "sleep ms")?;
                 let (promise, resolve, reject) = Promise::new(&ctx)?;
-                match h.start_sleep(&json) {
-                    Ok(op) => {
-                        ops.borrow_mut().insert(op, (resolve, reject));
-                    }
-                    Err(msg) => {
-                        let e = Exception::from_message(ctx.clone(), &msg)?;
-                        reject.call::<_, ()>((e,))?;
-                    }
-                }
+                let op = h.start_sleep(id, ms);
+                ops.borrow_mut().insert(op, (resolve, reject));
                 Ok(promise.into_value())
             },
         )?;
@@ -277,11 +336,11 @@ impl<'js> QjsSession<'js> {
             &g,
             "__host_clear_sleep",
             move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-                h.clear_sleep(arg_number(&ctx, &args, 0)?);
+                h.clear_sleep(arg_number(&ctx, &args, 0, "sleep id")?);
                 Ok(Value::new_undefined(ctx.clone()))
             },
         )?;
-        install_text_natives(&g)
+        install_text_natives(&g, &bytes)
     }
 
     fn eval_script(&self, source: &str, filename: &str) -> rquickjs::Result<Value<'js>> {
@@ -338,14 +397,81 @@ impl<'js> QjsSession<'js> {
     }
 }
 
+/// Digests, HMAC and randomness (crypto.rs), for the runtime's `crypto` and
+/// the bundler's `node:crypto` shim:
+///
+/// - `__host_digest(hash, data)` -> Uint8Array
+/// - `__host_hmac(hash, key, data)` -> Uint8Array
+/// - `__host_hmac_verify(hash, key, data, signature)` -> boolean (constant time)
+/// - `__host_random(n)` -> Uint8Array of `n` random bytes, `n` an integer
+///   from 0 to 65536
+/// - `__host_uuid()` -> string (v4)
+///
+/// `hash` is a Web Crypto name (`"SHA-256"`); byte arguments are Uint8Arrays.
+/// A wrong argument type throws a TypeError, an unsupported hash an Error.
+fn install_crypto_natives<'js>(g: &Object<'js>, bytes: &Bytes<'js>) -> rquickjs::Result<()> {
+    set_fn(g, "__host_digest", {
+        let b = bytes.clone();
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let hash = arg_hash(&ctx, &args, 0)?;
+            let data = b.read(&ctx, args.0.get(1), "data")?;
+            Bytes::write(&ctx, &crypto::digest(hash, &data))
+        }
+    })?;
+    set_fn(g, "__host_hmac", {
+        let b = bytes.clone();
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let hash = arg_hash(&ctx, &args, 0)?;
+            let key = b.read(&ctx, args.0.get(1), "key")?;
+            let data = b.read(&ctx, args.0.get(2), "data")?;
+            Bytes::write(&ctx, &crypto::hmac(hash, &key, &data))
+        }
+    })?;
+    set_fn(g, "__host_hmac_verify", {
+        let b = bytes.clone();
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let hash = arg_hash(&ctx, &args, 0)?;
+            let key = b.read(&ctx, args.0.get(1), "key")?;
+            let data = b.read(&ctx, args.0.get(2), "data")?;
+            let sig = b.read(&ctx, args.0.get(3), "signature")?;
+            Ok(Value::new_bool(
+                ctx,
+                crypto::hmac_verify(hash, &key, &data, &sig),
+            ))
+        }
+    })?;
+    set_fn(
+        g,
+        "__host_random",
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let n = arg_number(&ctx, &args, 0, "byte count")?;
+            if !(n.fract() == 0.0 && (0.0..=crypto::MAX_RANDOM_BYTES as f64).contains(&n)) {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    &format!(
+                        "byte count must be an integer from 0 to {}",
+                        crypto::MAX_RANDOM_BYTES
+                    ),
+                ));
+            }
+            let out = crypto::random(n as usize).map_err(|e| throw_error(&ctx, &e))?;
+            Bytes::write(&ctx, &out)
+        },
+    )?;
+    set_fn(
+        g,
+        "__host_uuid",
+        |ctx: Ctx<'js>, _args: Rest<Value<'js>>| {
+            Ok(rquickjs::String::from_str(ctx, &crypto::uuid())?.into_value())
+        },
+    )?;
+    Ok(())
+}
+
 /// The byte/text natives behind the runtime's TextEncoder, TextDecoder, atob
 /// and btoa (see text.rs). Internal: the runtime deletes them from the global
 /// object while it is evaluated, so site code never sees them.
-///
-/// Bytes cross from JS to Rust as base64 made by the engine's native
-/// `Uint8Array.prototype.toBase64` (rquickjs can only read typed-array memory
-/// through `unsafe`); bytes from Rust to JS are copied into a new Uint8Array.
-fn install_text_natives<'js>(g: &Object<'js>) -> rquickjs::Result<()> {
+fn install_text_natives<'js>(g: &Object<'js>, bytes: &Bytes<'js>) -> rquickjs::Result<()> {
     // (wellFormedString) -> Uint8Array. The runtime passes well-formed strings
     // (`toWellFormed()`); a lone surrogate would fail the UTF-8 conversion.
     set_fn(
@@ -353,7 +479,7 @@ fn install_text_natives<'js>(g: &Object<'js>) -> rquickjs::Result<()> {
         "__host_utf8_encode",
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             let s = arg_string(&ctx, &args, 0)?;
-            Ok(TypedArray::<u8>::new(ctx, s.into_bytes())?.into_value())
+            Bytes::write(&ctx, s.as_bytes())
         },
     )?;
     // (wellFormedString, capacity) -> [Uint8Array, utf16UnitsRead]
@@ -362,33 +488,26 @@ fn install_text_natives<'js>(g: &Object<'js>) -> rquickjs::Result<()> {
         "__host_utf8_encode_into",
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             let s = arg_string(&ctx, &args, 0)?;
-            let cap = arg_number(&ctx, &args, 1)?;
+            let cap = arg_number(&ctx, &args, 1, "capacity")?;
             let cap = if cap.is_nan() { 0.0 } else { cap.max(0.0) } as usize;
             let (prefix, read) = text::encode_into_prefix(&s, cap);
             let out = Array::new(ctx.clone())?;
-            out.set(
-                0,
-                TypedArray::<u8>::new_copy(ctx.clone(), prefix.as_bytes())?,
-            )?;
+            out.set(0, Bytes::write(&ctx, prefix.as_bytes())?)?;
             out.set(1, read)?;
             Ok(out.into_value())
         },
     )?;
-    // (base64, fatal, stripBom) -> string, or null for invalid input when fatal
-    set_fn(
-        g,
-        "__host_utf8_decode",
-        |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
-            let b64 = arg_string(&ctx, &args, 0)?;
-            let bytes = STANDARD
-                .decode(b64)
-                .map_err(|e| throw_error(&ctx, &format!("__host_utf8_decode: {e}")))?;
-            match text::utf8_decode(&bytes, arg_bool(&args, 1), arg_bool(&args, 2)) {
+    // (Uint8Array, fatal, stripBom) -> string, or null for invalid input when fatal
+    set_fn(g, "__host_utf8_decode", {
+        let b = bytes.clone();
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let data = b.read(&ctx, args.0.first(), "input")?;
+            match text::utf8_decode(&data, arg_bool(&args, 1), arg_bool(&args, 2)) {
                 Some(s) => Ok(rquickjs::String::from_str(ctx, &s)?.into_value()),
                 None => Ok(Value::new_null(ctx)),
             }
-        },
-    )?;
+        }
+    })?;
     // (string) -> binary string, or null (InvalidCharacterError)
     set_fn(
         g,
@@ -416,6 +535,115 @@ fn install_text_natives<'js>(g: &Object<'js>) -> rquickjs::Result<()> {
     Ok(())
 }
 
+/// `__host_fetch`'s argument: `{ url, method, headers: [[name, value], ...],
+/// body: Uint8Array | null, redirect }`, all strings but `body`.
+fn fetch_request<'js>(
+    ctx: &Ctx<'js>,
+    bytes: &Bytes<'js>,
+    v: Option<&Value<'js>>,
+) -> rquickjs::Result<FetchRequest> {
+    let Some(obj) = v.and_then(Value::as_object) else {
+        return Err(throw_type(ctx, "fetch request must be an object"));
+    };
+    let headers_v: Value = obj.get("headers")?;
+    let Some(list) = headers_v.as_object().filter(|o| o.is_array()) else {
+        return Err(throw_type(
+            ctx,
+            "fetch headers must be an array of [name, value] pairs",
+        ));
+    };
+    let len = array_len(ctx, list, MAX_FETCH_HEADERS, "fetch headers")?;
+    let mut headers = Vec::with_capacity(len);
+    for i in 0..len {
+        let pair: Value = list.get(i as u32)?;
+        let pair = pair.as_object().filter(|o| o.is_array());
+        let (name, value) = match pair {
+            Some(p) => (p.get::<_, Value>(0)?, p.get::<_, Value>(1)?),
+            None => {
+                return Err(throw_type(
+                    ctx,
+                    "a fetch header must be a [name, value] pair",
+                ));
+            }
+        };
+        headers.push((
+            js_string(ctx, &name, "header name")?,
+            js_string(ctx, &value, "header value")?,
+        ));
+    }
+    let body: Value = obj.get("body")?;
+    let body = if body.is_null() || body.is_undefined() {
+        None
+    } else {
+        Some(bytes.read(ctx, Some(&body), "fetch body")?)
+    };
+    Ok(FetchRequest {
+        url: js_string(ctx, &obj.get("url")?, "fetch url")?,
+        method: js_string(ctx, &obj.get("method")?, "fetch method")?,
+        headers,
+        body,
+        redirect: js_string(ctx, &obj.get("redirect")?, "fetch redirect")?,
+    })
+}
+
+/// `__host_fetch`'s result: `{ status, statusText, url, redirected,
+/// headers: [[name, value], ...], body: Uint8Array | null }`.
+fn fetch_response<'js>(ctx: &Ctx<'js>, res: &FetchResponse) -> rquickjs::Result<Value<'js>> {
+    let out = Object::new(ctx.clone())?;
+    out.set("status", res.status)?;
+    out.set("statusText", res.status_text.as_str())?;
+    out.set("url", res.url.as_str())?;
+    out.set("redirected", res.redirected)?;
+    let headers = Array::new(ctx.clone())?;
+    for (i, (k, v)) in res.headers.iter().enumerate() {
+        let pair = Array::new(ctx.clone())?;
+        pair.set(0, k.as_str())?;
+        pair.set(1, v.as_str())?;
+        headers.set(i, pair)?;
+    }
+    out.set("headers", headers)?;
+    match &res.body {
+        Some(b) => out.set("body", Bytes::write(ctx, b)?)?,
+        None => out.set("body", Value::new_null(ctx.clone()))?,
+    }
+    Ok(out.into_value())
+}
+
+/// The `length` of an array, at most `max` (read as a number: rquickjs's
+/// `Array::len` asserts on lengths beyond `i32`).
+fn array_len<'js>(
+    ctx: &Ctx<'js>,
+    arr: &Object<'js>,
+    max: usize,
+    what: &str,
+) -> rquickjs::Result<usize> {
+    let len: f64 = arr.get("length")?;
+    if !(len.fract() == 0.0 && (0.0..=max as f64).contains(&len)) {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("{what}: at most {max} entries"),
+        ));
+    }
+    Ok(len as usize)
+}
+
+/// `v` if it is a string, else a TypeError naming `what`.
+fn js_string<'js>(ctx: &Ctx<'js>, v: &Value<'js>, what: &str) -> rquickjs::Result<String> {
+    match v.as_string() {
+        Some(s) => s.to_string(),
+        None => Err(throw_type(ctx, &format!("{what} must be a string"))),
+    }
+}
+
+/// Argument `i` as a Web Crypto hash name.
+fn arg_hash<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>, i: usize) -> rquickjs::Result<Hash> {
+    let name = match args.0.get(i) {
+        Some(v) => js_string(ctx, v, "hash")?,
+        None => return Err(throw_type(ctx, "hash must be a string")),
+    };
+    Hash::parse(&name).map_err(|e| throw_error(ctx, &e))
+}
+
 /// Argument `i` if it is a string convertible to UTF-8 (not one with a lone
 /// surrogate).
 fn arg_str_opt(args: &Rest<Value<'_>>, i: usize) -> Option<String> {
@@ -435,8 +663,7 @@ where
     g.set(name, func)
 }
 
-/// Argument `i` coerced with ToString (`undefined` if missing), like
-/// quickjs-emscripten's `getString`.
+/// Argument `i` coerced with ToString (`undefined` if missing).
 fn arg_string<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>, i: usize) -> rquickjs::Result<String> {
     match args.0.get(i) {
         Some(v) => Ok(v.get::<Coerced<String>>()?.0),
@@ -447,11 +674,16 @@ fn arg_string<'js>(ctx: &Ctx<'js>, args: &Rest<Value<'js>>, i: usize) -> rquickj
     }
 }
 
-/// Argument `i` coerced with ToNumber (NaN if missing).
-fn arg_number<'js>(_ctx: &Ctx<'js>, args: &Rest<Value<'js>>, i: usize) -> rquickjs::Result<f64> {
-    match args.0.get(i) {
-        Some(v) => Ok(v.get::<Coerced<f64>>()?.0),
-        None => Ok(f64::NAN),
+/// Argument `i`, which must be a number (a TypeError naming `what` otherwise).
+fn arg_number<'js>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    i: usize,
+    what: &str,
+) -> rquickjs::Result<f64> {
+    match args.0.get(i).and_then(Value::as_number) {
+        Some(n) => Ok(n),
+        None => Err(throw_type(ctx, &format!("{what} must be a number"))),
     }
 }
 
@@ -516,18 +748,16 @@ impl<'js> Session for QjsSession<'js> {
         }
     }
 
-    fn start_call(
-        &mut self,
-        driver: &str,
-        input: &str,
-        user: &str,
-        env_json: &str,
-    ) -> Result<(), String> {
+    fn start_call(&mut self, driver: &str, call: &CallInput<'_>) -> Result<(), String> {
         let run = || -> rquickjs::Result<Promise<'js>> {
             let g = self.ctx.globals();
-            g.set("__input", input)?;
-            g.set("__user", user)?;
-            g.set("__env", env_json)?;
+            g.set("__input", call.input)?;
+            match call.body {
+                Some(b) => g.set("__body", Bytes::write(&self.ctx, b)?)?,
+                None => g.set("__body", Value::new_undefined(self.ctx.clone()))?,
+            }
+            g.set("__user", call.user)?;
+            g.set("__env", call.env_json)?;
             let v = self.eval_script(driver, "driver.js")?;
             match v.into_promise() {
                 Some(p) => Ok(p),
@@ -556,23 +786,61 @@ impl<'js> Session for QjsSession<'js> {
         };
         let status = match p.result::<Value>() {
             None => return CallStatus::Pending,
-            Some(Ok(v)) => match v.as_string().map(|s| s.to_string()) {
-                Some(Ok(s)) => Ok(s),
-                // JSON.stringify gave undefined: a function or symbol was returned.
-                _ => Err("the handler returned a value JSON can't represent (a function or a symbol)".to_owned()),
-            },
+            Some(Ok(v)) => self.reply(v),
             Some(Err(e)) => Err(self.error_message(e)),
         };
         self.call = None;
         CallStatus::Done(status)
     }
 
-    fn settle(&mut self, op: OpId, value: &str) {
+    fn settle(&mut self, op: OpId, outcome: Settlement) {
         let entry = self.ops.borrow_mut().remove(&op);
-        if let Some((resolve, _reject)) = entry
-            && resolve.call::<_, ()>((value,)).is_err()
-        {
+        let Some((resolve, reject)) = entry else {
+            return;
+        };
+        let ctx = &self.ctx;
+        let settled = match outcome {
+            Settlement::Sleep(s) => resolve.call::<_, ()>((s,)),
+            Settlement::Fetch(Ok(res)) => {
+                fetch_response(ctx, &res).and_then(|v| resolve.call::<_, ()>((v,)))
+            }
+            Settlement::Fetch(Err(msg)) => {
+                Exception::from_message(ctx.clone(), &msg).and_then(|e| reject.call::<_, ()>((e,)))
+            }
+        };
+        if settled.is_err() {
             self.ctx.catch();
         }
+    }
+}
+
+impl<'js> QjsSession<'js> {
+    /// The driver's result: `[json]`, or `[json, Uint8Array]` for a binary
+    /// body. `json` is not a string when `JSON.stringify` gave `undefined`.
+    fn reply(&self, v: Value<'js>) -> Result<Reply, String> {
+        let arr = v
+            .as_object()
+            .filter(|o| o.is_array())
+            .ok_or_else(|| "the driver returned an unexpected value".to_owned())?;
+        let read =
+            || -> rquickjs::Result<(Value<'js>, Value<'js>)> { Ok((arr.get(0)?, arr.get(1)?)) };
+        let (json, body) = read().map_err(|e| self.error_message(e))?;
+        let Some(Ok(json)) = json.as_string().map(rquickjs::String::to_string) else {
+            return Err(
+                "the handler returned a value JSON can't represent (a function or a symbol)"
+                    .to_owned(),
+            );
+        };
+        let body = if body.is_undefined() {
+            None
+        } else {
+            let bytes = self.bytes.as_ref().ok_or("the context is shutting down")?;
+            Some(
+                bytes
+                    .read(&self.ctx, Some(&body), "response body")
+                    .map_err(|e| self.error_message(e))?,
+            )
+        };
+        Ok(Reply { json, body })
     }
 }

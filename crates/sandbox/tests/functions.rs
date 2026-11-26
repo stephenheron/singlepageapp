@@ -67,21 +67,6 @@ async fn return_shapes_are_the_json_of_the_value() {
             json!({ "status": 202, "body": null }),
         ),
         (
-            "response-bytes",
-            "export default () => new Response(new Uint8Array([104, 105]));",
-            json!({ "status": 200, "headers": [], "body": "hi" }),
-        ),
-        (
-            "response-cookies",
-            r#"export default () => { const h = new Headers(); h.append("set-cookie", "a=1"); h.append("set-cookie", "b=2"); return new Response("c", { headers: h }); };"#,
-            json!({ "status": 200, "headers": [["set-cookie", "a=1"], ["set-cookie", "b=2"], ["content-type", "text/plain;charset=UTF-8"]], "body": "c" }),
-        ),
-        (
-            "response-empty",
-            "export default () => new Response(null, { status: 204 });",
-            json!({ "status": 204, "headers": [], "body": "" }),
-        ),
-        (
             "headers-object",
             r#"export default () => { const h = new Headers({ "x-a": "1" }); h.append("Set-Cookie", "a=1"); h.append("set-cookie", "b=2"); return { headers: h, body: "c" }; };"#,
             json!({ "headers": [["x-a", "1"], ["set-cookie", "a=1"], ["set-cookie", "b=2"]], "body": "c" }),
@@ -105,6 +90,64 @@ async fn return_shapes_are_the_json_of_the_value() {
             "{name}"
         );
     }
+    // Binary bodies (a Response's, or bytes in a descriptor) are handed over
+    // exactly, beside the JSON, whose `body` is then null.
+    let binary: &[(&str, &str, Value, Option<&[u8]>)] = &[
+        (
+            "response-bytes",
+            "export default () => new Response(new Uint8Array([0, 255, 128, 104, 105]));",
+            json!({ "status": 200, "headers": [], "body": null }),
+            Some(&[0, 255, 128, 104, 105]),
+        ),
+        (
+            "response-cookies",
+            r#"export default () => { const h = new Headers(); h.append("set-cookie", "a=1"); h.append("set-cookie", "b=2"); return new Response("cé", { headers: h }); };"#,
+            json!({ "status": 200, "headers": [["set-cookie", "a=1"], ["set-cookie", "b=2"], ["content-type", "text/plain;charset=UTF-8"]], "body": null }),
+            Some("c\u{e9}".as_bytes()),
+        ),
+        (
+            "response-empty",
+            "export default () => new Response(null, { status: 204 });",
+            json!({ "status": 204, "headers": [], "body": null }),
+            None,
+        ),
+        (
+            "descriptor-u8",
+            r#"export default () => ({ status: 201, headers: { "content-type": "image/png" }, body: new Uint8Array([137, 80, 78, 71]) });"#,
+            json!({ "status": 201, "headers": { "content-type": "image/png" }, "body": null }),
+            Some(&[137, 80, 78, 71]),
+        ),
+        (
+            "descriptor-arraybuffer",
+            "export default () => ({ body: new Uint8Array([1, 2, 3]).buffer });",
+            json!({ "body": null }),
+            Some(&[1, 2, 3]),
+        ),
+        (
+            "descriptor-view",
+            "export default () => ({ body: new DataView(new Uint8Array([9, 8, 7, 6]).buffer, 1, 2) });",
+            json!({ "body": null }),
+            Some(&[8, 7]),
+        ),
+        (
+            "descriptor-subarray",
+            "export default () => ({ body: new Uint16Array([0x0201, 0x0403]).subarray(1) });",
+            json!({ "body": null }),
+            Some(&[3, 4]),
+        ),
+    ];
+    for (name, src, want, bytes) in binary {
+        let rel = format!("server/ret/{name}.js");
+        env.write(&rel, src);
+        let r = match env.run(&rel, json!({}), 2000).await {
+            RunResult::Ok(r) => r,
+            other => panic!("{name}: {other:?}"),
+        };
+        let got: Value = serde_json::from_str(&r.json).unwrap();
+        assert_eq!(&got, want, "{name}");
+        assert_eq!(r.body.as_deref(), *bytes, "{name}");
+    }
+
     // Raw text: key order follows the handler's object (header emission order).
     env.write("server/ret/order.js", r#"export default () => ({ status: 203, headers: { "x-b": "2", "cache-control": "max-age=60" }, body: "raw" });"#);
     assert_eq!(
@@ -188,7 +231,10 @@ async fn thrown_errors_report_their_message() {
         );
     }
     // A syntax error reports the engine's message and where it is.
-    env.write("server/err/syntax.js", "export default () => {\n  let x = ;\n};");
+    env.write(
+        "server/err/syntax.js",
+        "export default () => {\n  let x = ;\n};",
+    );
     assert_eq!(
         env.err("server/err/syntax.js").await,
         err("unexpected token in expression: ';' at server/err/syntax.js:2:11")
@@ -248,6 +294,43 @@ async fn memory_limit_out_of_memory_and_recovery() {
     );
     assert_eq!(env.ok("server/alloc.js", json!({})).await, 7);
     assert_eq!(env.err("server/alloc-big.js").await, err("out of memory"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_request_body_arrives_as_bytes_and_text() {
+    let env = Env::new();
+    env.write(
+        "server/body.js",
+        // Wrapped, so the result is never a { body } descriptor.
+        "export default (req) => ({ r: { keys: Object.keys(req), body: req.body, bytes: req.bytes && [...req.bytes], isU8: req.bytes instanceof Uint8Array } });",
+    );
+    let run = |body: Option<Vec<u8>>| {
+        let mut opts = RunOptions::new(Duration::from_secs(2));
+        opts.body = body;
+        env.run_opts("server/body.js", json!({ "method": "POST" }), opts)
+    };
+    let RunResult::Ok(r) = run(Some(b"\xEF\xBB\xBFhi\xff".to_vec())).await else {
+        panic!("call failed");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.json).unwrap(),
+        json!({ "r": { "keys": ["method", "body", "bytes"], "body": "hi\u{fffd}", "bytes": [0xef, 0xbb, 0xbf, b'h', b'i', 0xff], "isU8": true } })
+    );
+    // An empty body; and none at all (cron), which leaves the input alone.
+    let RunResult::Ok(r) = run(Some(Vec::new())).await else {
+        panic!("call failed");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.json).unwrap(),
+        json!({ "r": { "keys": ["method", "body", "bytes"], "body": "", "bytes": [], "isU8": true } })
+    );
+    let RunResult::Ok(r) = run(None).await else {
+        panic!("call failed");
+    };
+    assert_eq!(
+        serde_json::from_str::<Value>(&r.json).unwrap(),
+        json!({ "r": { "keys": ["method"], "isU8": false } })
+    );
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -574,8 +657,9 @@ async fn at_most_8_calls_to_one_handler_run_at_once() {
             .filter(|k| k.starts_with("started:"))
             .count()
     };
-    let calls =
-        join_all((0..12).map(|i| env.run("server/slot.js", json!({ "query": { "n": i } }), 30_000)));
+    let calls = join_all(
+        (0..12).map(|i| env.run("server/slot.js", json!({ "query": { "n": i } }), 30_000)),
+    );
     let check = async {
         let t0 = Instant::now();
         while started() < 8 && t0.elapsed() < Duration::from_secs(20) {
@@ -583,7 +667,10 @@ async fn at_most_8_calls_to_one_handler_run_at_once() {
         }
         // Give any call over the cap time to start, then look again.
         tokio::time::sleep(Duration::from_millis(200)).await;
-        let seen = (started(), env.sb.pool_snapshot(SITE, "server/slot.js").unwrap().live);
+        let seen = (
+            started(),
+            env.sb.pool_snapshot(SITE, "server/slot.js").unwrap().live,
+        );
         env.host.kv_set(SITE, "release", "true", None).unwrap();
         seen
     };

@@ -46,7 +46,7 @@ globalThis.__ctx = (() => {
     },
     setClass(key, cls) { __host_kv_set_class(String(key), String(cls)); },
     remove(key) { __host_kv_remove(String(key)); },
-    keys() { return JSON.parse(__host_kv_keys()); },
+    keys() { return __host_kv_keys(); },
   };
   // fetch is the standard one from sandbox-runtime/fetch.js (SSRF-guarded on the host).
   const fetch = globalThis.fetch;
@@ -71,7 +71,7 @@ globalThis.__ctx = (() => {
         get(key) { const v = __host_kv_get(p + String(key)); return v === null ? null : JSON.parse(v); },
         set(key, value) { __host_kv_set(p + String(key), JSON.stringify(value === undefined ? null : value), "private"); },
         remove(key) { __host_kv_remove(p + String(key)); },
-        keys() { return JSON.parse(__host_kv_keys()).filter((k) => k.indexOf(p) === 0).map((k) => k.slice(p.length)); },
+        keys() { return __host_kv_keys().filter((k) => k.indexOf(p) === 0).map((k) => k.slice(p.length)); },
       },
     };
   };
@@ -84,21 +84,46 @@ globalThis.__ctx = (() => {
 })();
 "#;
 
-/// Per-call driver: calls the default export and resolves to the JSON text of
-/// its return value. A returned `Response`, or an object with an own `body`
-/// property, becomes a `{ status?, headers, body }` descriptor whose headers
-/// are a list of `[name, value]` pairs when they came from a `Headers` (so
-/// every Set-Cookie survives) and whose `body` is never `undefined`.
+/// Per-call driver: calls the default export and resolves to `[json]` or
+/// `[json, bytes]`, where `json` is the JSON text of its return value.
+///
+/// The input is the JSON-parsed `__input`; when the call has a body
+/// (`__body`, a Uint8Array) the input also gets `body` (that body decoded as
+/// UTF-8, BOM dropped, invalid sequences replaced) and `bytes` (the body).
+///
+/// A returned `Response`, or an object with an own `body` property, becomes a
+/// `{ status?, headers, body }` descriptor whose headers are a list of
+/// `[name, value]` pairs when they came from a `Headers` (so every Set-Cookie
+/// survives) and whose `body` is never `undefined`. A binary body (a
+/// `Response` with a body, an `ArrayBuffer`, a typed array or a `DataView`) is
+/// handed over as `bytes`, exactly, with the descriptor's `body` set to `null`.
 pub(crate) const DRIVER: &str = r#"(async () => {
   const input = JSON.parse(globalThis.__input);
+  const body = globalThis.__body;
+  if (body !== undefined) {
+    input.body = new TextDecoder().decode(body);
+    input.bytes = body;
+  }
   globalThis.__ctx.user = globalThis.__user ? globalThis.__makeUser(globalThis.__user) : null;
   globalThis.__ctx.env = Object.freeze(JSON.parse(globalThis.__env));
   let out = await globalThis.__handler(input, globalThis.__ctx);
+  let bytes;
   if (out instanceof Response) {
-    out = { status: out.status, headers: [...out.headers], body: await out.text() };
+    const headers = [...out.headers];
+    if (out._bodyInit != null) bytes = new Uint8Array(await out.arrayBuffer());
+    out = { status: out.status, headers, body: null };
   } else if (out !== null && typeof out === "object" && Object.prototype.hasOwnProperty.call(out, "body")) {
     const headers = out.headers instanceof Headers ? [...out.headers] : out.headers;
-    out = { status: out.status, headers, body: out.body === undefined ? null : out.body };
+    let b = out.body === undefined ? null : out.body;
+    if (b instanceof ArrayBuffer || b instanceof SharedArrayBuffer) {
+      bytes = new Uint8Array(b);
+      b = null;
+    } else if (ArrayBuffer.isView(b)) {
+      bytes = new Uint8Array(b.buffer, b.byteOffset, b.byteLength);
+      b = null;
+    }
+    out = { status: out.status, headers, body: b };
   }
-  return JSON.stringify(out === undefined ? null : out);
+  const json = JSON.stringify(out === undefined ? null : out);
+  return bytes === undefined ? [json] : [json, bytes];
 })()"#;

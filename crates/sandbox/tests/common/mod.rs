@@ -73,7 +73,7 @@ impl Env {
     /// Run and parse an Ok result; panic otherwise.
     pub async fn ok(&self, rel: &str, input: Value) -> Value {
         match self.run(rel, input, 5000).await {
-            RunResult::Ok(json) => serde_json::from_str(&json).unwrap(),
+            RunResult::Ok(r) => serde_json::from_str(&r.json).unwrap(),
             other => panic!("{rel}: {other:?}"),
         }
     }
@@ -107,7 +107,7 @@ impl Env {
             .run(&rel, serde_json::json!({ "origin": origin }), deadline_ms)
             .await
         {
-            RunResult::Ok(json) => serde_json::from_str(&json).unwrap(),
+            RunResult::Ok(r) => serde_json::from_str(&r.json).unwrap(),
             other => panic!("handler failed: {other:?}\n{body}"),
         }
     }
@@ -115,7 +115,7 @@ impl Env {
 
 pub fn json(r: &RunResult) -> Value {
     match r {
-        RunResult::Ok(j) => serde_json::from_str(j).unwrap(),
+        RunResult::Ok(r) => serde_json::from_str(&r.json).unwrap(),
         other => panic!("not ok: {other:?}"),
     }
 }

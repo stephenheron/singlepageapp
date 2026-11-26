@@ -1,4 +1,6 @@
-//! Host side of the VM's `fetch` (sandbox-runtime/fetch.js): JSON in, JSON out.
+//! Host side of the VM's `fetch` (runtime/fetch.js). The engine turns the
+//! JS request object into a [`FetchRequest`] and the [`FetchResponse`] back
+//! into a JS object; bodies are bytes both ways.
 //!
 //! SSRF: every hop's destination is checked (redirects are followed here, never
 //! by the client). A hostname is resolved once per hop, every address is
@@ -12,46 +14,42 @@ use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
-use serde::{Deserialize, Serialize};
 use url::{Host, Url};
 
 use crate::config::{DnsResolver, SandboxConfig};
-use crate::crypto::lenient_b64_decode;
 use crate::ssrf;
 
-#[derive(Deserialize)]
-struct FetchRequest {
-    url: Option<serde_json::Value>,
-    method: Option<String>,
-    headers: Option<Vec<(String, String)>>,
-    body: Option<String>,
-    #[serde(rename = "bodyB64")]
-    body_b64: Option<String>,
-    redirect: Option<String>,
+/// What `fetch` asks the host for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FetchRequest {
+    pub url: String,
+    pub method: String,
+    /// In order; repeated names are joined with ", ".
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
+    /// `follow`, `manual` or `error`.
+    pub redirect: String,
 }
 
-#[derive(Serialize)]
-struct FetchResponse {
-    status: u16,
-    #[serde(rename = "statusText")]
-    status_text: String,
-    url: String,
-    redirected: bool,
-    headers: Vec<(String, String)>,
-    #[serde(flatten)]
-    body: Body,
+/// What the host answers. `body` is `None` for a null-body status (204,
+/// 205, 304) or a HEAD request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct FetchResponse {
+    pub status: u16,
+    pub status_text: String,
+    pub url: String,
+    pub redirected: bool,
+    pub headers: Vec<(String, String)>,
+    pub body: Option<Vec<u8>>,
 }
 
-#[derive(Serialize)]
-enum Body {
-    #[serde(rename = "body")]
-    Text(Option<String>),
-    #[serde(rename = "bodyB64")]
-    B64(String),
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Redirect {
+    Follow,
+    Manual,
+    Error,
 }
 
 /// Validated addresses per hostname, for requests in flight.
@@ -161,35 +159,26 @@ impl Fetcher {
         }
     }
 
-    /// `__host_fetch(json)`. Never fails: errors come back as `{"error": ...}`.
-    pub(crate) async fn fetch(&self, args_json: String) -> String {
-        let fail = |error: String| serde_json::json!({ "error": error }).to_string();
-        let req: FetchRequest = match serde_json::from_str(&args_json) {
-            Ok(r) => r,
-            Err(e) => return fail(e.to_string()),
-        };
+    /// `__host_fetch(request)`. `Err` is the reason the request failed.
+    pub(crate) async fn fetch(&self, req: FetchRequest) -> Result<FetchResponse, String> {
         match tokio::time::timeout(self.timeout, self.fetch_inner(req)).await {
-            Ok(Ok(out)) => out,
-            Ok(Err(e)) => fail(e),
-            Err(_) => fail("The operation was aborted.".to_owned()),
+            Ok(out) => out,
+            Err(_) => Err("The operation was aborted.".to_owned()),
         }
     }
 
-    async fn fetch_inner(&self, req: FetchRequest) -> Result<String, String> {
+    async fn fetch_inner(&self, req: FetchRequest) -> Result<FetchResponse, String> {
         let client = self.client.as_ref().map_err(Clone::clone)?;
-        let mut current = match req.url {
-            Some(serde_json::Value::String(s)) => s,
-            Some(other) => other.to_string(),
-            None => "undefined".to_owned(),
+        let mode = match req.redirect.as_str() {
+            "follow" => Redirect::Follow,
+            "manual" => Redirect::Manual,
+            "error" => Redirect::Error,
+            other => return Err(format!("invalid redirect mode {other:?}")),
         };
-        let mut method = req.method.unwrap_or_else(|| "GET".to_owned());
-        let mut body: Option<Vec<u8>> = match (req.body_b64, req.body) {
-            (Some(b64), _) => Some(lenient_b64_decode(&b64)),
-            (None, Some(s)) => Some(s.into_bytes()),
-            (None, None) => None,
-        };
-        let mut headers = build_headers(req.headers.unwrap_or_default())?;
-        let mode = req.redirect.unwrap_or_else(|| "follow".to_owned());
+        let mut current = req.url;
+        let mut method = req.method;
+        let mut body = req.body;
+        let mut headers = build_headers(req.headers)?;
 
         for hop in 0.. {
             let u = Url::parse(&current).map_err(|_| format!("invalid url: {current}"))?;
@@ -227,10 +216,10 @@ impl Fetcher {
 
             let is_redirect =
                 (300..400).contains(&status) && res.headers().contains_key("location");
-            if is_redirect && mode == "error" {
+            if is_redirect && mode == Redirect::Error {
                 return Err("redirect not allowed (redirect: \"error\")".to_owned());
             }
-            if is_redirect && mode == "follow" {
+            if is_redirect && mode == Redirect::Follow {
                 if hop >= self.max_redirects {
                     return Err("too many redirects".to_owned());
                 }
@@ -276,27 +265,15 @@ impl Fetcher {
                 .map(|r| latin1(r.as_bytes()))
                 .or_else(|| res.status().canonical_reason().map(str::to_owned))
                 .unwrap_or_default();
-            let out_headers = response_headers(res.headers());
             let null_body = NULL_BODY_STATUSES.contains(&status) || method == "HEAD";
-            let body = if null_body {
-                Body::Text(None)
-            } else {
-                // TextDecoder("utf-8", { fatal: true }): strict, and drops a BOM.
-                let bytes = buf.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&buf);
-                match std::str::from_utf8(bytes) {
-                    Ok(s) => Body::Text(Some(s.to_owned())),
-                    Err(_) => Body::B64(STANDARD.encode(&buf)),
-                }
-            };
-            let out = FetchResponse {
+            return Ok(FetchResponse {
                 status,
                 status_text,
                 url: u.to_string(),
                 redirected: hop > 0,
-                headers: out_headers,
-                body,
-            };
-            return serde_json::to_string(&out).map_err(|e| e.to_string());
+                headers: response_headers(res.headers()),
+                body: (!null_body).then_some(buf),
+            });
         }
         unreachable!("the hop loop only exits by returning")
     }

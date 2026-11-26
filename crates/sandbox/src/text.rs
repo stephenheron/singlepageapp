@@ -5,16 +5,25 @@
 //! QuickJS (encoding 1 MB took minutes).
 //!
 //! The engine exposes these as `__host_utf8_*`, `__host_atob` and `__host_btoa`.
-//! Unlike the other `__host_*` functions they are not part of the sandbox
-//! contract: the runtime captures them while it is evaluated and deletes them
-//! from the global object before any site code runs.
+//! Unlike the other `__host_*` functions they are used only by the runtime,
+//! which captures them while it is evaluated and deletes them from the global
+//! object before any site code runs.
 
 use std::borrow::Cow;
 
 use base64::Engine as _;
+use base64::alphabet;
 use base64::engine::general_purpose::STANDARD;
+use base64::engine::{DecodePaddingMode, GeneralPurpose, GeneralPurposeConfig};
 
-use crate::crypto::lenient_b64_decode;
+/// Unpadded standard base64 that ignores the leftover bits of a partial final
+/// group, as `atob` does.
+const FORGIVING: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_allow_trailing_bits(true)
+        .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+);
 
 const BOM: &[u8] = b"\xEF\xBB\xBF";
 
@@ -78,8 +87,8 @@ pub(crate) fn atob(s: &str) -> Option<String> {
     if input.len() % 4 == 1 || input.contains(&b'=') {
         return None;
     }
-    // The input is now pure base64 alphabet, which this decodes exactly.
-    let bytes = lenient_b64_decode(std::str::from_utf8(&input).ok()?);
+    // The input is now unpadded base64 alphabet of a valid length.
+    let bytes = FORGIVING.decode(&input).ok()?;
     Some(bytes.into_iter().map(char::from).collect())
 }
 

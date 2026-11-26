@@ -1,7 +1,8 @@
-
+// node:crypto for server code, over the sandbox's host crypto (the
+// __host_* functions in docs/host-calls.md; bytes are Uint8Arrays both ways).
 import { Buffer } from "buffer";
 
-const HASHES = { sha1: "sha1", "sha-1": "sha1", sha256: "sha256", "sha-256": "sha256", sha384: "sha384", "sha-384": "sha384", sha512: "sha512", "sha-512": "sha512" };
+const HASHES = { sha1: "SHA-1", "sha-1": "SHA-1", sha256: "SHA-256", "sha-256": "SHA-256", sha384: "SHA-384", "sha-384": "SHA-384", sha512: "SHA-512", "sha-512": "SHA-512" };
 const hashName = (alg) => {
   const h = HASHES[String(alg).toLowerCase()];
   if (!h) throw new Error('node:crypto: hash "' + alg + '" isn\'t supported in server code (sha1, sha256, sha384, sha512)');
@@ -13,11 +14,7 @@ const toBuffer = (data, encoding) => {
   if (data instanceof ArrayBuffer) return Buffer.from(data);
   throw new TypeError("node:crypto: data must be a string, Buffer, TypedArray or ArrayBuffer");
 };
-const host = (req) => {
-  const res = JSON.parse(__host_crypto(JSON.stringify(req)));
-  if (res.error) throw new Error("node:crypto: " + res.error);
-  return Buffer.from(res.b64, "base64");
-};
+const asBuffer = (u8) => Buffer.from(u8.buffer, u8.byteOffset, u8.byteLength);
 
 class Hash {
   constructor(algorithm, key) {
@@ -34,10 +31,8 @@ class Hash {
   digest(encoding) {
     if (this._done) throw new Error("Digest already called");
     this._done = true;
-    const data = Buffer.concat(this._chunks).toString("base64");
-    const out = this._key
-      ? host({ op: "hmac", hash: this._hash, keyB64: this._key.toString("base64"), dataB64: data })
-      : host({ op: "digest", hash: this._hash, dataB64: data });
+    const data = Buffer.concat(this._chunks);
+    const out = asBuffer(this._key ? __host_hmac(this._hash, this._key, data) : __host_digest(this._hash, data));
     return encoding ? out.toString(encoding) : out;
   }
   copy() {
@@ -52,10 +47,17 @@ export const createHmac = (algorithm, key) => new Hash(algorithm, toBuffer(key))
 export const hash = (algorithm, data, encoding = "hex") => createHash(algorithm).update(data).digest(encoding);
 export const getHashes = () => ["sha1", "sha256", "sha384", "sha512"];
 
+// Fills `view` from the host, at most 65536 bytes per call.
+const fillRandom = (view) => {
+  for (let at = 0; at < view.length; at += 65536) view.set(__host_random(Math.min(view.length - at, 65536)), at);
+};
+const checkSize = (n, name) => {
+  if (!Number.isSafeInteger(n) || n < 0) throw new RangeError("node:crypto: " + name + " must be a non-negative integer");
+};
 export function randomBytes(size, callback) {
-  const parts = [];
-  for (let left = size; left > 0; left -= 65536) parts.push(Buffer.from(__host_random(Math.min(left, 65536)), "base64"));
-  const out = Buffer.concat(parts, size);
+  checkSize(size, "size");
+  const out = Buffer.alloc(size);
+  fillRandom(out);
   if (callback) {
     queueMicrotask(() => callback(null, out));
     return;
@@ -63,9 +65,12 @@ export function randomBytes(size, callback) {
   return out;
 }
 export const randomFillSync = (buf, offset = 0, size) => {
-  const view = new Uint8Array(buf.buffer || buf, buf.byteOffset || 0, buf.byteLength);
-  const n = size === undefined ? view.length - offset : size;
-  view.set(randomBytes(n), offset);
+  const all = buf instanceof ArrayBuffer ? new Uint8Array(buf) : new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  checkSize(offset, "offset");
+  const n = size === undefined ? all.length - offset : size;
+  checkSize(n, "size");
+  if (offset + n > all.length) throw new RangeError("node:crypto: offset + size is out of range");
+  fillRandom(all.subarray(offset, offset + n));
   return buf;
 };
 export const randomUUID = () => crypto.randomUUID();

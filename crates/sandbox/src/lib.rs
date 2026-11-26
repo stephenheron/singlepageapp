@@ -33,7 +33,7 @@ pub use host::{HostError, HostErrorKind, LogLine, MemoryHost, SandboxHost};
 pub use paths::{FnPathError, fn_relpath};
 pub use pool::{PoolSnapshot, Sandbox, SandboxStats};
 
-/// Per-call options (`runModule`'s `opts`).
+/// Per-call options.
 #[derive(Debug, Clone)]
 pub struct RunOptions {
     /// Wall-clock budget for the call, from when a context starts it.
@@ -42,6 +42,11 @@ pub struct RunOptions {
     pub source: Option<String>,
     /// The verified caller id for `ctx.user`; `None` for cron / no caller.
     pub user: Option<String>,
+    /// The request body, for `/__fn`. The handler's input (a JSON object)
+    /// gets it as `bytes` (a `Uint8Array`) and `body` (decoded as UTF-8,
+    /// BOM dropped, invalid sequences replaced). `None` leaves the input as
+    /// it is.
+    pub body: Option<Vec<u8>>,
 }
 
 impl RunOptions {
@@ -50,15 +55,39 @@ impl RunOptions {
             deadline,
             source: None,
             user: None,
+            body: None,
         }
     }
 }
 
-/// The outcome of a call (`RunResult`).
+/// What a handler returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Reply {
+    /// The JSON text of the return value (`undefined` -> `null`). A returned
+    /// `Response`, or an object with an own `body`, becomes a
+    /// `{ status?, headers, body }` descriptor (see `js::DRIVER`).
+    pub json: String,
+    /// The exact bytes of the descriptor's body when it was binary (a
+    /// `Response`, an `ArrayBuffer` or a typed array); the descriptor's
+    /// `body` is then `null`.
+    pub body: Option<Vec<u8>>,
+}
+
+impl From<&str> for Reply {
+    /// A reply with no binary body.
+    fn from(json: &str) -> Self {
+        Self {
+            json: json.to_owned(),
+            body: None,
+        }
+    }
+}
+
+/// The outcome of a call.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RunResult {
-    /// The JSON text of the handler's return value (`undefined` -> `null`).
-    Ok(String),
+    /// What the handler returned.
+    Ok(Reply),
     /// The handler (or loading it) failed, with the error's message.
     Error(String),
     /// Out of time: "interrupted" (CPU-bound code was stopped) or "deadline
@@ -85,13 +114,12 @@ impl RunResult {
 
 #[cfg(test)]
 mod build_guard {
-    /// The host bridges stringify non-string JSON numbers (`crypto.rs`'s
-    /// `js_string`, a non-string fetch `url`) through serde_json, so the text
-    /// they produce depends on serde_json's `arbitrary_precision` feature (on,
-    /// a parsed `1e2` keeps its source text; off, it re-serialises as
-    /// `100.0`). The server builds this crate without it. Rolldown enables it,
-    /// which is why the CLI is a separate workspace (root `Cargo.toml`); the
-    /// bundler there uses this crate only as a dev-dependency.
+    /// The sandbox is part of the server's dependency graph, where serde_json
+    /// must be built without `arbitrary_precision` (with it, a parsed `1e2`
+    /// keeps its source text instead of re-serialising as `100.0`, which
+    /// changes the server's JSON). Rolldown enables it, which is why the CLI
+    /// is a separate workspace (root `Cargo.toml`); the bundler there uses
+    /// this crate only as a dev-dependency.
     #[test]
     fn serde_json_is_built_without_arbitrary_precision() {
         let v: serde_json::Value = serde_json::from_str("1e2").expect("valid JSON");

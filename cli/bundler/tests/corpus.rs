@@ -37,8 +37,8 @@ const INSTALL: &str = "bun install --frozen-lockfile --cwd cli/bundler/tests/fix
 /// What a bundle does in the sandbox, as comparable JSON.
 fn outcome(r: &RunResult) -> Value {
     match r {
-        RunResult::Ok(json) => {
-            let v: Value = serde_json::from_str(json).unwrap();
+        RunResult::Ok(reply) => {
+            let v: Value = serde_json::from_str(&reply.json).unwrap();
             match v.get("body").and_then(Value::as_str) {
                 Some(b) => serde_json::from_str(b).unwrap_or(Value::String(b.into())),
                 None => v,

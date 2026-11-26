@@ -1,5 +1,6 @@
 //! The sandbox-level scenarios of conformance/sandbox.test.ts: the
-//! web-platform runtime, the raw `__host_*` functions bundles call, and the
+//! web-platform runtime, the `__host_*` functions the runtime and the
+//! bundler's `node:crypto` shim call (including malformed arguments), and the
 //! SSRF-guarded fetch, against a local target server.
 #![allow(clippy::unwrap_used)]
 
@@ -8,8 +9,6 @@ mod common;
 use std::sync::Arc;
 use std::time::Duration;
 
-use base64::Engine as _;
-use base64::engine::general_purpose::STANDARD;
 use common::*;
 use hmac::{KeyInit, Mac};
 use serde_json::{Value, json};
@@ -338,179 +337,284 @@ async fn blob_and_streams_are_not_provided() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_handler_can_return_a_response() {
     let t = setup().await;
-    let v = t
-        .run(r#"return new Response("made", { status: 201, headers: { "x-a": "1" } });"#)
-        .await;
+    let reply = |src: &str| {
+        let src = src.to_owned();
+        let t = t.clone();
+        async move {
+            let rel = format!("server/resp{}.js", src.len());
+            t.env.write(
+                &rel,
+                &format!("export default async (req) => {{ const origin = req.origin; {src} }};"),
+            );
+            match t
+                .env
+                .run(&rel, json!({ "origin": t.target.origin }), 5000)
+                .await
+            {
+                RunResult::Ok(r) => (serde_json::from_str::<Value>(&r.json).unwrap(), r.body),
+                other => panic!("{src}: {other:?}"),
+            }
+        }
+    };
+    let (v, body) =
+        reply(r#"return new Response("made", { status: 201, headers: { "x-a": "1" } });"#).await;
     assert_eq!(
         v,
-        json!({ "status": 201, "headers": [["x-a", "1"], ["content-type", "text/plain;charset=UTF-8"]], "body": "made" })
+        json!({ "status": 201, "headers": [["x-a", "1"], ["content-type", "text/plain;charset=UTF-8"]], "body": null })
     );
+    assert_eq!(body.as_deref(), Some(&b"made"[..]));
+    // A fetched binary response passes through byte for byte.
+    let (v, body) = reply(r#"return await fetch(origin + "/binary");"#).await;
+    assert_eq!((&v["status"], &v["body"]), (&json!(200), &Value::Null));
+    assert_eq!(body.as_deref(), Some(&[0u8, 255, 128, 7][..]));
+    let (_, body) = reply(r#"return await fetch(origin + "/binary-5mb");"#).await;
+    let want: Vec<u8> = (0..FIVE_MB).map(|i| (i % 251) as u8).collect();
+    assert!(body.as_deref() == Some(&want[..]), "5 MB body differs");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_global_object_matches_the_bun_sandbox() {
+async fn the_global_object_is_as_documented() {
     let t = setup().await;
     let v = t
         .run("return Object.getOwnPropertyNames(globalThis).sort();")
         .await;
     // The engine's built-ins, the runtime and the prelude, plus the driver's
     // per-call globals (a test module, not a /__fn file, adds none).
-    let mut globals: Vec<&str> = "AbortController AbortSignal AggregateError Array ArrayBuffer BigInt BigInt64Array BigUint64Array Boolean CryptoKey DOMException DataView Date Error EvalError Event EventTarget FinalizationRegistry Float16Array Float32Array Float64Array FormData Function Headers Infinity Int16Array Int32Array Int8Array InternalError Iterator JSON Map Math NaN Number Object Promise Proxy RangeError ReferenceError Reflect RegExp Request Response Set SharedArrayBuffer String Symbol SyntaxError TextDecoder TextEncoder TypeError URIError URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet __core-js_shared__ __ctx __env __handler __host_clear_sleep __host_crypto __host_fetch __host_kv_get __host_kv_keys __host_kv_remove __host_kv_set __host_kv_set_class __host_log __host_random __host_sleep __host_uuid __input __makeUser __user atob btoa clearInterval clearTimeout console crypto decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval fetch global globalThis isFinite isNaN parseFloat parseInt performance process queueMicrotask self setInterval setTimeout structuredClone undefined unescape".split(' ').collect();
-    globals.extend([
-        "AsyncDisposableStack",
-        "Atomics",
-        "DisposableStack",
-        "SuppressedError",
-    ]);
+    let mut globals: Vec<&str> = "AbortController AbortSignal AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Boolean CryptoKey DOMException DataView Date DisposableStack Error EvalError Event EventTarget FinalizationRegistry Float16Array Float32Array Float64Array FormData Function Headers Infinity Int16Array Int32Array Int8Array InternalError Iterator JSON Map Math NaN Number Object Promise Proxy RangeError ReferenceError Reflect RegExp Request Response Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TextDecoder TextEncoder TypeError URIError URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet __body __core-js_shared__ __ctx __env __handler __input __makeUser __user atob btoa clearInterval clearTimeout console crypto decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval fetch global globalThis isFinite isNaN parseFloat parseInt performance process queueMicrotask self setInterval setTimeout structuredClone undefined unescape".split(' ').collect();
+    globals.extend(HOST_FUNCTIONS);
     globals.sort();
     assert_eq!(v, json!(globals));
 }
 
 // --- __host_* functions --------------------------------------------------------------
 
+/// The host functions site code can see (the text natives are deleted by the
+/// runtime). The runtime, the prelude and the node:crypto shim call them.
+const HOST_FUNCTIONS: [&str; 14] = [
+    "__host_clear_sleep",
+    "__host_digest",
+    "__host_fetch",
+    "__host_hmac",
+    "__host_hmac_verify",
+    "__host_kv_get",
+    "__host_kv_keys",
+    "__host_kv_remove",
+    "__host_kv_set",
+    "__host_kv_set_class",
+    "__host_log",
+    "__host_random",
+    "__host_sleep",
+    "__host_uuid",
+];
+
 #[tokio::test(flavor = "multi_thread")]
-async fn host_crypto_json_in_json_out() {
+async fn host_digest_and_hmac_take_and_return_bytes() {
     let t = setup().await;
     let v = t
         .run(
             r#"
+    const hex = (b) => [...b].map((x) => x.toString(16).padStart(2, "0")).join("");
+    const enc = new TextEncoder();
+    const mac = __host_hmac("SHA-512", enc.encode("k"), enc.encode("msg"));
+    const err = (f) => { try { f(); return "no error"; } catch (e) { return e.constructor.name + ": " + e.message; } };
+    const detached = new Uint8Array(4); detached.buffer.transfer();
     return {
-      digest: __host_crypto(JSON.stringify({ op: "digest", hash: "sha256", dataB64: btoa("abc") })),
-      hmac: __host_crypto(JSON.stringify({ op: "hmac", hash: "sha512", keyB64: btoa("k"), dataB64: btoa("msg") })),
-      sha1: __host_crypto(JSON.stringify({ op: "digest", hash: "sha1", dataB64: "" })),
-      badHash: __host_crypto(JSON.stringify({ op: "digest", hash: "md5", dataB64: "" })),
-      badJson: JSON.parse(__host_crypto("{nope")),
-      type: typeof __host_crypto,
+      digest: hex(__host_digest("SHA-256", enc.encode("abc"))),
+      sha1: hex(__host_digest("SHA-1", new Uint8Array(0))),
+      isU8: __host_digest("SHA-384", new Uint8Array(1)) instanceof Uint8Array,
+      offset: hex(__host_digest("SHA-256", new Uint8Array([0, 97, 98, 99, 0]).subarray(1, 4))),
+      hmac: hex(mac),
+      verifies: __host_hmac_verify("SHA-512", enc.encode("k"), enc.encode("msg"), mac),
+      tampered: __host_hmac_verify("SHA-512", enc.encode("k"), enc.encode("msG"), mac),
+      short: __host_hmac_verify("SHA-512", enc.encode("k"), enc.encode("msg"), mac.subarray(1)),
+      errors: [
+        err(() => __host_digest("md5", new Uint8Array(0))),
+        err(() => __host_digest("sha-256", new Uint8Array(0))),
+        err(() => __host_digest(256, new Uint8Array(0))),
+        err(() => __host_digest("SHA-256")),
+        err(() => __host_digest("SHA-256", "abc")),
+        err(() => __host_digest("SHA-256", [1, 2])),
+        err(() => __host_digest("SHA-256", new Uint16Array(2))),
+        err(() => __host_digest("SHA-256", new ArrayBuffer(2))),
+        err(() => __host_hmac("SHA-256", null, new Uint8Array(0))),
+        err(() => __host_hmac_verify("SHA-256", new Uint8Array(0), new Uint8Array(0), {})),
+        err(() => __host_digest("SHA-256", detached)),
+      ],
     };"#,
         )
         .await;
+    assert_eq!(v["digest"], hex(&sha2::Sha256::digest(b"abc")));
+    assert_eq!(v["sha1"], hex(&sha1::Sha1::digest(b"")));
+    assert_eq!(v["isU8"], true);
+    assert_eq!(v["offset"], hex(&sha2::Sha256::digest(b"abc")));
+    assert_eq!(v["hmac"], hex(&hmac_sha512(b"k", b"msg")));
+    assert_eq!(v["verifies"], true);
+    assert_eq!(v["tampered"], false);
+    assert_eq!(v["short"], false);
+    let unsupported =
+        |h: &str| format!("Error: unsupported hash \"{h}\" (SHA-1, SHA-256, SHA-384 or SHA-512)");
     assert_eq!(
-        v["digest"],
-        json!({ "b64": STANDARD.encode(sha2::Sha256::digest(b"abc")) }).to_string()
+        v["errors"],
+        json!([
+            unsupported("md5"),
+            unsupported("sha-256"),
+            "TypeError: hash must be a string",
+            "TypeError: data must be a Uint8Array",
+            "TypeError: data must be a Uint8Array",
+            "TypeError: data must be a Uint8Array",
+            "TypeError: data must be a Uint8Array",
+            "TypeError: data must be a Uint8Array",
+            "TypeError: key must be a Uint8Array",
+            "TypeError: signature must be a Uint8Array",
+            "TypeError: data is detached",
+        ])
     );
-    assert_eq!(
-        v["hmac"],
-        json!({ "b64": STANDARD.encode(hmac_sha512(b"k", b"msg")) }).to_string()
-    );
-    assert_eq!(
-        v["sha1"],
-        json!({ "b64": STANDARD.encode(sha1::Sha1::digest(b"")) }).to_string()
-    );
-    assert_eq!(v["badHash"], r#"{"error":"unsupported hash md5"}"#);
-    assert!(v["badJson"]["error"].is_string());
-    assert_eq!(v["type"], "function");
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn host_random_returns_n_bytes_clamped() {
+async fn host_random_returns_n_bytes_up_to_64_kb() {
     let t = setup().await;
     let v = t
         .run(
             r#"
-    const len = (b64) => atob(b64).length;
+    const err = (f) => { try { f(); return "no error"; } catch (e) { return e.constructor.name + ": " + e.message; } };
     return {
-      sixteen: len(__host_random(16)), zero: __host_random(0), neg: __host_random(-5),
-      frac: len(__host_random(3.9)), huge: len(__host_random(1e9)),
-      differs: __host_random(32) !== __host_random(32), type: typeof __host_random(1),
+      lens: [__host_random(16).length, __host_random(0).length, __host_random(65536).length],
+      isU8: __host_random(1) instanceof Uint8Array,
+      differs: __host_random(32).join() !== __host_random(32).join(),
+      errors: [-5, 3.9, 65537, 1e9, NaN, Infinity, "16", undefined].map((n) => err(() => __host_random(n))),
+      uuid: __host_uuid(),
     };"#,
         )
         .await;
+    assert_eq!(v["lens"], json!([16, 0, 65536]));
+    assert_eq!(v["isU8"], true);
+    assert_eq!(v["differs"], true);
+    let range = "RangeError: byte count must be an integer from 0 to 65536";
+    let ty = "TypeError: byte count must be a number";
     assert_eq!(
-        v,
-        json!({ "sixteen": 16, "zero": "", "neg": "", "frac": 3, "huge": 65536, "differs": true, "type": "string" })
+        v["errors"],
+        json!([range, range, range, range, range, range, ty, ty])
     );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn host_uuid_returns_a_v4_uuid() {
-    let t = setup().await;
-    let v = t.run("return __host_uuid();").await;
-    let s = v.as_str().unwrap();
+    let s = v["uuid"].as_str().unwrap();
     let u = uuid::Uuid::parse_str(s).unwrap();
     assert_eq!(u.get_version_num(), 4);
     assert_eq!(s, s.to_lowercase());
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn the_full_host_function_surface_is_present() {
-    let t = setup().await;
-    let v = t.run(r#"return Object.getOwnPropertyNames(globalThis).filter((k) => k.startsWith("__host_")).sort();"#).await;
-    assert_eq!(
-        v,
-        json!([
-            "__host_clear_sleep",
-            "__host_crypto",
-            "__host_fetch",
-            "__host_kv_get",
-            "__host_kv_keys",
-            "__host_kv_remove",
-            "__host_kv_set",
-            "__host_kv_set_class",
-            "__host_log",
-            "__host_random",
-            "__host_sleep",
-            "__host_uuid",
-        ])
-    );
-}
-
-#[tokio::test(flavor = "multi_thread")]
-async fn host_fetch_json_request_in_json_response_out() {
+async fn host_sleep_and_kv_keys_take_plain_values() {
     let t = setup().await;
     let v = t
         .run(
             r#"
-      const out = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/json" })));
-      const bin = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/binary" })));
-      const blocked = JSON.parse(await __host_fetch(JSON.stringify({ url: "http://10.0.0.1/" })));
-      const posted = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/echo", method: "POST", bodyB64: btoa("\u0000ÿ"), headers: [["x-custom", "c"]] })));
-      return { out, bin, blocked, posted };"#,
+    const err = (f) => { try { f(); return "no error"; } catch (e) { return e.constructor.name + ": " + e.message; } };
+    ctx.kv.set("b", 1); ctx.kv.set("a", 2);
+    const keys = __host_kv_keys();
+    const fired = await __host_sleep(1e9, 1);
+    return {
+      keys, isArray: Array.isArray(keys), fired,
+      errors: [err(() => __host_sleep("1", 1)), err(() => __host_sleep(1)), err(() => __host_clear_sleep({}))],
+    };"#,
         )
         .await;
+    assert_eq!(
+        v,
+        json!({
+            "keys": ["a", "b"], "isArray": true, "fired": "fired",
+            "errors": ["TypeError: sleep id must be a number", "TypeError: sleep ms must be a number", "TypeError: sleep id must be a number"],
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_full_host_function_surface_is_present() {
+    let t = setup().await;
+    let v = t.run(r#"return Object.getOwnPropertyNames(globalThis).filter((k) => k.startsWith("__host_")).sort();"#).await;
+    assert_eq!(v, json!(HOST_FUNCTIONS));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn host_fetch_takes_and_returns_objects_with_byte_bodies() {
+    let t = setup().await;
+    let v = t
+        .run(
+            r#"
+      const mk = (url, more) => ({ url, method: "GET", headers: [], body: null, redirect: "follow", ...more });
+      const out = await __host_fetch(mk(origin + "/json"));
+      const bin = await __host_fetch(mk(origin + "/binary"));
+      const none = await __host_fetch(mk(origin + "/status?code=204"));
+      const posted = await __host_fetch(mk(origin + "/echo", { method: "POST", body: new Uint8Array([0, 255]), headers: [["x-custom", "c"]] }));
+      const rejected = async (r) => { try { await __host_fetch(r); return "resolved"; } catch (e) { return e.constructor.name + ": " + e.message; } };
+      return {
+        keys: Object.keys(out), out: { ...out, body: [...out.body] },
+        bin: [...bin.body], none: none.body, posted: [...posted.body], postedHeaders: posted.headers,
+        isU8: out.body instanceof Uint8Array,
+        failures: [
+          await rejected(mk("http://10.0.0.1/")),
+          await rejected(mk(origin + "/json", { redirect: "sideways" })),
+          await rejected(undefined),
+          await rejected(mk(5)),
+          await rejected(mk(origin, { method: null })),
+          await rejected(mk(origin, { headers: "x" })),
+          await rejected(mk(origin, { headers: [["a"]] })),
+          await rejected(mk(origin, { headers: [["a", 1]] })),
+          await rejected(mk(origin, { headers: [["bad name", "v"]] })),
+          await rejected(mk(origin, { headers: { length: 1e9 } })),
+          await rejected(mk(origin, { body: "text" })),
+          await rejected(mk(origin, { redirect: undefined })),
+        ],
+      };"#,
+        )
+        .await;
+    assert_eq!(
+        v["keys"],
+        json!([
+            "status",
+            "statusText",
+            "url",
+            "redirected",
+            "headers",
+            "body"
+        ])
+    );
     let out = &v["out"];
-    let keys: Vec<&String> = out.as_object().unwrap().keys().collect();
-    // serde_json sorts keys; the order is checked on the raw text below.
-    assert_eq!(keys.len(), 6);
     assert_eq!(out["status"], 200);
     assert_eq!(out["statusText"], "OK");
     assert_eq!(out["url"], format!("{}/json", t.target.origin));
     assert_eq!(out["redirected"], false);
-    assert_eq!(out["body"], r#"{"hello":"world"}"#);
+    assert_eq!(out["body"], json!(br#"{"hello":"world"}"#.to_vec()));
     let headers = out["headers"].as_array().unwrap();
     assert!(headers.contains(&json!(["x-test", "yes"])));
     assert!(headers.contains(&json!(["content-type", "application/json;charset=utf-8"])));
     assert!(!headers.iter().any(|h| h[0] == "content-length"));
-    assert!(v["bin"].get("body").is_none());
-    assert_eq!(v["bin"]["bodyB64"], STANDARD.encode([0u8, 255, 128, 7]));
-    assert_eq!(
-        v["blocked"],
-        json!({ "error": "host not allowed (10.0.0.1)" })
-    );
+    assert_eq!(v["isU8"], true);
+    assert_eq!(v["bin"], json!([0, 255, 128, 7]));
+    assert_eq!(v["none"], Value::Null);
+    assert_eq!(v["posted"], json!([0, 255]));
     assert!(
-        v["posted"]["headers"]
+        v["postedHeaders"]
             .as_array()
             .unwrap()
             .contains(&json!(["x-custom", "c"]))
     );
-    assert_eq!(v["posted"]["bodyB64"], STANDARD.encode([0u8, 255]));
-
-    // Key order of the response object is part of the contract.
-    let raw = t
-        .run(r#"return await __host_fetch(JSON.stringify({ url: origin + "/json" }));"#)
-        .await;
-    let raw = raw.as_str().unwrap();
-    let order: Vec<usize> = [
-        "\"status\"",
-        "\"statusText\"",
-        "\"url\"",
-        "\"redirected\"",
-        "\"headers\"",
-        "\"body\"",
-    ]
-    .iter()
-    .map(|k| raw.find(k).unwrap())
-    .collect();
-    assert!(order.windows(2).all(|w| w[0] < w[1]), "{raw}");
+    assert_eq!(
+        v["failures"],
+        json!([
+            "Error: host not allowed (10.0.0.1)",
+            "Error: invalid redirect mode \"sideways\"",
+            "TypeError: fetch request must be an object",
+            "TypeError: fetch url must be a string",
+            "TypeError: fetch method must be a string",
+            "TypeError: fetch headers must be an array of [name, value] pairs",
+            "TypeError: header value must be a string",
+            "TypeError: header value must be a string",
+            "Error: invalid header name: bad name",
+            "TypeError: fetch headers must be an array of [name, value] pairs",
+            "TypeError: fetch body must be a Uint8Array",
+            "TypeError: fetch redirect must be a string",
+        ])
+    );
 }
 
 // --- fetch ---------------------------------------------------------------------------
@@ -818,14 +922,16 @@ async fn fetch_details_bom_reason_phrase_and_default_headers() {
     let v = t
         .run(
             r#"
-    const bom = JSON.parse(await __host_fetch(JSON.stringify({ url: origin + "/bom" })));
+    const bom = await fetch(origin + "/bom");
     const reason = await fetch(origin + "/reason");
     const h = await (await fetch(origin + "/headers", { headers: { "x-a": "1" } })).text();
-    return { bom: bom.body, reason: reason.statusText, h };"#,
+    return { bom: [...new Uint8Array(await bom.clone().arrayBuffer())], text: await bom.text(), reason: reason.statusText, h };"#,
         )
         .await;
-    // TextDecoder({ fatal: true }) drops a UTF-8 BOM; the raw reason phrase is kept.
-    assert_eq!(v["bom"], "hi");
+    // The bytes are the server's; text() drops a UTF-8 BOM; the raw reason
+    // phrase is kept.
+    assert_eq!(v["bom"], json!([0xef, 0xbb, 0xbf, b'h', b'i']));
+    assert_eq!(v["text"], "hi");
     assert_eq!(v["reason"], "Totally Fine");
     let h = v["h"].as_str().unwrap();
     assert!(h.contains("x-a: 1"), "{h}");

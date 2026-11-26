@@ -1927,7 +1927,6 @@ dependencies = [
  "hyper",
  "reqwest",
  "rquickjs",
- "serde",
  "serde_json",
  "sha1 0.11.0",
  "sha2",

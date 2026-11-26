@@ -210,6 +210,7 @@ impl JobRunner for CronRunner {
                 deadline: cron::CRON_DEADLINE,
                 source: Some(relpath.clone()),
                 user: None,
+                body: None,
             };
             let result = state
                 .sandbox()

@@ -3,8 +3,8 @@
 // The pure-JS polyfill (text-encoding-utf-8) is O(n²) in QuickJS: 256 KB
 // took seconds and 2 MB ran out of heap. Here the classes are thin wrappers and
 // the UTF-8 work is native (the crate's src/text.rs): strings go to the host as-is (made
-// well-formed first, as the standard's USVString conversion does), bytes go as
-// base64 from the engine's native Uint8Array.prototype.toBase64.
+// well-formed first, as the standard's USVString conversion does), bytes as
+// Uint8Arrays.
 //
 // Kept from the polyfill: the fatal error is
 // TypeError("Decoder error"); option bags that aren't objects throw
@@ -129,7 +129,7 @@ class TextDecoder {
     this.#pending = tail ? bytes.slice(bytes.length - tail) : EMPTY;
     const body = tail ? bytes.subarray(0, bytes.length - tail) : bytes;
     if (!body.length) return "";
-    const out = nativeDecode(body.toBase64(), this.#fatal, !this.#ignoreBOM && !this.#bomSeen);
+    const out = nativeDecode(body, this.#fatal, !this.#ignoreBOM && !this.#bomSeen);
     this.#bomSeen = true;
     if (out === null) {
       this.#pending = EMPTY;

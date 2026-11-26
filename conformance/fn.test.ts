@@ -2,6 +2,7 @@
 // errors, ctx.env / ctx.kv, logging, module imports, reloads, concurrency.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { Database } from "bun:sqlite";
+import { createHash } from "node:crypto";
 import { startServer, type TestServer, type CreatedSite } from "./harness.ts";
 
 let srv: TestServer;
@@ -121,7 +122,7 @@ describe("the req object", () => {
   test("GET: method, path, query, headers, empty body", async () => {
     const r = await call("/echo?a=1&a=2&b=x%20y&empty=", { headers: { "X-Custom": "Value", cookie: "z=1" } });
     const { req } = await r.json();
-    expect(Object.keys(req)).toEqual(["method", "path", "query", "headers", "body"]);
+    expect(Object.keys(req)).toEqual(["method", "path", "query", "headers", "body", "bytes"]);
     expect(req.method).toBe("GET");
     expect(req.path).toBe("/__fn/echo");
     expect(req.query).toEqual({ a: "2", b: "x y", empty: "" }); // last value wins
@@ -129,6 +130,7 @@ describe("the req object", () => {
     expect(req.headers.host).toBe(`${s.name}.localhost:${srv.port}`);
     expect(req.headers.cookie).toBe("z=1");
     expect(req.body).toBe("");
+    expect(req.bytes).toEqual({}); // an empty Uint8Array, as JSON
   });
 
   test("POST: body as a string", async () => {
@@ -156,9 +158,28 @@ describe("the req object", () => {
     expect(req.path).toBe("/__fn/sp%20ace");
   });
 
-  test("a binary body is decoded as UTF-8 text", async () => {
-    const { req } = await (await call("/echo", { method: "POST", body: new Uint8Array([0x68, 0x69, 0xff]) })).json();
-    expect(req.body).toBe("hi�");
+  test("a binary body arrives exactly as req.bytes, and decoded as UTF-8 text as req.body", async () => {
+    await up(
+      "server/bytes.js",
+      `export default (req) => ({ r: { body: req.body, bytes: [...req.bytes], isU8: req.bytes instanceof Uint8Array } });`,
+    );
+    const { r } = await (await call("/bytes", { method: "POST", body: new Uint8Array([0xef, 0xbb, 0xbf, 0x68, 0x69, 0xff, 0]) })).json();
+    expect(r.body).toBe("hi\ufffd\u0000");
+    expect(r.bytes).toEqual([0xef, 0xbb, 0xbf, 0x68, 0x69, 0xff, 0]);
+    expect(r.isU8).toBe(true);
+  });
+
+  test("a large binary body can be hashed and echoed back exactly", async () => {
+    await up(
+      "server/hash.js",
+      `export default async (req) => new Response(req.bytes, { headers: { "x-sha256": [...new Uint8Array(await crypto.subtle.digest("SHA-256", req.bytes))].map((b) => b.toString(16).padStart(2, "0")).join("") } });`,
+    );
+    const body = Uint8Array.from({ length: 512 * 1024 }, (_, i) => (i * 31) % 256);
+    const r = await call("/hash", { method: "POST", body });
+    expect(r.status).toBe(200);
+    expect(r.headers.get("x-sha256")).toBe(createHash("sha256").update(body).digest("hex"));
+    expect(r.headers.get("content-type")).toBe("application/octet-stream");
+    expect(Buffer.from(await r.arrayBuffer()).equals(Buffer.from(body))).toBe(true);
   });
 
   test("query and header details: repeats and decoding", async () => {
@@ -212,6 +233,10 @@ describe("return shapes", () => {
       response: `export default () => new Response("made", { status: 201, headers: { "x-a": "1" } });`,
       "response-json": `export default () => new Response(JSON.stringify({ r: 1 }), { headers: { "content-type": "application/json" } });`,
       "response-bytes": `export default () => new Response(new Uint8Array([104, 105]));`,
+      "response-binary": `export default () => new Response(new Uint8Array([0, 0xff, 0x80, 0xc3, 0x28]), { headers: { "content-type": "image/x-test" } });`,
+      "response-utf8": `export default () => new Response("é👋");`,
+      "descriptor-bytes": `export default () => ({ status: 201, body: new Uint8Array([0xff, 0xfe, 0]) });`,
+      "descriptor-buffer": `export default () => ({ headers: { "content-type": "application/pdf" }, body: new Uint8Array([37, 80, 68, 70]).buffer });`,
       "descriptor-cookies": `export default () => ({ headers: { "set-cookie": ["a=1", "b=2"] }, body: "c" });`,
       "descriptor-cookie-pairs": `export default () => ({ headers: [["Set-Cookie", "a=1"], ["set-cookie", "b=2"]], body: "c" });`,
       "json-cookies": `export default (req, ctx) => { const headers = new Headers(); headers.append("set-cookie", "a=1"); headers.append("set-cookie", "b=2"); return ctx.json(1, { headers }); };`,
@@ -284,10 +309,21 @@ describe("return shapes", () => {
     expect(await ret("response-json")).toMatchObject({ status: 200, ct: "application/json", body: '{"r":1}' });
     const bytes = await ret("response-bytes");
     expect(bytes.body).toBe("hi");
-    expect(bytes.ct).toBe("text/plain; charset=utf-8"); // no content-type -> descriptor default
+    expect(bytes.ct).toBe("application/octet-stream"); // a byte body with no content-type
+    expect(await ret("response-utf8")).toMatchObject({ ct: "text/plain;charset=UTF-8", body: "é👋" });
     const empty = await call("/ret/response-empty");
     expect(empty.status).toBe(204);
     expect(await empty.text()).toBe("");
+  });
+
+  test("binary bodies are sent byte for byte", async () => {
+    const raw = async (name: string) => {
+      const r = await call(`/ret/${name}`);
+      return { status: r.status, ct: r.headers.get("content-type"), bytes: [...new Uint8Array(await r.arrayBuffer())] };
+    };
+    expect(await raw("response-binary")).toEqual({ status: 200, ct: "image/x-test", bytes: [0, 0xff, 0x80, 0xc3, 0x28] });
+    expect(await raw("descriptor-bytes")).toEqual({ status: 201, ct: "application/octet-stream", bytes: [0xff, 0xfe, 0] });
+    expect(await raw("descriptor-buffer")).toEqual({ status: 200, ct: "application/pdf", bytes: [37, 80, 68, 70] });
   });
 
   test("every Set-Cookie is sent separately", async () => {

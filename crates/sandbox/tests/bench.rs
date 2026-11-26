@@ -227,6 +227,36 @@ async fn bench() {
             ),
         ),
         (
+            "crypto.subtle.digest(SHA-256, 64 B) x1000",
+            time(
+                "const b = new Uint8Array(64).fill(7);",
+                "for (let i = 0; i < 1000; i++) await crypto.subtle.digest('SHA-256', b)",
+            ),
+        ),
+        (
+            "HMAC-SHA-256 sign + verify of 64 B x1000",
+            time(
+                "const b = new Uint8Array(64).fill(7); const k = await crypto.subtle.importKey('raw', new Uint8Array(32), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign', 'verify']);",
+                "for (let i = 0; i < 1000; i++) await crypto.subtle.verify('HMAC', k, await crypto.subtle.sign('HMAC', k, b), b)",
+            ),
+        ),
+        (
+            "crypto.getRandomValues(16 B) x1000",
+            time(
+                "const b = new Uint8Array(16);",
+                "for (let i = 0; i < 1000; i++) crypto.getRandomValues(b)",
+            ),
+        ),
+        (
+            "fetch + arrayBuffer() of 4 B binary x100",
+            time(
+                "",
+                &format!(
+                    "for (let i = 0; i < 100; i++) await (await fetch('{o}/binary')).arrayBuffer()"
+                ),
+            ),
+        ),
+        (
             "crypto.getRandomValues(64 KB) x100",
             time(
                 "const b = new Uint8Array(65536);",
@@ -249,7 +279,7 @@ async fn bench() {
         let rel = format!("server/case{i}.js");
         env.write(&rel, &format!("export default async () => {{ {body} }};"));
         match env.run(&rel, json!({}), 60_000).await {
-            RunResult::Ok(ms) => println!("{name}: {ms} ms"),
+            RunResult::Ok(r) => println!("{name}: {} ms", r.json),
             other => println!("{name}: failed: {other:?}"),
         }
     }
