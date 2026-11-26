@@ -2,7 +2,7 @@
 
 Status: proposal, not started. Scope is the platform and the `singlepage`
 CLI only. Written against the Bun implementation (`src/*.ts`), since deleted:
-the module names below map onto `crates/server/src/` (`sites.rs`, `kv.rs`,
+the module names below map onto `crates/server/src/` (`sites.rs`, `storage/`,
 `env.rs`, `functions.rs`, `identity.rs`, `cron.rs`, `api.rs`), the sandbox
 onto `crates/sandbox/`, and `src/cli.ts` onto `cli/singlepage/`.
 
@@ -69,7 +69,7 @@ export function siteDir(key: string): string {
 
 With this, a preview automatically gets separate sockets, sandbox pools, rate-limit
 buckets, `sp_uid` identities and its own SQLite DB at
-`sites/<name>/preview/data/db.sqlite`.
+`sites/<name>/preview/data/` (`site.sqlite` and `kv.sqlite`).
 
 ## Decisions (with recommendations)
 
@@ -265,7 +265,7 @@ current live as a new release with `source: "snapshot"`, for people who stay on
 Restoring `v3` code against today's `data/` is the expected behaviour: data is
 live-owned and moves forward only. If old code can't read newer data, that's on
 the site, same as any app rollback. The CLI rollback prompt says so in one line.
-Versioning KV (snapshotting `db.sqlite` per release) is out of scope; see open
+Versioning KV (snapshotting `kv.sqlite` per release) is out of scope; see open
 questions.
 
 #### Confinement
@@ -356,7 +356,7 @@ is exposed over HTTP. Site deletion already removes it with the `rm -rf`.
 3. **Who can promote.** Is the deploy key right, or should promote be split into
    its own key so a CI/agent can deploy previews but not go live?
 4. **KV snapshots per release.** Worth offering an opt-in `promote --with-data`
-   that copies `db.sqlite` (via `VACUUM INTO`) into the release, so a rollback can
+   that copies `kv.sqlite` (via `VACUUM INTO`) into the release, so a rollback can
    restore data too? It's expensive and surprising by default, so it's left out of v1.
 5. **Retention knob.** Is a fixed 20 releases / 200 MB fine, or should it be
    per-site config in `singlepage.json`?

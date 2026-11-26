@@ -9,7 +9,7 @@ live reload — all from one process, with zero per-site DNS or config.
 <site>.<BASE_DOMAIN>  ->  sites/<site>/public/   (static files)
                           sites/<site>/server/   (server functions, /__fn/*)
                           sites/<site>/cron/      (scheduled jobs)
-                          sites/<site>/data/      (SQLite: kv + logs, backend-only)
+                          sites/<site>/data/      (site.sqlite: meta + logs; kv.sqlite: KV)
 ```
 
 Locally, browsers resolve `*.localhost` to `127.0.0.1` automatically (RFC 6761),
@@ -319,7 +319,8 @@ ctx.kv.setClass("count", "private");                  // reclassify in place
 
 A plain `set` with no class preserves an existing key's class; new keys default
 to `readwrite`. Client writes over `/__kv` never set a class. (Implemented in
-`kv.rs`; the `class` column is migrated into existing databases on open.)
+`crates/server/src/storage/kv_db.rs`; the store is `data/kv.sqlite`, see
+`docs/storage.md`.)
 
 Values are JSON. The body of a `PUT /__kv/<key>` (or `/__me/kv/<key>`) must
 be a JSON text, else it is a 400 `{"error":"value must be JSON"}`; values over
@@ -568,6 +569,14 @@ no per-site DNS; the apex record is also how the server learns its own IPs for
 custom-domain activation (unless `SINGLEPAGE_PUBLIC_IPS` is set). Keep them
 unproxied ("DNS only") if you use Cloudflare. Caddy changes (`config/Caddyfile`)
 ship with `kamal accessory reboot caddy`, not `kamal deploy`.
+
+Data: everything a site has lives under `sites/<site>/` on the
+`single_page_sites` volume, its state in two SQLite files in WAL mode,
+`data/site.sqlite` (deploy-key hash, custom domains, logs) and `data/kv.sqlite`
+(KV). Back them up with `sqlite3 <file> ".backup <copy>"` (or `VACUUM INTO`)
+while the server runs, not with a plain file copy. The server refuses a
+database file whose schema version it doesn't know rather than reading it.
+`docs/storage.md` has the layout, pragmas and transaction rules.
 
 ---
 

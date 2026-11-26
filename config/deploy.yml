@@ -72,8 +72,10 @@ env:
     - SINGLEPAGE_APP_TOKEN
 
 # --- Persistent storage -----------------------------------------------------
-# sites/ holds deployed site content AND per-site SQLite (KV + logs). It MUST
-# survive deploys — without this volume every deploy wipes all hosted sites.
+# sites/ holds deployed site content AND per-site SQLite (data/site.sqlite:
+# deploy key, domains, logs; data/kv.sqlite: KV). It MUST survive deploys —
+# without this volume every deploy wipes all hosted sites. Back the databases
+# up with sqlite3 ".backup", not a file copy (see docs/storage.md).
 volumes:
   - "single_page_sites:/app/sites"
 

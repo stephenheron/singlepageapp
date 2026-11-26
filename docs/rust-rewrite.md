@@ -28,7 +28,9 @@ plan as made; "Must stay byte-compatible" no longer binds (see that plan).
 
 - **Disk layout:** `sites/<site>/{public,server,cron,data/db.sqlite,singlepage.json,.env}`
   and the `kv` / `logs` / `meta` schema, including the lazy `class` column
-  migration and the `kv_bytes` / `kv_rows` counters.
+  migration and the `kv_bytes` / `kv_rows` counters. (Since replaced by
+  `data/site.sqlite` + `data/kv.sqlite` with no migration; see
+  `docs/storage.md`.)
 - **Secrets:** deploy-key SHA-256 hashes; the `sp_uid` cookie
   (`<uuid>.<base64url HMAC-SHA256 of "site:uuid">`, key = `SINGLEPAGE_AUTH_SECRET`
   or hex SHA-256 of `sp-identity:<admin token>`).
@@ -45,7 +47,7 @@ plan as made; "Must stay byte-compatible" no longer binds (see that plan).
 | Concern | Today | Rust |
 | --- | --- | --- |
 | HTTP + WebSocket | `Bun.serve` | `axum` on `tokio` |
-| SQLite | `bun:sqlite` | `rusqlite` (bundled), one connection per site |
+| SQLite | `bun:sqlite` | `rusqlite` (bundled), one connection per file, two files per site (`docs/storage.md`) |
 | Sandbox | `quickjs-emscripten` | `rquickjs` |
 | Outbound fetch | `fetch` + pre-flight DNS check | `reqwest` with a resolver that pins the checked IP |
 | Cron | `croner` (JS) | `croner` crate |

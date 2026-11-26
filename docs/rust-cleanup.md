@@ -10,7 +10,7 @@ are taken (2026-11-25). Follows `docs/rust-rewrite.md`.
 - [x] Stage 2 (CLI), items 15-21.
 - [x] Stage 3: move shared assets out of `src/` and delete the Bun server and
   CLI (design note below).
-- [ ] Stage 3: database split.
+- [x] Stage 3: database split (design note: `docs/storage.md`).
 - [ ] Stage 3: host-call format.
 - [ ] Stage 3: native web APIs in the sandbox.
 - [ ] Cutover.
@@ -108,7 +108,7 @@ These are larger and each needs its own design note.
   crypto shim together; there are no deployed bundles to keep working. This also unlocks
   public-key crypto (`RS256`, `ES256`) if wanted.
 - **Database split.** `site.sqlite` / `kv.sqlite` / `app.sqlite`, as already
-  designed in `IDEAS.md` ("SQL access").
+  designed in `IDEAS.md` ("SQL access"). Done for the first two; see below.
 - **Move shared assets out of `src/`.** The agent guide template, the client
   script and the crypto shim are still read from the Bun source tree. Move them
   into the crates that use them when the Bun server and CLI are deleted, and
@@ -153,6 +153,20 @@ builds in the same ~5.9 ms as before and an idle one takes ~1.02 MB instead of
 ~1.14 MB (unminified, Rolldown's output was ~0.8 ms slower to build). The bundler's corpus test, which compared Bun's and Rolldown's
 bundles, now compares against results recorded from its last passing run
 (`cli/bundler/tests/fixtures/corpus/expected.json`).
+
+### Design note: database split (done)
+
+Written up in `docs/storage.md`: the file layout, what lives where and why,
+the schema stamps, pragmas, transactions and where `app.sqlite` fits. In
+short: `sites/<site>/data/site.sqlite` (meta, logs) and `data/kv.sqlite` (kv
+and a trigger-maintained `usage` row), each with its own connection and lock,
+`STRICT` tables, an `application_id` + `user_version` stamp checked on open
+(an unknown file is refused, not read), WAL everywhere, `synchronous = FULL`
+for KV and meta writes and `NORMAL` for log appends. No operation spans the
+two files; site deletion renames the directory aside before removing it so a
+crash can't leave half a site. There is no migration from `data/db.sqlite`
+(decision 5): the class-column upgrade, counter seeding and the Bun-written
+fixture are gone, and an old `db.sqlite` is ignored.
 
 ## Tests
 

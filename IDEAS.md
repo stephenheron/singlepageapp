@@ -52,56 +52,40 @@ calling a model, hitting a third-party API) blocks the response and dies with it
 Leaning toward: a per-site queue — `ctx.queue.enqueue(job, payload)` from a server
 function, with workers running the same `cron/`-style sandboxed handlers, plus
 retries with backoff and a dead-letter view. Reuses the existing sandbox + per-site
-SQLite (`crates/server/src/kv.rs`) for durable job state; needs a concurrency cap that respects the
+SQLite (`crates/server/src/storage/`) for durable job state; needs a concurrency cap that respects the
 global sandbox budget (see abuse-limits #1, rate limiting). Pairs naturally with the AI primitive
 (offload slow generations) and any future email helper (magic links, notifications).
 
-### SQL access (`ctx.sql`) and splitting the per-site database
+### SQL access (`ctx.sql`)
 
-Today each site has one SQLite file, `sites/<site>/data/db.sqlite` (`crates/server/src/kv.rs`),
-holding three tables: `kv`, `logs` and `meta` (deploy key hash, custom domains,
-deploy timestamps, KV quota counters). Site code only reaches it through
-`ctx.kv`; there is no relational store.
+Each site already has two SQLite files split by owner (`docs/storage.md`):
+`sites/<site>/data/site.sqlite` (`meta` + `logs`, platform only) and
+`data/kv.sqlite` (`kv` + its quota counters, reached only through `ctx.kv` /
+`/__kv`). Site code has no relational store.
 
-Leaning toward: give server/cron code raw SQL (`ctx.sql`) over its **own** file,
-and split the current file by owner at the same time:
+Leaning toward: give server/cron code raw SQL (`ctx.sql`) over a third file,
+`data/app.sqlite`, holding whatever tables the site creates.
 
-| File | Contents | Who can touch it |
-| --- | --- | --- |
-| `site.sqlite` | `meta` + `logs` | Platform only |
-| `kv.sqlite` | `kv` + its quota counters | Site code, only via `ctx.kv` / `/__kv` |
-| `app.sqlite` | Whatever tables the site creates | Site code, raw SQL via `ctx.sql` |
+Why site SQL must not reach the other two files: writing `meta` could replace
+the deploy key hash or attach domains without the admin token; raw writes to
+`kv` would skip the quota, the 256 KB value cap, the visibility classes and
+the change broadcast, or reset the counters; `logs` could be rewritten.
 
-Why site SQL must not reach the existing tables: writing `meta` could replace
-the deploy key hash, attach domains without the admin token, or reset quota
-counters; raw writes to `kv` would skip the quota, the 256 KB value cap, the
-visibility classes and the change broadcast; `logs` could be rewritten.
+`ctx.sql` rules: backend only (no browser route), `ATTACH`, extension loading
+and `PRAGMA` writes blocked (an authorizer), a file-size cap
+(`max_page_count`), and a per-query time limit tied to the call deadline. No
+live browser subscriptions on SQL tables at first; KV stays the realtime
+store.
 
-`ctx.sql` rules: backend only (no browser route), `ATTACH` and extension loading
-blocked, a file-size cap (`max_page_count`), and a per-query time limit tied to
-the call deadline. No live browser subscriptions on SQL tables at first; KV
-stays the realtime store.
+Things to get right (the storage side is sketched in `docs/storage.md`,
+"Adding `app.sqlite`"):
 
-Things to get right:
-
-- **Quota counters move with KV.** `kv_bytes` / `kv_rows` are updated in the same
-  transaction as the KV write (`kvSet`), so they belong in a small table inside
-  `kv.sqlite`, not in `meta`.
-- **Don't reuse the name `db.sqlite` for the user database.** Every existing
-  site's `db.sqlite` holds its deploy key hash; a skipped or half-finished
-  migration, or a restored backup, would hand it to site code. Use `app.sqlite`,
-  or stamp user files with `application_id` and refuse any file without it.
-- **Migrate eagerly at startup.** `domains.rs` skips sites whose database file is
-  missing when it builds the routing index, so a lazy migration would drop
-  custom domains. Per site: checkpoint the WAL, rename `db.sqlite` →
-  `site.sqlite`, copy `kv` rows + counters into a new `kv.sqlite`, drop `kv`
-  from `site.sqlite`.
-- Site deletion must close all three handles.
-
-The change is small in code: every caller goes through the helpers in `kv.rs`,
-and only `domains.rs` and a few test files name the file. It also helps the
-preview-slots plan (`docs/preview-slots.md`): `preview reset --from-live` can
-copy `kv.sqlite` alone, leaving the deploy key hash and domains behind.
+- **Stamp the file.** `app.sqlite` gets its own `application_id` and is
+  refused without it, so a platform file in its place is never handed to site
+  code. `user_version` stays the site's, for its own migrations.
+- **One more connection.** A third handle in the site's entry in
+  `crates/server/src/storage/`, synced at `FULL`; `close_site` and site
+  deletion already cover it.
 
 <!--
 Recently shipped (in the Bun implementation, since ported to `crates/server`;
