@@ -1,0 +1,104 @@
+# Keep the image registry under its storage limit (DigitalOcean Starter: 500 MiB;
+# a full registry refuses pushes, so CI and deploys would stop).
+#
+# Keeps the KEEP most recently pushed tags plus `latest`, deletes the rest, then
+# frees their layers with garbage collection. Kamal only needs the tags it may
+# roll back to, and the droplet keeps its own copies of images it has run.
+#
+# Each image is an OCI index with child manifests (the amd64 image and a
+# provenance attestation) that the registry lists as untagged, so images are
+# deleted by digest, index and children, and GC runs in "unreferenced blobs
+# only" mode, which never deletes a manifest. A child still referenced by a
+# kept image answers 412 and is left alone.
+#
+# Weekly rather than after each push: GC makes the registry read-only for a
+# few minutes, which would fail a push made meanwhile.
+#
+# Secrets: the same four as image.yml.
+
+name: registry-cleanup
+
+on:
+  schedule:
+    - cron: "0 4 * * 1" # Mondays 04:00 UTC
+  workflow_dispatch:
+
+concurrency:
+  group: registry
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  cleanup:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      KEEP: "10"
+      DO_TOKEN: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
+      REGISTRY: ${{ secrets.SINGLEPAGE_REGISTRY_SERVER }}
+      IMAGE: ${{ secrets.SINGLEPAGE_IMAGE }}
+    steps:
+      - uses: docker/login-action@v3
+        with:
+          registry: ${{ secrets.SINGLEPAGE_REGISTRY_SERVER }}
+          username: ${{ secrets.KAMAL_REGISTRY_USERNAME }}
+          password: ${{ secrets.KAMAL_REGISTRY_PASSWORD }}
+
+      - name: Delete old images and collect garbage
+        shell: python
+        run: |
+          import json, os, subprocess, urllib.request, urllib.error
+
+          token, registry, image = os.environ["DO_TOKEN"], os.environ["REGISTRY"], os.environ["IMAGE"]
+          keep = int(os.environ["KEEP"])
+          reg, repo = image.split("/", 1)
+          api = f"https://api.digitalocean.com/v2/registry/{reg}"
+
+          def call(method, path, body=None):
+              req = urllib.request.Request(api + path, method=method,
+                  data=json.dumps(body).encode() if body else None,
+                  headers={"Authorization": f"Bearer {token}", "Content-Type": "application/json"})
+              try:
+                  with urllib.request.urlopen(req) as r:
+                      raw = r.read()
+                      return r.status, json.loads(raw) if raw else None
+              except urllib.error.HTTPError as e:
+                  return e.code, json.loads(e.read() or b"null")
+
+          tags, page = [], 1
+          while True:
+              status, body = call("GET", f"/repositories/{repo}/tags?per_page=200&page={page}")
+              assert status == 200, (status, body)
+              tags += [t for t in body["tags"] if t["tag"]]
+              if len(tags) >= body["meta"]["total"] or not body["tags"]:
+                  break
+              page += 1
+
+          named = sorted((t for t in tags if t["tag"] != "latest"),
+                         key=lambda t: t["updated_at"], reverse=True)
+          kept = [t for t in tags if t["tag"] == "latest"] + named[:keep]
+          kept_digests = {t["manifest_digest"] for t in kept}
+          old = [t for t in named[keep:] if t["manifest_digest"] not in kept_digests]
+          print(f"{len(named)} tags; keeping {len(named[:keep])} + latest; deleting {len(old)}")
+
+          def children(tag):
+              raw = subprocess.run(
+                  ["docker", "buildx", "imagetools", "inspect", "--raw", f"{registry}/{image}:{tag}"],
+                  capture_output=True, text=True, check=True).stdout
+              return [m["digest"] for m in json.loads(raw).get("manifests", [])]
+
+          deleted = 0
+          for t in old:
+              digests = [t["manifest_digest"]] + children(t["tag"])
+              for d in digests:
+                  status, body = call("DELETE", f"/repositories/{repo}/digests/{d}")
+                  print(f"  {t['tag'][:12]} {d[7:19]} {status}")
+                  deleted += status == 204
+
+          if deleted:
+              status, body = call("POST", "/garbage-collection", {"type": "unreferenced blobs only"})
+              # 409: a collection is already running; it will pick these up next week.
+              print("garbage collection:", status, (body or {}).get("garbage_collection", body))
+              assert status in (201, 409), (status, body)
