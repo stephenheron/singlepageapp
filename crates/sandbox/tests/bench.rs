@@ -308,6 +308,84 @@ async fn bench() {
             "atob(1.33 MB base64)",
             time("const s = 'yMjI'.repeat(1024 * 1024 / 3);", "atob(s)"),
         ),
+        // Web APIs, each case 1000 times (first use included).
+        (
+            "new URL(absolute) + href x1000",
+            time(
+                "let n = 0;",
+                "for (let i = 0; i < 1000; i++) n += new URL('https://user@example.com:8080/a/b/../c?x=' + i + '#f').href.length",
+            ),
+        ),
+        (
+            "new URL(relative, base) + 4 getters x1000",
+            time(
+                "let n = 0;",
+                "for (let i = 0; i < 1000; i++) { const u = new URL('../p/' + i + '?q=1', 'https://h.test/a/b/'); n += u.pathname.length + u.search.length + u.host.length + u.origin.length; }",
+            ),
+        ),
+        (
+            "URL setters (pathname, search, hash) x1000",
+            time(
+                "const u = new URL('https://h.test/');",
+                "for (let i = 0; i < 1000; i++) { u.pathname = '/p/' + i; u.search = 'a=' + i; u.hash = 'h' + i; }",
+            ),
+        ),
+        (
+            "URLSearchParams parse 20 pairs + get + toString x1000",
+            time(
+                "const q = Array.from({ length: 20 }, (_, i) => 'k' + i + '=v%20' + i).join('&'); let n = 0;",
+                "for (let i = 0; i < 1000; i++) { const p = new URLSearchParams(q); p.append('z', 'a b&c'); n += p.get('k7').length + p.toString().length; }",
+            ),
+        ),
+        (
+            "Headers from 10 entries + get/set/iterate x1000",
+            time(
+                "const init = Object.fromEntries(Array.from({ length: 10 }, (_, i) => ['X-H' + i, 'v' + i])); let n = 0;",
+                "for (let i = 0; i < 1000; i++) { const h = new Headers(init); h.set('content-type', 'text/plain'); h.append('set-cookie', 'a=1'); n += h.get('x-h3').length + [...h].length; }",
+            ),
+        ),
+        (
+            "new Response(string).text() x1000",
+            time(
+                "let n = 0;",
+                "for (let i = 0; i < 1000; i++) n += (await new Response('hello ' + i).text()).length",
+            ),
+        ),
+        (
+            "new Response(json).json() + clone x1000",
+            time(
+                "const s = JSON.stringify({ a: 1, b: [1, 2, 3], c: 'x' }); let n = 0;",
+                "for (let i = 0; i < 1000; i++) { const r = new Response(s, { headers: { 'content-type': 'application/json' } }); n += (await r.clone().json()).a; }",
+            ),
+        ),
+        (
+            "new Request(url, init) x1000",
+            time(
+                "let n = 0;",
+                "for (let i = 0; i < 1000; i++) n += new Request('https://h.test/p?i=' + i, { method: 'post', body: 'x', headers: { 'x-a': '1' } }).url.length",
+            ),
+        ),
+        (
+            "structuredClone(30-node object) x1000",
+            time(
+                "const o = { a: [1, 2, { b: 'c', d: new Date(0) }], m: new Map([[1, { x: 1 }]]), s: new Set([1, 2]), u: new Uint8Array(16), n: { deep: { deeper: { deepest: [1, 2, 3] } } } }; let n = 0;",
+                "for (let i = 0; i < 1000; i++) n += structuredClone(o).a.length",
+            ),
+        ),
+        (
+            "EventTarget add + dispatch + remove x1000",
+            time(
+                "const et = new EventTarget(); let n = 0; const f = () => n++;",
+                "for (let i = 0; i < 1000; i++) { et.addEventListener('x', f); et.dispatchEvent(new Event('x')); et.removeEventListener('x', f); }",
+            ),
+        ),
+        (
+            "AbortController + listener + abort x1000",
+            time(
+                "let n = 0;",
+                "for (let i = 0; i < 1000; i++) { const c = new AbortController(); c.signal.addEventListener('abort', () => n++); c.abort(); n += c.signal.reason instanceof DOMException ? 1 : 0; }",
+            ),
+        ),
     ];
     for (i, (name, body)) in cases.into_iter().enumerate() {
         let rel = format!("server/case{i}.js");
