@@ -26,8 +26,9 @@ tokio-util = { version = "0.7", features = ["io"] }
 # WHATWG URL parsing: the Bun server routes on `new URL(req.url)`, so pathname
 # normalisation, host validation and query decoding must match the spec parser.
 url = "2.5.9"
-# Timestamps: the apex page's deploy times and cron schedules.
-jiff = "1.0.3"
+# Timestamps: the apex page's deploy times and cron schedules, all in UTC, so
+# no time zone database or system zone lookup is built in.
+jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 # Per-site SQLite databases (`data/db.sqlite`), SQLite compiled in so the
 # image doesn't depend on the system library's version or build options.
 rusqlite = { version = "0.43.0", features = ["bundled"] }
@@ -51,8 +52,7 @@ hmac = "0.13.0"
 hickory-resolver = { version = "0.26.4", default-features = false, features = ["system-config", "tokio"] }
 # Server functions and cron jobs run in the QuickJS sandbox.
 singlepage-sandbox = { path = "../sandbox" }
-# Cron expressions: the Rust port of the `croner` JS library the Bun server
-# schedules with. jiff backend (already a dependency) instead of chrono.
+# Cron expressions, on the jiff backend (already a dependency) instead of chrono.
 croner = { version = "5.0.1", default-features = false, features = ["std", "jiff"] }
 # Static file Content-Type by extension.
 mime_guess = "2.0.5"

@@ -278,7 +278,17 @@ What a handler returns becomes the response:
 
 Cron jobs are `cron/<name>.js`, scheduled from the `cron` map in
 `singlepage.json` (`{ "<name>": "<cron expression>" }`) and run with the same
-`ctx`.
+`ctx` and an event `{ job, scheduledAt }`. Schedules are evaluated in **UTC**,
+whatever the server's time zone. Expressions have 5 fields (minute, hour,
+day of month, month, day of week), or 6 with leading seconds, or 7 with a
+trailing year, and support `*`, ranges, lists, steps, month and weekday names,
+`L`, `#` and `W`; `?` means `*`; when both day fields are restricted either
+may match. Nicknames: `@yearly`/`@annually`, `@monthly`, `@weekly`,
+`@daily`/`@midnight`, `@hourly`. An ISO 8601 date-time
+(`2030-01-23T09:00:00`, UTC unless it has an offset) runs once. `@reboot` and
+lists containing `*` or `?` (`1,*`) are not supported. An invalid or
+non-string expression is written to the site's logs and that job is skipped;
+a tick is skipped while the job's previous run is still going.
 
 ### KV store & visibility classes
 

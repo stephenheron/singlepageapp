@@ -254,7 +254,26 @@ Same handler and `ctx` shape, run on a schedule. Declare the schedule in
 ```
 
 This runs `cron/cleanup.js` at the top of every hour. Use `ctx.kv` for state and
-`ctx.console` for logs. There's no caller, so `ctx.user` is `null` in cron jobs.
+`ctx.console` for logs. There's no caller, so `ctx.user` is `null` in cron jobs;
+the handler's first argument is `{ job, scheduledAt }`.
+
+Schedules run in **UTC** (so `"0 9 * * *"` is 09:00 UTC, not local time).
+Expressions:
+
+- 5 fields — minute, hour, day of month, month, day of week — or 6 with
+  leading seconds (`"*/10 * * * * *"` is every 10 s), or 7 with a trailing year.
+- `*`, ranges (`1-5`), lists (`1,15`), steps (`*/15`), names (`JAN`, `MON`),
+  `L` (last day / `5#L` last Friday), `#` (`MON#2`, second Monday), `W`
+  (`15W`, weekday nearest the 15th). `?` means `*`. If both day fields are
+  set, either matching is enough.
+- `@yearly`, `@monthly`, `@weekly`, `@daily` (= `@midnight`), `@hourly`.
+- An ISO 8601 date-time such as `"2030-01-23T09:00:00"` (UTC unless it has an
+  offset) runs once.
+- Not supported: `@reboot`, and lists containing `*` or `?`.
+
+An invalid expression doesn't stop the other jobs: it's written to the site's
+logs and that job is skipped. A run that is still going when the next tick
+comes makes that tick skip.
 
 ## Common patterns
 

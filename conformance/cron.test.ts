@@ -8,7 +8,8 @@ const EVERY_SECOND = "* * * * * *";
 
 let srv: TestServer;
 beforeAll(async () => {
-  srv = await startServer();
+  // A zone far from UTC: schedules must not depend on the server's TZ.
+  srv = await startServer({ env: { TZ: "Pacific/Chatham" } });
 });
 afterAll(() => srv?.stop());
 
@@ -119,19 +120,22 @@ describe("errors", () => {
       "singlepage.json",
       JSON.stringify({ cron: { bad: "not a cron expression", empty: "   ", nonstring: 5, good: EVERY_SECOND } }),
     );
-    const log = await ws.next((f) => f.type === "log");
-    expect(log.data.source).toBe("cron");
-    expect(log.data.level).toBe("error");
-    expect(log.data.message).toStartWith(`invalid cron expression for "bad": `);
+    // Each bad entry is logged once, in job-name order.
+    const logs = [];
+    for (let i = 0; i < 3; i++) logs.push((await ws.next((f) => f.type === "log")).data);
+    for (const l of logs) expect([l.source, l.level]).toEqual(["cron", "error"]);
+    expect(logs[0].message).toStartWith(`invalid cron expression for "bad": `);
+    expect(logs[1].message).toStartWith(`invalid cron expression for "empty": `);
+    expect(logs[2].message).toBe(`invalid cron expression for "nonstring": 5 is not a string`);
     await runFrame(ws, "good");
-    // Only the one log line: blank and non-string entries are skipped silently.
+    // Nothing more is logged as the good job keeps running.
     const mark = ws.cursor;
     await runFrame(ws, "good");
     expect(ws.frames.slice(mark).filter((f) => f.type === "log")).toEqual([]);
     ws.close();
   });
 
-  test("JS croner's other forms are accepted: ?, @midnight, nicknames, 7 fields", async () => {
+  test("the documented forms are accepted: ?, @midnight, nicknames, L, #, W, 7 fields, ISO dates", async () => {
     const { s, ws } = await site("cron-forms");
     await srv.upload(s.name, s.deployKey, "cron/good.js", recorder("good"));
     await srv.upload(
@@ -148,6 +152,8 @@ describe("errors", () => {
           f: "0 0 L * *",
           g: "0 0 * * FRI#L",
           h: "2099-01-01T00:00:00",
+          i: "0 0 15W * *",
+          j: "0 0 * * MON#2",
           good: EVERY_SECOND,
         },
       }),
@@ -159,14 +165,13 @@ describe("errors", () => {
     ws.close();
   });
 
-  test("an ISO 8601 date-time runs once, at that local time", async () => {
+  test("an ISO 8601 date-time without an offset runs once, at that time in UTC", async () => {
     const { s, ws } = await site("cron-once");
     await srv.upload(s.name, s.deployKey, "cron/once.js", recorder("once"));
     await srv.upload(s.name, s.deployKey, "cron/probe.js", recorder("probe"));
     const at = new Date(Date.now() + 2500);
-    const pad = (n: number) => String(n).padStart(2, "0");
-    const local = `${at.getFullYear()}-${pad(at.getMonth() + 1)}-${pad(at.getDate())}T${pad(at.getHours())}:${pad(at.getMinutes())}:${pad(at.getSeconds())}`;
-    await srv.upload(s.name, s.deployKey, "singlepage.json", JSON.stringify({ cron: { once: local, probe: EVERY_SECOND } }));
+    const utc = at.toISOString().slice(0, 19); // YYYY-MM-DDTHH:MM:SS, no offset
+    await srv.upload(s.name, s.deployKey, "singlepage.json", JSON.stringify({ cron: { once: utc, probe: EVERY_SECOND } }));
     const f = await runFrame(ws, "once", 6000);
     expect(Math.abs(f.data.value.event.scheduledAt - Math.floor(at.getTime() / 1000) * 1000)).toBeLessThan(1500);
     // Two more probe runs, and "once" stays done.
