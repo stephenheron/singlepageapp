@@ -18,7 +18,6 @@ use crate::cron::{self, BoxFuture, JobRunner, Scheduler};
 use crate::domains::{self, DomainIndex};
 use crate::env::EnvCache;
 use crate::events::EventHub;
-use crate::js::JsonValue;
 use crate::kv::{self, Storage};
 use crate::ratelimit::RateLimiter;
 use crate::sandbox_host::ServerHost;
@@ -196,9 +195,9 @@ impl AppState {
 struct CronRunner(Weak<Inner>);
 
 impl JobRunner for CronRunner {
-    /// One tick of `rescheduleSite`'s job: run `cron/<job>.js` with
-    /// `{ job, scheduledAt }` (no `ctx.user`) under the 30 s deadline, and log
-    /// a failure as `cron "<job>" failed: <error>`.
+    /// One tick of a job: run `cron/<job>.js` with `{ job, scheduledAt }` (no
+    /// `ctx.user`) under the 30 s deadline, and log a failure as
+    /// `cron "<job>" failed: <error>`.
     fn run(&self, site: &str, job: &str) -> BoxFuture {
         let Some(inner) = self.0.upgrade() else {
             return Box::pin(async {});
@@ -207,14 +206,7 @@ impl JobRunner for CronRunner {
         let (site, job) = (site.to_owned(), job.to_owned());
         Box::pin(async move {
             let relpath = format!("cron/{job}.js");
-            let input = JsonValue::Object(vec![
-                ("job".to_owned(), JsonValue::String(job.clone())),
-                (
-                    "scheduledAt".to_owned(),
-                    JsonValue::Number(kv::now_ms() as f64),
-                ),
-            ])
-            .stringify();
+            let input = serde_json::json!({ "job": job, "scheduledAt": kv::now_ms() }).to_string();
             let opts = RunOptions {
                 deadline: cron::CRON_DEADLINE,
                 source: Some(relpath.clone()),

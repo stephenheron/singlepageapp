@@ -1,34 +1,33 @@
-//! single-page: a multi-tenant web host. Rust port of the Bun server in `src/`,
-//! kept at behavioural parity with it (see `docs/rust-rewrite.md`).
+//! single-page: a multi-tenant web host. Sites live on subdomains (and
+//! custom domains) and get static files with an injected client, a KV store
+//! with visibility classes, per-visitor identity, sandboxed server functions,
+//! cron and live reload. See `README.md`.
 //!
-//! Module map (mirrors the TypeScript files where one exists):
-//!
-//! | Module         | TS source            | Role |
-//! | -------------- | -------------------- | ---- |
-//! | [`app`]        | `index.ts`           | Request dispatch: Host and path routing. |
-//! | [`config`]     | `config.ts`          | Typed env config, request origin. |
-//! | [`state`]      | —                    | Shared [`AppState`] handed to every handler. |
-//! | [`sites`]      | `sites.ts`           | Host → site resolution, `site_dir`, TLS ask gate. |
-//! | [`static_files`] | `sites.ts`         | `public/` serving: HTML injection, validators, ranges. |
-//! | [`apex`]       | `sites.ts`           | Apex listing page. |
-//! | [`inject`]     | `sites.ts`           | `/__inject.js` (embedded `src/client/inject.js`). |
-//! | [`domains`]    | `domains.ts`         | Custom domains: records, index, DNS checks, sweep. |
-//! | [`kv`]         | `kv.ts`              | Per-site SQLite: KV with classes and quotas, logs, meta. |
-//! | [`kv_route`]   | `kv.ts`              | `/__kv` and the size-limited body reader. |
-//! | [`events`]     | `events.ts`          | `/__events` WebSocket hub, storage change frames. |
-//! | [`identity`]   | `identity.ts`        | Signed `sp_uid` cookie, `/__me`, `/__me/kv`. |
-//! | [`ratelimit`]  | `ratelimit.ts`       | Token buckets. |
-//! | [`proxy`]      | —                    | Client IP and scheme behind trusted proxies. |
-//! | [`env`]        | `env.ts`             | Per-site `.env` (`ctx.env`), mtime-cached. |
-//! | [`api`]        | `api.ts`             | Management API, custom-domain routes included. |
-//! | [`reserved`]   | —                    | Reserved route classes (`/__me`, `/__kv`, `/__fn`). |
-//! | [`functions`]  | `server.ts`          | `/__fn`: request marshalling, sandbox run, `toResponse`. |
-//! | [`sandbox_host`] | `sandbox.ts` imports | The sandbox's KV / log / `.env` host over [`kv`] and [`env`]. |
-//! | [`cron`]       | `cron.ts`            | Cron schedules from `singlepage.json`. |
-//! | [`http`]       | —                    | Response helpers, the JSON error shape, percent-decoding. |
-//! | [`js`]         | —                    | JS built-in semantics the TS code relies on. |
-//! | [`memory`]     | —                    | Host memory detection; sizes the sandbox context cap. |
-//! | [`mime`]       | —                    | Extension → Content-Type for static files. |
+//! | Module         | Role |
+//! | -------------- | ---- |
+//! | [`app`]        | Request dispatch: Host and path routing. |
+//! | [`config`]     | Typed env config, request origin. |
+//! | [`state`]      | Shared [`AppState`] handed to every handler. |
+//! | [`sites`]      | Host → site resolution, `site_dir`, TLS ask gate. |
+//! | [`static_files`] | `public/` serving: HTML injection, validators, ranges. |
+//! | [`apex`]       | Apex listing page. |
+//! | [`inject`]     | `/__inject.js` (embedded `src/client/inject.js`). |
+//! | [`domains`]    | Custom domains: records, index, DNS checks, sweep. |
+//! | [`kv`]         | Per-site SQLite: KV with classes and quotas, logs, meta. |
+//! | [`kv_route`]   | `/__kv` and the size-limited body reader. |
+//! | [`events`]     | `/__events` WebSocket hub, storage change frames. |
+//! | [`identity`]   | Signed `sp_uid` cookie, `/__me`, `/__me/kv`. |
+//! | [`ratelimit`]  | Token buckets. |
+//! | [`proxy`]      | Client IP and scheme behind trusted proxies. |
+//! | [`env`]        | Per-site `.env` (`ctx.env`), mtime-cached. |
+//! | [`api`]        | Management API, custom-domain routes included. |
+//! | [`reserved`]   | Reserved route classes (`/__me`, `/__kv`, `/__fn`). |
+//! | [`functions`]  | `/__fn`: the `req` object, sandbox run, response conversion. |
+//! | [`sandbox_host`] | The sandbox's KV / log / `.env` host over [`kv`] and [`env`]. |
+//! | [`cron`]       | Cron schedules from `singlepage.json`. |
+//! | [`http`]       | Response helpers, the JSON error shape, percent-decoding. |
+//! | [`memory`]     | Host memory detection; sizes the sandbox context cap. |
+//! | [`mime`]       | Extension → Content-Type for static files. |
 
 pub mod apex;
 pub mod api;
@@ -42,7 +41,6 @@ pub mod functions;
 pub mod http;
 pub mod identity;
 pub mod inject;
-pub mod js;
 pub mod kv;
 pub mod kv_route;
 pub mod memory;
@@ -122,8 +120,9 @@ pub async fn serve(
 
 #[cfg(test)]
 mod build_guard {
-    /// The server's JSON handling (number conversion in `js`, `functions`,
-    /// `events`) assumes serde_json WITHOUT `arbitrary_precision`. Cargo
+    /// The server's JSON handling (numbers in `/__fn` response descriptors:
+    /// statuses and numeric header values) assumes serde_json WITHOUT
+    /// `arbitrary_precision`. Cargo
     /// unifies features across a build, so a crate that enables it (Rolldown
     /// does) built in the same invocation silently changes the server. That is
     /// why the CLI is a separate workspace (root `Cargo.toml`). With the feature
