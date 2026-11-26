@@ -28,12 +28,16 @@ beforeAll(async () => {
 });
 afterAll(() => srv?.stop());
 
-/** Parse `sp_uid=<value>; attrs...` from a response's Set-Cookie list. */
-function spUid(r: Response): { value: string; uuid: string; sig: string; attrs: string } | null {
-  const c = r.headers.getSetCookie().find((x) => x.startsWith("sp_uid="));
+/** Parse `<name>=<value>; attrs...` from a response's Set-Cookie list
+ * (`sp_uid`, or `__Host-sp_uid` over https). */
+function spUid(
+  r: Response,
+  name = "sp_uid",
+): { value: string; uuid: string; sig: string; attrs: string } | null {
+  const c = r.headers.getSetCookie().find((x) => x.startsWith(`${name}=`));
   if (!c) return null;
   const semi = c.indexOf(";");
-  const value = c.slice("sp_uid=".length, semi);
+  const value = c.slice(name.length + 1, semi);
   const dot = value.lastIndexOf(".");
   return { value, uuid: value.slice(0, dot), sig: value.slice(dot + 1), attrs: c.slice(semi) };
 }
@@ -49,13 +53,38 @@ describe("sp_uid cookie", () => {
     expect(c.attrs).toBe(`; HttpOnly; SameSite=Lax; Path=/; Max-Age=${MAX_AGE}`);
   });
 
-  test("adds Secure when the request came over https (x-forwarded-proto)", async () => {
-    const r = await srv.fetch(a.name, "/p.txt", { headers: { "x-forwarded-proto": "https" } });
-    expect(spUid(r)!.attrs).toBe(`; HttpOnly; SameSite=Lax; Path=/; Max-Age=${MAX_AGE}; Secure`);
+  test("is __Host-sp_uid and Secure when the request came over https (x-forwarded-proto)", async () => {
+    const https = { headers: { "x-forwarded-proto": "https" } };
+    const r = await srv.fetch(a.name, "/p.txt", https);
+    expect(spUid(r)).toBeNull();
+    const c = spUid(r, "__Host-sp_uid")!;
+    expect(c.attrs).toBe(`; HttpOnly; SameSite=Lax; Path=/; Max-Age=${MAX_AGE}; Secure`);
     const first = await srv.fetch(a.name, "/p.txt", { headers: { "x-forwarded-proto": "https, http" } });
-    expect(spUid(first)!.attrs).toEndWith("; Secure");
+    expect(spUid(first, "__Host-sp_uid")!.attrs).toEndWith("; Secure");
     const plain = await srv.fetch(a.name, "/p.txt", { headers: { "x-forwarded-proto": "http" } });
     expect(spUid(plain)!.attrs).not.toContain("Secure");
+
+    // Over https the plain-named cookie (which another site could have set
+    // for the whole base domain) is not read; the __Host- one is.
+    const uuid = crypto.randomUUID();
+    const planted = await srv.fetch(a.name, "/__me", {
+      headers: { ...https.headers, cookie: `sp_uid=${signUid(secret, a.name, uuid)}` },
+    });
+    expect(((await planted.json()) as { id: string }).id).not.toBe(uuid);
+    const kept = await srv.fetch(a.name, "/__me", {
+      headers: { ...https.headers, cookie: `__Host-sp_uid=${signUid(secret, a.name, uuid)}` },
+    });
+    expect(kept.headers.getSetCookie()).toEqual([]);
+    expect(((await kept.json()) as { id: string }).id).toBe(uuid);
+  });
+
+  test("sent more than once (one planted by another site), neither copy is trusted", async () => {
+    const [victim, attacker] = [crypto.randomUUID(), crypto.randomUUID()];
+    const cookie = `sp_uid=${signUid(secret, a.name, attacker)}; sp_uid=${signUid(secret, a.name, victim)}`;
+    const r = await srv.fetch(a.name, "/__me", { headers: { cookie } });
+    const { id } = (await r.json()) as { id: string };
+    expect([victim, attacker]).not.toContain(id);
+    expect(spUid(r)!.uuid).toBe(id);
   });
 
   test("signature is base64url HMAC-SHA256(hex sha256('sp-identity:' + admin token), 'site:uuid')", async () => {

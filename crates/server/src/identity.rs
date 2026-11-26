@@ -7,6 +7,19 @@
 //! Binding the signature to the site stops an id minted on one host being
 //! replayed on another. The key is [`crate::Config::auth_secret`].
 //!
+//! Every site is a subdomain of the same base domain, so site code on one
+//! site can set cookies for all of them (`Domain=<base>`). The signature stops
+//! a forged id, but not a *planted* one: an attacker's own valid cookie for
+//! site A, set from site B, would put a visitor of A into the attacker's
+//! namespace. So:
+//! - On HTTPS the cookie is `__Host-sp_uid`. Browsers refuse a `__Host-`
+//!   cookie that has a `Domain` (or isn't `Secure` with `Path=/`), so no other
+//!   site can set it.
+//! - A request carrying the cookie more than once is treated as having none:
+//!   one of them was planted, and the server can't tell which. Over plain
+//!   HTTP (local development) this is the only defence, so a sibling site can
+//!   still reset a visitor's identity there, but can't take it over.
+//!
 //! Per-user data lives in the site's KV table under `user:<id>:<key>`, always
 //! stored `private` (never broadcast, never visible over `/__kv`). The id comes
 //! from the verified cookie, so a visitor can only reach its own namespace.
@@ -34,7 +47,15 @@ use crate::storage::{KvClass, StorageError};
 use crate::kv_route::{blocking, read_limited_body};
 use crate::state::AppState;
 
+/// The cookie's name over plain HTTP.
 pub const COOKIE_NAME: &str = "sp_uid";
+/// The cookie's name over HTTPS (see the module docs).
+pub const SECURE_COOKIE_NAME: &str = "__Host-sp_uid";
+
+/// The cookie name for a client on HTTPS or not.
+pub fn cookie_name(https: bool) -> &'static str {
+    if https { SECURE_COOKIE_NAME } else { COOKIE_NAME }
+}
 /// Browsers clamp cookie lifetime to 400 days (RFC 6265bis), so that is the
 /// practical maximum.
 pub const COOKIE_MAX_AGE_SECONDS: u64 = 400 * 24 * 60 * 60;
@@ -80,22 +101,26 @@ fn cookie_header(headers: &HeaderMap) -> Option<String> {
     (!values.is_empty()).then(|| values.join("; "))
 }
 
-/// The first `name=value` pair whose trimmed name is `name`
-/// (value trimmed). `None` for no header or no such cookie.
+/// The value (trimmed) of the one `name=value` pair whose trimmed name is
+/// `name`. `None` for no header, no such cookie, or more than one: a
+/// duplicate means another site planted one (see the module docs).
 pub fn read_cookie<'a>(header: Option<&'a str>, name: &str) -> Option<&'a str> {
     let header = header.filter(|h| !h.is_empty())?;
-    header.split(';').find_map(|part| {
+    let mut values = header.split(';').filter_map(|part| {
         let (k, v) = part.split_once('=')?;
         (k.trim() == name).then(|| v.trim())
-    })
+    });
+    let value = values.next()?;
+    values.next().is_none().then_some(value)
 }
 
-/// The `Set-Cookie` value for a signed id; `Secure` when the client is on
-/// HTTPS ([`crate::proxy::Client::https`]).
+/// The `Set-Cookie` value for a signed id. On HTTPS
+/// ([`crate::proxy::Client::https`]) it is `__Host-sp_uid` and `Secure`.
 pub fn build_set_cookie(value: &str, https: bool) -> String {
+    let name = cookie_name(https);
     let secure = if https { "; Secure" } else { "" };
     format!(
-        "{COOKIE_NAME}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE_SECONDS}{secure}"
+        "{name}={value}; HttpOnly; SameSite=Lax; Path=/; Max-Age={COOKIE_MAX_AGE_SECONDS}{secure}"
     )
 }
 
@@ -126,8 +151,9 @@ pub struct Identity {
     pub set_cookie: Option<String>,
 }
 
-/// Verify the request's `sp_uid`, or mint a new id when it
-/// is missing, tampered with or signed for another site.
+/// Verify the request's identity cookie (`sp_uid`, or `__Host-sp_uid` on
+/// HTTPS), or mint a new id when it is missing, sent more than once, tampered
+/// with or signed for another site.
 pub fn resolve_identity(
     secret: &str,
     headers: &HeaderMap,
@@ -135,7 +161,7 @@ pub fn resolve_identity(
     https: bool,
 ) -> Result<Identity, getrandom::Error> {
     let cookies = cookie_header(headers);
-    if let Some(raw) = read_cookie(cookies.as_deref(), COOKIE_NAME).filter(|v| !v.is_empty())
+    if let Some(raw) = read_cookie(cookies.as_deref(), cookie_name(https)).filter(|v| !v.is_empty())
         && let Some(id) = verify(secret, site, raw)
     {
         return Ok(Identity {
@@ -364,7 +390,9 @@ mod tests {
             read_cookie(Some("sp_uidx=1; sp_uid=2"), "sp_uid"),
             Some("2")
         );
-        assert_eq!(read_cookie(Some("sp_uid=1; sp_uid=2"), "sp_uid"), Some("1"));
+        // Sent twice (one planted by another site): neither is trusted.
+        assert_eq!(read_cookie(Some("sp_uid=1; sp_uid=2"), "sp_uid"), None);
+        assert_eq!(read_cookie(Some("sp_uid=1; a=2; sp_uid=1"), "sp_uid"), None);
         assert_eq!(read_cookie(Some("sp_uid"), "sp_uid"), None);
         assert_eq!(read_cookie(Some("a=b=c"), "a"), Some("b=c"));
         assert_eq!(read_cookie(Some(""), "sp_uid"), None);
@@ -408,8 +436,39 @@ mod tests {
     }
 
     #[test]
-    fn secure_attribute() {
-        assert!(build_set_cookie("v", true).ends_with("; Max-Age=34560000; Secure"));
-        assert!(build_set_cookie("v", false).ends_with("; Max-Age=34560000"));
+    fn secure_attribute_and_host_prefix() {
+        assert_eq!(
+            build_set_cookie("v", true),
+            "__Host-sp_uid=v; HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000; Secure"
+        );
+        assert_eq!(
+            build_set_cookie("v", false),
+            "sp_uid=v; HttpOnly; SameSite=Lax; Path=/; Max-Age=34560000"
+        );
+    }
+
+    #[test]
+    fn a_planted_cookie_is_not_trusted() {
+        let secret = derived();
+        let cookies = |v: &str| {
+            let mut h = HeaderMap::new();
+            h.insert(header::COOKIE, HeaderValue::from_str(v).expect("hv"));
+            h
+        };
+        let valid = sign(&secret, "demo", "victim");
+        let planted = sign(&secret, "demo", "attacker");
+
+        // HTTPS reads only the `__Host-` cookie, which no other site can set.
+        let h = cookies(&format!("sp_uid={planted}; __Host-sp_uid={valid}"));
+        assert_eq!(resolve_identity(&secret, &h, "demo", true).expect("rng").id, "victim");
+        let h = cookies(&format!("sp_uid={planted}"));
+        assert_ne!(resolve_identity(&secret, &h, "demo", true).expect("rng").id, "attacker");
+
+        // A duplicate (a domain-wide cookie beside the site's own) is ignored:
+        // the visitor gets a fresh id, never the planted one.
+        let h = cookies(&format!("sp_uid={planted}; sp_uid={valid}"));
+        let got = resolve_identity(&secret, &h, "demo", false).expect("rng");
+        assert!(got.set_cookie.is_some());
+        assert!(got.id != "attacker" && got.id != "victim", "{}", got.id);
     }
 }

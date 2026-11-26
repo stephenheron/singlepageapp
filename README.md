@@ -113,7 +113,9 @@ A subdomain with no site behind it answers every path (reserved routes and
 `/__events` included) with 404 `{"error":"unknown site"}`, before any visitor
 identity work: no `sp_uid` cookie is minted for it and no WebSocket is opened.
 On an existing site, a visitor without a valid `sp_uid` cookie gets one on
-whatever the site answers, error responses included.
+whatever the site answers, error responses included. Over HTTPS the cookie is
+named `__Host-sp_uid`, which browsers won't let another site under the same
+base domain set; a request carrying the cookie twice is treated as having none.
 
 `/__events` accepts a WebSocket handshake only from a page of the site itself:
 when the browser sends `Origin`, its host must be one of the site's hosts
