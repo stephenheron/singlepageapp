@@ -143,7 +143,7 @@ those of the page as served.
 ### Custom domains
 
 A site can also be served on real domains (`shop.example.com`, `example.com`)
-alongside its subdomain. Implemented in `domains.ts`; managed with
+alongside its subdomain. Implemented in `domains.rs`; managed with
 `singlepage domain …` (admin token — attaching a domain gets a TLS cert issued
 for it, so it's an operator decision, not a deploy-key one).
 
@@ -215,7 +215,8 @@ outside-the-site imports.
 #### Web APIs in the sandbox
 
 QuickJS is a bare engine, so `src/sandbox-runtime/` adds the web APIs packages
-expect. It's bundled once at server startup and evaluated into every context.
+expect. It's bundled ahead of time (`bun crates/sandbox/tools/build-runtime.ts`),
+embedded in the server binary and evaluated into every context.
 The APIs come from existing polyfills: core-js (`URL`, `URLSearchParams`,
 `DOMException`), whatwg-fetch (`Headers`/`Request`/`Response`, with small
 patches for a runtime without `Blob`), text-encoding-utf-8, event-target-shim,
@@ -425,13 +426,13 @@ the details in the server log. `/up` (GET or HEAD) and
 All of the following are **optional** — sensible defaults ship in the code, and
 these only need setting to tune the shared-host limits.
 
-**Body-size cap** (host-memory backstop; see `Bun.serve`)
+**Body-size cap** (host-memory backstop)
 
 | Var | Default | Purpose |
 | --- | --- | --- |
 | `SINGLEPAGE_MAX_BODY_BYTES` | `26214400` (25 MB) | Max request body for any route; must clear your largest deploy asset. |
 
-**Per-site storage quota** (enforced in `kvSet`)
+**Per-site storage quota** (enforced on every KV write)
 
 | Var | Default | Purpose |
 | --- | --- | --- |
@@ -490,7 +491,8 @@ fine), and a value that doesn't parse or is out of range stops the server with
 a message naming the variable (for example
 `SINGLEPAGE_RL_FN_RPS="abc" is invalid: expected a positive number of requests per second`).
 
-Bun auto-loads `.env`, so these can live in a local `.env` file.
+The Rust server reads these from its process environment only (it doesn't
+load a `.env` file of its own).
 
 ### Scripts
 
