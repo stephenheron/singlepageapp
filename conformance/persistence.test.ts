@@ -1,6 +1,7 @@
-// The on-disk compatibility contract: a server started on an existing sites
-// directory (including one written by an older version) must pick up its state.
-// Sites dirs are pre-seeded by the test with bun:sqlite, never via the server.
+// The on-disk contract: a server started on an existing sites directory picks
+// up its state, refuses database files it doesn't understand, and ignores what
+// isn't a site. Seeded sites dirs are written by the test (bun:sqlite), never
+// via the server.
 import { test, expect, afterAll, describe } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,6 +33,8 @@ describe("restart", () => {
       await srv.fetch(s.name, "/__me/kv/mine", { method: "PUT", body: "7", jar });
 
       await srv.restart();
+      expect(existsSync(srv.sitePath(s.name, "data", "site.sqlite"))).toBe(true);
+      expect(existsSync(srv.sitePath(s.name, "data", "kv.sqlite"))).toBe(true);
 
       expect(await (await srv.fetch(s.name, "/a.txt")).text()).toBe("a");
       expect(await (await srv.fetch(s.name, "/__kv/k")).text()).toBe('{"v":1}');
@@ -48,64 +51,67 @@ describe("restart", () => {
 });
 
 describe("pre-existing sites directories", () => {
-  test("a hand-made site with a stored key hash and no counters", async () => {
+  test("the old single-file database is not read", async () => {
+    // data/db.sqlite was the layout before site.sqlite / kv.sqlite; there is
+    // no migration, so its key hash and rows are ignored and left alone.
     const dir = freshDir();
-    const site = "seeded";
+    const site = "legacy";
     const key = "sp_" + "k".repeat(43);
     mkdirSync(join(dir, site, "public"), { recursive: true });
     mkdirSync(join(dir, site, "data"), { recursive: true });
-    writeFileSync(join(dir, site, "public", "index.html"), "<p>seeded</p>");
     const db = new Database(join(dir, site, "data", "db.sqlite"), { create: true });
-    // A kv table from before visibility classes existed (no `class` column), and
-    // a meta table with only the deploy-key hash (no kv_bytes / kv_rows counters).
     db.exec("CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);");
     db.exec("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);");
     db.query("INSERT INTO kv VALUES (?, ?, ?)").run("old", '"legacy"', 1);
-    db.query("INSERT INTO kv VALUES (?, ?, ?)").run("old2", "1234567890", 2);
     db.query("INSERT INTO meta VALUES (?, ?)").run("deploy_key_hash", sha256Hex(key));
     db.close();
 
-    const srv = await startServer({
-      sitesDir: dir,
-      env: { SINGLEPAGE_MAX_SITE_KV_ROWS: "3", SINGLEPAGE_MAX_SITE_KV_BYTES: "1000" },
-    });
+    const srv = await startServer({ sitesDir: dir });
     try {
-      // Static + inject work on a site the server didn't create.
-      expect(await (await srv.fetch(site, "/")).text()).toBe(`<p>seeded</p><script type="module" src="/__inject.js"></script>`);
-      // Legacy rows read as readwrite.
-      expect(await (await srv.fetch(site, "/__kv/old")).text()).toBe('"legacy"');
-      expect(await (await srv.fetch(site, "/__kv")).json()).toEqual(["old", "old2"]);
-      expect((await srv.fetch(site, "/__kv/old", { method: "PUT", body: '"new"' })).status).toBe(200);
-      // The stored SHA-256 key hash authorises uploads.
-      expect((await srv.putFile(site, key, "public/x.txt", "x")).status).toBe(200);
-      expect((await srv.putFile(site, "sp_wrong", "public/x.txt", "x")).status).toBe(401);
-      // Counters were seeded from existing rows: 2 rows exist, the cap is 3.
-      expect((await srv.fetch(site, "/__kv/third", { method: "PUT", body: "1" })).status).toBe(200);
-      expect((await srv.fetch(site, "/__kv/fourth", { method: "PUT", body: "1" })).status).toBe(507);
-
+      expect((await srv.fetch(site, "/__kv/old")).status).toBe(404);
+      expect((await srv.putFile(site, key, "public/x.txt", "x")).status).toBe(401);
       const check = new Database(join(dir, site, "data", "db.sqlite"), { readonly: true });
       try {
-        const cols = (check.query("PRAGMA table_info(kv)").all() as { name: string }[]).map((c) => c.name);
-        expect(cols).toEqual(["key", "value", "updated_at", "class"]);
-        const classes = check.query("SELECT key, class FROM kv ORDER BY key").all();
-        expect(classes).toEqual([
-          { key: "old", class: "readwrite" },
-          { key: "old2", class: "readwrite" },
-          { key: "third", class: "readwrite" },
-        ]);
-        const meta = Object.fromEntries(
-          (check.query("SELECT key, value FROM meta").all() as { key: string; value: string }[]).map((r) => [r.key, r.value]),
-        );
-        // old(3)+"new"(5) + old2(4)+10 + third(5)+1 = 28 bytes, 3 rows.
-        expect(meta.kv_bytes).toBe("28");
-        expect(meta.kv_rows).toBe("3");
-        const tables = (check.query("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name").all() as { name: string }[]).map(
-          (r) => r.name,
-        );
-        expect(tables).toEqual(expect.arrayContaining(["kv", "logs", "meta"]));
+        expect(check.query("SELECT value FROM kv WHERE key = 'old'").get()).toEqual({ value: '"legacy"' });
       } finally {
         check.close();
       }
+    } finally {
+      await srv.stop();
+    }
+  });
+
+  test("a database file with an unknown schema version is refused, not read", async () => {
+    const dir = freshDir();
+    for (const site of ["newer-kv", "newer-site", "fine"]) mkdirSync(join(dir, site, "data"), { recursive: true });
+    const seed = (path: string, appId: number, version: number) => {
+      const db = new Database(path, { create: true });
+      db.exec(`PRAGMA application_id = ${appId}; PRAGMA user_version = ${version}; CREATE TABLE future (x);`);
+      db.close();
+    };
+    const KV_APP_ID = 0x53506b76; // "SPkv"
+    const SITE_APP_ID = 0x53507374; // "SPst"
+    seed(join(dir, "newer-kv", "data", "kv.sqlite"), KV_APP_ID, 99);
+    seed(join(dir, "newer-site", "data", "site.sqlite"), SITE_APP_ID, 99);
+
+    const srv = await startServer({ sitesDir: dir });
+    try {
+      // KV requests fail loudly instead of starting an empty store.
+      const r = await srv.fetch("newer-kv", "/__kv/k");
+      expect(r.status).toBe(500);
+      expect((await srv.fetch("newer-kv", "/__kv/k", { method: "PUT", body: "1" })).status).toBe(500);
+      // The deploy key can't be checked, so uploads fail too.
+      expect((await srv.putFile("newer-site", "sp_x", "public/a.txt", "a")).status).toBe(500);
+      // Neither file was touched; other sites work.
+      for (const [site, file] of [["newer-kv", "kv.sqlite"], ["newer-site", "site.sqlite"]]) {
+        const check = new Database(join(dir, site, "data", file), { readonly: true });
+        try {
+          expect(check.query("PRAGMA user_version").get()).toEqual({ user_version: 99 });
+        } finally {
+          check.close();
+        }
+      }
+      expect((await srv.fetch("fine", "/__kv/k", { method: "PUT", body: "1" })).status).toBe(200);
     } finally {
       await srv.stop();
     }
@@ -152,7 +158,7 @@ describe("pre-existing sites directories", () => {
       const html = await (await srv.fetch(null, "/")).text();
       expect(html).toContain(`<span class="title">Plain</span>`);
       expect(html).toMatch(/Deployed just now/);
-      expect(existsSync(join(dir, "plain", "data", "db.sqlite"))).toBe(false);
+      expect(existsSync(join(dir, "plain", "data"))).toBe(false);
     } finally {
       await srv.stop();
     }

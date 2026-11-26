@@ -264,7 +264,7 @@ describe("traversal", () => {
     for (const t of [
       "/..%2f.env",
       "/..%2fserver%2fsecret.js",
-      "/..%2fdata%2fdb.sqlite",
+      "/..%2fdata%2fkv.sqlite",
       "/..%2f..%2f..%2f..%2fetc%2fpasswd",
       "/%2e%2e%2f.env",
       "/%2E%2E%2F.env",
@@ -291,7 +291,7 @@ describe("traversal", () => {
   });
 
   test("site files outside public/ are never served", async () => {
-    for (const p of ["/.env", "/server/secret.js", "/data/db.sqlite", "/singlepage.json"]) {
+    for (const p of ["/.env", "/server/secret.js", "/data/site.sqlite", "/data/kv.sqlite", "/singlepage.json"]) {
       expect((await get(p)).status).toBe(404);
     }
   });

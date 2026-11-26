@@ -28,7 +28,7 @@ url = "2.5.9"
 # Timestamps: the apex page's deploy times and cron schedules, all in UTC, so
 # no time zone database or system zone lookup is built in.
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
-# Per-site SQLite databases (`data/db.sqlite`), SQLite compiled in so the
+# Per-site SQLite databases (`data/site.sqlite`, `data/kv.sqlite`), compiled in so the
 # image doesn't depend on the system library's version or build options.
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 # API bodies and responses (derive(Serialize) structs, fields in a fixed order).

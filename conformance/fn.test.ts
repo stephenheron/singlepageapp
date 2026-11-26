@@ -305,7 +305,7 @@ describe("return shapes", () => {
     expect(JSON.parse(r.text)).toEqual({ error });
     // A new visitor's cookie is set on error responses too.
     expect(r.setCookies.length).toBe(1);
-    const db = new Database(srv.sitePath(s.name, "data", "db.sqlite"), { readonly: true });
+    const db = new Database(srv.sitePath(s.name, "data", "site.sqlite"), { readonly: true });
     try {
       const rows = db.query("SELECT source, level, message FROM logs WHERE message = ?").all(error);
       expect(rows).toEqual([{ source: "server/ret/status-999.js", level: "error", message: error }]);
@@ -531,7 +531,7 @@ describe("console logging", () => {
     const t = await srv.createSite("fn-logs");
     await srv.upload(t.name, t.deployKey, "server/log.js", `export default () => { console.log("persist me", 1); console.warn("w"); return 1; };`);
     expect((await srv.fn(t.name, "/log")).status).toBe(200);
-    const db = new Database(srv.sitePath(t.name, "data", "db.sqlite"), { readonly: true });
+    const db = new Database(srv.sitePath(t.name, "data", "site.sqlite"), { readonly: true });
     try {
       const cols = (db.query("PRAGMA table_info(logs)").all() as { name: string }[]).map((c) => c.name);
       expect(cols).toEqual(["id", "ts", "source", "level", "message"]);

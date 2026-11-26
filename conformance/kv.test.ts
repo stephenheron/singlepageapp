@@ -125,12 +125,12 @@ describe("CRUD", () => {
     expect(await (await kv(s.name, null)).json()).toContain("USER:someone:k");
   });
 
-  test("values persist in data/db.sqlite (kv table schema)", async () => {
+  test("values persist in data/kv.sqlite (kv table schema)", async () => {
     await put(s.name, "disk", '{"on":"disk"}');
-    const db = new Database(srv.sitePath(s.name, "data", "db.sqlite"), { readonly: true });
+    const db = new Database(srv.sitePath(s.name, "data", "kv.sqlite"), { readonly: true });
     try {
       const cols = (db.query("PRAGMA table_info(kv)").all() as { name: string }[]).map((c) => c.name);
-      expect(cols).toEqual(["key", "value", "updated_at", "class"]);
+      expect(cols).toEqual(["key", "value", "class", "updated_at"]);
       const row = db.query("SELECT value, class, updated_at FROM kv WHERE key = ?").get("disk") as any;
       expect(row.value).toBe('{"on":"disk"}');
       expect(row.class).toBe("readwrite");
@@ -373,17 +373,24 @@ describe("quotas", () => {
     expect(await r.json()).toEqual({ error: "per-user key limit exceeded (2 keys)" });
   });
 
-  test("quota counters live in the meta table", async () => {
+  test("quota counters live beside the rows in kv.sqlite", async () => {
     const s = await q.createSite("q-counters");
     await qput(s.name, "ab", "123");
     await qput(s.name, "c", "4");
-    const db = new Database(q.sitePath(s.name, "data", "db.sqlite"), { readonly: true });
+    await qput(s.name, "c", "45");
+    const db = new Database(q.sitePath(s.name, "data", "kv.sqlite"), { readonly: true });
     try {
-      const get = (k: string) => (db.query("SELECT value FROM meta WHERE key = ?").get(k) as { value: string }).value;
-      expect(get("kv_bytes")).toBe("7");
-      expect(get("kv_rows")).toBe("2");
+      expect(db.query("SELECT bytes, keys FROM usage").get()).toEqual({ bytes: 8, keys: 2 });
     } finally {
       db.close();
+    }
+    // site.sqlite holds no KV state.
+    const site = new Database(q.sitePath(s.name, "data", "site.sqlite"), { readonly: true });
+    try {
+      const tables = site.query("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").all();
+      expect(tables).toEqual([{ name: "logs" }, { name: "meta" }]);
+    } finally {
+      site.close();
     }
   });
 });

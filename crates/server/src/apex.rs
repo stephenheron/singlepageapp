@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use axum::http::{HeaderMap, StatusCode};
 
 use crate::http::{self, Res};
-use crate::kv;
+use crate::storage;
 use crate::state::AppState;
 use crate::static_files::decode_text;
 
@@ -95,7 +95,7 @@ pub fn sort_cards(cards: &mut [SiteCard]) {
 fn site_deployed_at(state: &AppState, name: &str) -> Option<i64> {
     let meta = state
         .storage()
-        .meta_get_if_exists(name, kv::DEPLOYED_AT_META)
+        .meta_get_if_exists(name, storage::DEPLOYED_AT_META)
         .unwrap_or_else(|e| {
             eprintln!("apex: reading deployed_at for {name}: {e}");
             None

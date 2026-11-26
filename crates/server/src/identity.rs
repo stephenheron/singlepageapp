@@ -30,7 +30,7 @@ use subtle::ConstantTimeEq;
 
 use crate::config::MAX_KV_VALUE_BYTES;
 use crate::http::{self, Res};
-use crate::kv::{KvClass, KvError};
+use crate::storage::{KvClass, StorageError};
 use crate::kv_route::{blocking, read_limited_body};
 use crate::state::AppState;
 
@@ -171,10 +171,10 @@ fn method_not_allowed() -> Res {
     )
 }
 
-fn storage_error(e: &KvError) -> Res {
+fn storage_error(e: &StorageError) -> Res {
     match e {
         // Deleted while the request was in flight.
-        KvError::NoSite => http::error(StatusCode::NOT_FOUND, "unknown site"),
+        StorageError::NoSite => http::error(StatusCode::NOT_FOUND, "unknown site"),
         e => http::internal_error(&format!("me: {e}")),
     }
 }
@@ -269,11 +269,11 @@ pub async fn handle_me(
                     .await;
             match set {
                 Ok(()) => http::json(StatusCode::OK, r#"{"ok":true}"#.to_owned()),
-                Err(KvError::Quota(_)) => http::json(
+                Err(StorageError::Quota(_)) => http::json(
                     StatusCode::INSUFFICIENT_STORAGE,
                     r#"{"error":"storage quota exceeded"}"#.to_owned(),
                 ),
-                Err(KvError::NotJson) => http::error(StatusCode::BAD_REQUEST, "value must be JSON"),
+                Err(StorageError::NotJson) => http::error(StatusCode::BAD_REQUEST, "value must be JSON"),
                 Err(e) => storage_error(&e),
             }
         }

@@ -69,7 +69,7 @@ pub struct LogEntry {
 /// still held, so notifications for one site arrive in commit order.
 /// Implementations must
 /// therefore be quick and non-blocking (e.g. push onto per-socket channels) and
-/// must not call back into [`crate::kv::Storage`] for the same site.
+/// must not call back into [`crate::storage::Storage`] for the same site.
 pub trait StorageEvents: Send + Sync {
     fn kv_changed(&self, site: &str, change: KvChange<'_>);
     fn log_appended(&self, site: &str, entry: &LogEntry);

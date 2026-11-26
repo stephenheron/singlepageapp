@@ -9,8 +9,9 @@
 //! check (a transient DNS failure must not take a live site offline).
 //!
 //! Storage: each site's list is the JSON array under `custom_domains` in its
-//! backend-only meta table (the shape [`DomainRecord`] serialises to). The
-//! meta table is the source of truth; every operation reads it. In memory there are only indexes, built
+//! backend-only `meta` table in `data/site.sqlite` (the shape
+//! [`DomainRecord`] serialises to). That table is the source of truth; every
+//! operation reads it. In memory there are only indexes, built
 //! eagerly at startup and updated by each change: hostname → owning site for
 //! every attached domain (conflict checks, the sweep), and the routing view
 //! (active hostname → site, site → active primary), so request routing never
@@ -28,7 +29,7 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::kv::{self, KvError, Storage};
+use crate::storage::{self, StorageError, Storage};
 use crate::state::AppState;
 
 const META_KEY: &str = "custom_domains";
@@ -76,11 +77,11 @@ pub struct CheckResult {
 #[derive(Debug)]
 pub enum DomainError {
     Api(StatusCode, String),
-    Storage(KvError),
+    Storage(StorageError),
 }
 
-impl From<KvError> for DomainError {
-    fn from(e: KvError) -> Self {
+impl From<StorageError> for DomainError {
+    fn from(e: StorageError) -> Self {
         DomainError::Storage(e)
     }
 }
@@ -291,7 +292,7 @@ pub struct DomainIndex {
     public_ips: Vec<IpAddr>,
 }
 
-fn read_records(storage: &Storage, site: &str) -> Result<Vec<DomainRecord>, KvError> {
+fn read_records(storage: &Storage, site: &str) -> Result<Vec<DomainRecord>, StorageError> {
     let Some(raw) = storage.meta_get(site, META_KEY)? else {
         return Ok(Vec::new());
     };
@@ -319,9 +320,9 @@ pub fn parse_records(site: &str, raw: &str) -> Vec<DomainRecord> {
         .collect()
 }
 
-fn write_records(storage: &Storage, site: &str, records: &[DomainRecord]) -> Result<(), KvError> {
+fn write_records(storage: &Storage, site: &str, records: &[DomainRecord]) -> Result<(), StorageError> {
     let json = serde_json::to_string(records)
-        .map_err(|e| KvError::Io(std::io::Error::other(e.to_string())))?;
+        .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
     storage.meta_set(site, META_KEY, &json)
 }
 
@@ -342,7 +343,8 @@ impl DomainIndex {
 
     /// Build the indexes from every site that already has a database
     /// (`getIndex` + `rebuildActive`, done once at startup). Sites without
-    /// `data/db.sqlite` are skipped so no database is created as a side effect.
+    /// `data/site.sqlite` are skipped so no database is created as a side
+    /// effect.
     pub fn load(&self, storage: &Storage, sites_dir: &std::path::Path) {
         let Ok(entries) = std::fs::read_dir(sites_dir) else {
             return; // no sites dir yet
@@ -397,7 +399,7 @@ impl DomainIndex {
     }
 
     /// `listDomains`.
-    pub fn list(&self, storage: &Storage, site: &str) -> Result<Vec<DomainRecord>, KvError> {
+    pub fn list(&self, storage: &Storage, site: &str) -> Result<Vec<DomainRecord>, StorageError> {
         read_records(storage, site)
     }
 
@@ -426,7 +428,7 @@ impl DomainIndex {
                     domain: domain.to_owned(),
                     status: DomainStatus::Pending,
                     primary: false,
-                    added_at: kv::now_ms(),
+                    added_at: storage::now_ms(),
                     verified_at: None,
                     last_check: None,
                 });
@@ -448,7 +450,7 @@ impl DomainIndex {
     }
 
     /// False if the site didn't have it.
-    pub fn remove(&self, storage: &Storage, site: &str, domain: &str) -> Result<bool, KvError> {
+    pub fn remove(&self, storage: &Storage, site: &str, domain: &str) -> Result<bool, StorageError> {
         let mut owners = self.owners();
         let records = read_records(storage, site)?;
         let next: Vec<DomainRecord> = records
@@ -564,13 +566,13 @@ impl DomainIndex {
         let mut records = match read_records(storage, site) {
             Ok(r) => r,
             // The site was deleted while DNS was being checked.
-            Err(KvError::NoSite) => return Err(not_attached(domain)),
+            Err(StorageError::NoSite) => return Err(not_attached(domain)),
             Err(e) => return Err(e.into()),
         };
         let Some(idx) = records.iter().position(|r| r.domain == domain) else {
             return Err(not_attached(domain));
         };
-        let now = kv::now_ms();
+        let now = storage::now_ms();
         let r = &mut records[idx];
         r.last_check = Some(LastCheck {
             at: now,
@@ -606,7 +608,7 @@ async fn blocking<T: Send + 'static>(
     let st = state.clone();
     match tokio::task::spawn_blocking(move || f(st.domains(), st.storage())).await {
         Ok(r) => r,
-        Err(e) => Err(DomainError::Storage(KvError::Io(std::io::Error::other(e)))),
+        Err(e) => Err(DomainError::Storage(StorageError::Io(std::io::Error::other(e)))),
     }
 }
 

@@ -13,7 +13,7 @@
 //! | [`apex`]       | Apex listing page. |
 //! | [`inject`]     | `/__inject.js` (embedded `src/inject.js`). |
 //! | [`domains`]    | Custom domains: records, index, DNS checks, sweep. |
-//! | [`kv`]         | Per-site SQLite: KV with classes and quotas, logs, meta. |
+//! | [`storage`]    | Per-site SQLite: `site.sqlite` (meta, logs), `kv.sqlite` (KV, quotas). |
 //! | [`kv_route`]   | `/__kv` and the size-limited body reader. |
 //! | [`events`]     | `/__events` WebSocket hub, storage change frames. |
 //! | [`identity`]   | Signed `sp_uid` cookie, `/__me`, `/__me/kv`. |
@@ -23,7 +23,7 @@
 //! | [`api`]        | Management API, custom-domain routes included. |
 //! | [`reserved`]   | Reserved route classes (`/__me`, `/__kv`, `/__fn`). |
 //! | [`functions`]  | `/__fn`: the `req` object, sandbox run, response conversion. |
-//! | [`sandbox_host`] | The sandbox's KV / log / `.env` host over [`kv`] and [`env`]. |
+//! | [`sandbox_host`] | The sandbox's KV / log / `.env` host over [`storage`] and [`env`]. |
 //! | [`cron`]       | Cron schedules from `singlepage.json`. |
 //! | [`http`]       | Response helpers, the JSON error shape, percent-decoding. |
 //! | [`memory`]     | Host memory detection; sizes the sandbox context cap. |
@@ -41,7 +41,7 @@ pub mod functions;
 pub mod http;
 pub mod identity;
 pub mod inject;
-pub mod kv;
+pub mod storage;
 pub mod kv_route;
 pub mod memory;
 pub mod mime;

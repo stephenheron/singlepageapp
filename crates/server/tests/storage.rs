@@ -1,13 +1,13 @@
-//! Storage against real SQLite files: schema and migration compatibility with
-//! databases the Bun server wrote, quota accounting, events, logs.
+//! Storage against real SQLite files: the two-file layout, schema stamps,
+//! quota accounting, events, logs.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use singlepage_server::config::KvQuota;
 use singlepage_server::events::{KvChange, LogEntry, StorageEvents};
-use singlepage_server::kv::{KvClass, KvError, Storage};
+use singlepage_server::storage::{KvClass, Storage, StorageError};
 
 const DEFAULT_QUOTA: KvQuota = KvQuota {
     bytes: 5 * 1024 * 1024,
@@ -47,214 +47,223 @@ fn storage(dir: &Path, quota: KvQuota) -> (Storage, Arc<Recorder>) {
     (Storage::new(dir.to_owned(), quota, rec.clone()), rec)
 }
 
-fn site(dir: &Path, name: &str) -> std::path::PathBuf {
+fn site(dir: &Path, name: &str) -> PathBuf {
     let p = dir.join(name);
     std::fs::create_dir_all(&p).expect("mkdir");
     p
 }
 
-fn columns(db: &Path) -> Vec<String> {
+fn site_db(dir: &Path, name: &str) -> PathBuf {
+    dir.join(name).join("data/site.sqlite")
+}
+
+fn kv_db(dir: &Path, name: &str) -> PathBuf {
+    dir.join(name).join("data/kv.sqlite")
+}
+
+fn tables(db: &Path) -> Vec<String> {
     let c = Connection::open(db).expect("open");
-    let mut stmt = c.prepare("PRAGMA table_info(kv)").expect("prepare");
-    stmt.query_map([], |r| r.get::<_, String>("name"))
+    let mut stmt = c
+        .prepare("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name")
+        .expect("prepare");
+    stmt.query_map([], |r| r.get(0))
         .expect("query")
         .map(|r| r.expect("row"))
         .collect()
 }
 
-fn meta(db: &Path, key: &str) -> Option<String> {
+fn pragma(db: &Path, name: &str) -> i64 {
     let c = Connection::open(db).expect("open");
-    c.query_row("SELECT value FROM meta WHERE key = ?", [key], |r| r.get(0))
-        .ok()
+    c.query_row(&format!("PRAGMA {name}"), [], |r| r.get(0))
+        .expect("pragma")
+}
+
+/// The `usage` row: (bytes, keys).
+fn usage(db: &Path) -> (i64, i64) {
+    let c = Connection::open(db).expect("open");
+    c.query_row("SELECT bytes, keys FROM usage", [], |r| {
+        Ok((r.get(0)?, r.get(1)?))
+    })
+    .expect("usage")
 }
 
 #[test]
-fn fresh_database_matches_bun_schema() {
+fn a_new_site_gets_two_stamped_databases() {
     let dir = tempfile::tempdir().expect("tempdir");
     site(dir.path(), "s");
     let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
-    st.ensure_db("s").expect("ensure");
-    let db = dir.path().join("s/data/db.sqlite");
-    let c = Connection::open(&db).expect("open");
-    let mode: String = c
-        .query_row("PRAGMA journal_mode", [], |r| r.get(0))
-        .expect("mode");
-    assert_eq!(mode, "wal");
-    // Exactly what a Bun-created database holds (see tests/fixtures).
-    let fixture = Connection::open(fixture_copy(dir.path()).as_path()).expect("fixture");
-    let schema = |c: &Connection| -> Vec<Option<String>> {
-        let mut s = c
-            .prepare("SELECT sql FROM sqlite_master ORDER BY name")
-            .expect("prepare");
-        s.query_map([], |r| r.get(0))
-            .expect("query")
-            .map(|r| r.expect("row"))
-            .collect()
-    };
-    assert_eq!(schema(&c), schema(&fixture));
-    assert_eq!(meta(&db, "kv_bytes").as_deref(), Some("0"));
-    assert_eq!(meta(&db, "kv_rows").as_deref(), Some("0"));
-}
+    st.open_site("s").expect("open");
 
-/// Copy the Bun-written database fixture into a site dir named "fixture".
-fn fixture_copy(root: &Path) -> std::path::PathBuf {
-    let data = root.join("fixture/data");
-    std::fs::create_dir_all(&data).expect("mkdir");
-    let dst = data.join("db.sqlite");
-    if !dst.exists() {
-        std::fs::copy(
-            Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bun-site.sqlite"),
-            &dst,
-        )
-        .expect("copy fixture");
+    let (site_db, kv_db) = (site_db(dir.path(), "s"), kv_db(dir.path(), "s"));
+    assert_eq!(tables(&site_db), ["logs", "meta"]);
+    assert_eq!(tables(&kv_db), ["kv", "usage"]);
+    for (db, id) in [(&site_db, 0x5350_7374), (&kv_db, 0x5350_6b76)] {
+        assert_eq!(pragma(db, "application_id"), id, "{}", db.display());
+        assert_eq!(pragma(db, "user_version"), 1, "{}", db.display());
+        let c = Connection::open(db).expect("open");
+        let mode: String = c
+            .query_row("PRAGMA journal_mode", [], |r| r.get(0))
+            .expect("mode");
+        assert_eq!(mode, "wal");
     }
-    dst
-}
-
-#[test]
-fn opens_a_database_written_by_the_bun_server() {
-    // tests/fixtures/bun-site.sqlite: a site created by the Bun server, with
-    // keys of every class written over /__kv and from server code, two log
-    // lines, a deploy key (tests/fixtures/bun-site.deploy-key) and
-    // deployed_at.
-    let dir = tempfile::tempdir().expect("tempdir");
-    let db = fixture_copy(dir.path());
-    let (st, rec) = storage(dir.path(), DEFAULT_QUOTA);
-    assert_eq!(
-        st.kv_keys("fixture").expect("keys"),
-        ["bom", "config", "list", "open", "secret", "ключ✓"]
-    );
-    assert_eq!(
-        st.kv_visible_keys("fixture").expect("keys"),
-        ["bom", "config", "list", "open", "ключ✓"]
-    );
-    assert_eq!(
-        st.kv_class("fixture", "secret").expect("c"),
-        KvClass::Private
-    );
-    assert_eq!(
-        st.kv_class("fixture", "config").expect("c"),
-        KvClass::Readonly
-    );
-    assert_eq!(
-        st.kv_class("fixture", "open").expect("c"),
-        KvClass::Readwrite
-    );
-    assert_eq!(
-        st.kv_get("fixture", "config").expect("get").as_deref(),
-        Some(r#"{"theme":"dark"}"#)
-    );
-    assert_eq!(
-        st.kv_get("fixture", "ключ✓").expect("get").as_deref(),
-        Some(r#""unicode""#)
-    );
-    let key = std::fs::read_to_string(
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/bun-site.deploy-key"),
-    )
-    .expect("key");
-    assert_eq!(
-        st.meta_get("fixture", "deploy_key_hash")
-            .expect("meta")
-            .as_deref(),
-        Some(singlepage_server::api::hash_key(key.trim()).as_str())
-    );
-    // Counters carry on from Bun's values (77 bytes, 6 rows).
-    assert_eq!(meta(&db, "kv_bytes").as_deref(), Some("77"));
-    st.kv_set("fixture", "new", "12345", None).expect("set");
-    st.kv_remove("fixture", "bom").expect("rm");
-    assert_eq!(meta(&db, "kv_bytes").as_deref(), Some("80")); // 77 + 3+5 - 3+2
-    assert_eq!(meta(&db, "kv_rows").as_deref(), Some("6"));
-    st.append_log("fixture", "server/x.js", "log", "third")
-        .expect("log");
-    let c = Connection::open(&db).expect("open");
-    let logs: Vec<(i64, String)> = c
-        .prepare("SELECT id, message FROM logs ORDER BY id")
-        .expect("prepare")
-        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
-        .expect("query")
-        .map(|r| r.expect("row"))
+    assert_eq!(usage(&kv_db), (0, 0));
+    // Nothing else appears in data/ (WAL side files aside).
+    let mut files: Vec<String> = std::fs::read_dir(dir.path().join("s/data"))
+        .expect("ls")
+        .map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+        .filter(|n| !n.ends_with("-wal") && !n.ends_with("-shm"))
         .collect();
-    assert_eq!(
-        logs,
-        [
-            (1, "hello from setup".to_owned()),
-            (2, "an error line".to_owned()),
-            (3, "third".to_owned())
-        ]
-    );
-    assert_eq!(
-        rec.take(),
-        [
-            "fixture set new=12345",
-            "fixture delete bom",
-            "fixture log server/x.js log third"
-        ]
-    );
+    files.sort();
+    assert_eq!(files, ["kv.sqlite", "site.sqlite"]);
 }
 
 #[test]
-fn migrates_a_legacy_database() {
-    // A kv table from before visibility classes and a meta table from before
-    // quotas, as in conformance/persistence.test.ts.
+fn data_lands_in_the_file_that_owns_it() {
     let dir = tempfile::tempdir().expect("tempdir");
-    let data = site(dir.path(), "old").join("data");
-    std::fs::create_dir(&data).expect("mkdir");
-    let db = data.join("db.sqlite");
-    {
-        let c = Connection::open(&db).expect("open");
-        c.execute_batch(
-            "CREATE TABLE kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at INTEGER NOT NULL);
-             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             INSERT INTO kv VALUES ('old', '\"legacy\"', 1);
-             INSERT INTO kv VALUES ('old2', '1234567890', 2);
-             INSERT INTO kv VALUES ('ünï', 'é', 3);
-             INSERT INTO meta VALUES ('deploy_key_hash', 'abc');",
+    site(dir.path(), "s");
+    let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
+    st.kv_set("s", "k", "\"v\"", Some(KvClass::Readonly))
+        .expect("set");
+    st.meta_set("s", "deploy_key_hash", "abc").expect("meta");
+    st.append_log("s", "server/f.js", "warn", "hello")
+        .expect("log");
+
+    let site_conn = Connection::open(site_db(dir.path(), "s")).expect("open");
+    let meta: String = site_conn
+        .query_row(
+            "SELECT value FROM meta WHERE key = 'deploy_key_hash'",
+            [],
+            |r| r.get(0),
         )
-        .expect("seed");
+        .expect("meta row");
+    assert_eq!(meta, "abc");
+    let log: (String, String, String) = site_conn
+        .query_row("SELECT source, level, message FROM logs", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })
+        .expect("log row");
+    assert_eq!(log, ("server/f.js".into(), "warn".into(), "hello".into()));
+
+    let kv_conn = Connection::open(kv_db(dir.path(), "s")).expect("open");
+    let row: (String, String) = kv_conn
+        .query_row("SELECT value, class FROM kv WHERE key = 'k'", [], |r| {
+            Ok((r.get(0)?, r.get(1)?))
+        })
+        .expect("kv row");
+    assert_eq!(row, ("\"v\"".into(), "readonly".into()));
+    assert_eq!(usage(&kv_db(dir.path(), "s")), (4, 1));
+}
+
+#[test]
+fn state_survives_reopening() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    site(dir.path(), "p");
+    {
+        let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
+        st.kv_set("p", "secret", "1", Some(KvClass::Private))
+            .expect("set");
+        st.kv_set("p", "open", "[1,2]", None).expect("set");
+        st.meta_set("p", "deployed_at", "42").expect("meta");
+        st.append_log("p", "cron", "log", "one").expect("log");
     }
     let (st, _) = storage(
         dir.path(),
         KvQuota {
             bytes: 1000,
-            rows: 4,
+            rows: 3,
             user_keys: 100,
         },
     );
+    assert_eq!(st.kv_keys("p").expect("keys"), ["open", "secret"]);
+    assert_eq!(st.kv_class("p", "secret").expect("c"), KvClass::Private);
     assert_eq!(
-        st.kv_class("old", "old").expect("class"),
-        KvClass::Readwrite
+        st.kv_get("p", "open").expect("get").as_deref(),
+        Some("[1,2]")
     );
-    assert_eq!(columns(&db), ["key", "value", "updated_at", "class"]);
-    // Seeded from the rows: old(3)+8, old2(4)+10, ünï(5)+é(2) = 32 bytes, 3 rows.
-    assert_eq!(meta(&db, "kv_bytes").as_deref(), Some("32"));
-    assert_eq!(meta(&db, "kv_rows").as_deref(), Some("3"));
     assert_eq!(
-        st.meta_get("old", "deploy_key_hash")
+        st.meta_get_if_exists("p", "deployed_at")
             .expect("meta")
             .as_deref(),
-        Some("abc")
+        Some("42")
     );
-    st.kv_set("old", "fourth", "1", None).expect("4th row fits");
+    // The counters carried over: two keys exist, the cap is three.
+    st.kv_set("p", "third", "1", None).expect("third");
     assert!(matches!(
-        st.kv_set("old", "fifth", "1", None),
-        Err(KvError::Quota(m)) if m == "site key limit exceeded (4 keys)"
+        st.kv_set("p", "fourth", "1", None),
+        Err(StorageError::Quota(m)) if m == "site key limit exceeded (3 keys)"
     ));
-    let c = Connection::open(&db).expect("open");
-    let tables: Vec<String> = c
-        .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
-        .expect("prepare")
-        .query_map([], |r| r.get(0))
-        .expect("query")
-        .map(|r| r.expect("row"))
-        .collect();
-    assert_eq!(tables, ["kv", "logs", "meta", "sqlite_sequence"]);
+}
+
+#[test]
+fn refuses_files_it_does_not_know() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let data = site(dir.path(), "v").join("data");
+    std::fs::create_dir(&data).expect("mkdir");
+    let seed = |file: &str, sql: &str| {
+        let path = data.join(file);
+        let _ = std::fs::remove_file(&path);
+        Connection::open(&path)
+            .expect("open")
+            .execute_batch(sql)
+            .expect("seed");
+    };
+    let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
+    let schema_error = |st: &Storage| match st.kv_get("v", "k") {
+        Err(StorageError::Schema { path, problem }) => {
+            format!(
+                "{}: {problem}",
+                path.file_name().expect("name").to_string_lossy()
+            )
+        }
+        other => panic!("expected a schema error, got {other:?}"),
+    };
+
+    // A newer schema version.
+    seed(
+        "kv.sqlite",
+        "PRAGMA application_id = 0x53506b76; PRAGMA user_version = 2; CREATE TABLE kv (k);",
+    );
+    assert_eq!(
+        schema_error(&st),
+        "kv.sqlite: schema version 2; this server reads version 1"
+    );
+    // Some other database with tables but no stamp (an old single-file
+    // layout copied in, say).
+    seed("kv.sqlite", "CREATE TABLE kv (key TEXT, value TEXT);");
+    assert_eq!(
+        schema_error(&st),
+        "kv.sqlite: not a singlepage kv.sqlite file (application_id 0x0)"
+    );
+    // The site file in the kv file's place.
+    seed(
+        "kv.sqlite",
+        "PRAGMA application_id = 0x53507374; PRAGMA user_version = 1; CREATE TABLE meta (k);",
+    );
+    assert!(
+        schema_error(&st).contains("not a singlepage kv.sqlite file (application_id 0x53507374)")
+    );
+    // The error names the full path, and the file is left alone.
+    let full = st.kv_get("v", "k").expect_err("refused").to_string();
+    assert!(
+        full.starts_with(&data.join("kv.sqlite").display().to_string()),
+        "{full}"
+    );
+    assert_eq!(
+        pragma(&data.join("kv.sqlite"), "application_id"),
+        0x5350_7374
+    );
+
+    // An empty file (a crash before the schema was written) is new.
+    seed("kv.sqlite", "");
+    assert_eq!(st.kv_get("v", "k").expect("get"), None);
+    assert_eq!(pragma(&data.join("kv.sqlite"), "user_version"), 1);
 }
 
 #[test]
 fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
     let dir = tempfile::tempdir().expect("tempdir");
     site(dir.path(), "q");
-    let (st, _) = storage(
+    let (st, rec) = storage(
         dir.path(),
         KvQuota {
             bytes: 1000,
@@ -262,8 +271,8 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
             user_keys: 2,
         },
     );
-    let quota = |r: Result<(), KvError>| match r {
-        Err(KvError::Quota(m)) => m,
+    let quota = |r: Result<(), StorageError>| match r {
+        Err(StorageError::Quota(m)) => m,
         other => panic!("expected a quota error, got {other:?}"),
     };
     // A JSON string value of `n` bytes.
@@ -284,9 +293,22 @@ fn quotas_count_utf8_bytes_and_free_on_overwrite_and_delete() {
     quota(st.kv_set("q", "k4", "1", None));
     // Removing a missing key changes nothing.
     st.kv_remove("q", "nope").expect("rm missing");
-    let db = dir.path().join("q/data/db.sqlite");
-    assert_eq!(meta(&db, "kv_bytes").as_deref(), Some("1000"));
-    assert_eq!(meta(&db, "kv_rows").as_deref(), Some("2"));
+    let db = kv_db(dir.path(), "q");
+    assert_eq!(usage(&db), (1000, 2));
+    // A refused write changed nothing and announced nothing.
+    assert_eq!(st.kv_get("q", "k4").expect("get"), None);
+    assert_eq!(st.kv_get("q", "k3").expect("get"), Some(text(508)));
+    assert!(!rec.take().iter().any(|e| e.contains("k4")));
+    // The counters always equal the rows.
+    let c = Connection::open(&db).expect("open");
+    let (bytes, keys): (i64, i64) = c
+        .query_row(
+            "SELECT SUM(octet_length(key) + octet_length(value)), COUNT(*) FROM kv",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .expect("sum");
+    assert_eq!((bytes, keys), usage(&db));
 
     // Per-user keys: the cap is per user:<id>: prefix; overwrites are fine.
     let dir = tempfile::tempdir().expect("tempdir");
@@ -357,13 +379,22 @@ fn classes_events_and_visibility() {
     );
     // Values must be JSON; the stored text is kept byte for byte.
     for bad in ["", "plain", "{", "1 2", "'x'", "NaN"] {
-        assert!(matches!(st.kv_set("c", "j", bad, None), Err(KvError::NotJson)), "{bad:?}");
+        assert!(
+            matches!(st.kv_set("c", "j", bad, None), Err(StorageError::NotJson)),
+            "{bad:?}"
+        );
     }
     st.kv_set("c", "j", " {\"b\": 1.50} ", None).expect("json");
-    assert_eq!(st.kv_get("c", "j").expect("get").as_deref(), Some(" {\"b\": 1.50} "));
+    assert_eq!(
+        st.kv_get("c", "j").expect("get").as_deref(),
+        Some(" {\"b\": 1.50} ")
+    );
     st.kv_remove("c", "j").expect("rm");
     // The user: prefix is case-sensitive: USER:u:k is an ordinary key.
-    assert_eq!(st.kv_visible_keys("c").expect("keys"), ["USER:u:k", "config"]);
+    assert_eq!(
+        st.kv_visible_keys("c").expect("keys"),
+        ["USER:u:k", "config"]
+    );
     assert_eq!(
         st.kv_keys("c").expect("keys"),
         ["USER:u:k", "config", "secret", "user:u:k"]
@@ -380,20 +411,24 @@ fn logs_keep_the_last_thousand() {
             .expect("log");
     }
     assert_eq!(rec.take().len(), 1005);
-    let c = Connection::open(dir.path().join("l/data/db.sqlite")).expect("open");
+    let c = Connection::open(site_db(dir.path(), "l")).expect("open");
     let (n, min, max): (i64, i64, i64) = c
         .query_row("SELECT COUNT(*), MIN(id), MAX(id) FROM logs", [], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?))
         })
         .expect("count");
     assert_eq!((n, min, max), (1000, 6, 1005));
+    let first: String = c
+        .query_row("SELECT message FROM logs WHERE id = 6", [], |r| r.get(0))
+        .expect("first");
+    assert_eq!(first, "line 5");
 }
 
 #[test]
 fn never_creates_a_site_directory_and_reads_meta_without_creating() {
     let dir = tempfile::tempdir().expect("tempdir");
     let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
-    assert!(matches!(st.ensure_db("ghost"), Err(KvError::NoSite)));
+    assert!(matches!(st.open_site("ghost"), Err(StorageError::NoSite)));
     assert!(!dir.path().join("ghost").exists());
 
     site(dir.path(), "s");
@@ -409,15 +444,21 @@ fn never_creates_a_site_directory_and_reads_meta_without_creating() {
 }
 
 #[test]
-fn close_db_lets_a_recreated_site_start_fresh() {
+fn close_site_lets_a_recreated_site_start_fresh() {
     let dir = tempfile::tempdir().expect("tempdir");
     site(dir.path(), "p");
     let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
     st.kv_set("p", "k", "\"old\"", None).expect("set");
-    st.close_db("p");
+    st.meta_set("p", "deploy_key_hash", "old").expect("meta");
+    st.close_site("p");
     std::fs::remove_dir_all(dir.path().join("p")).expect("rm");
-    assert!(matches!(st.kv_get("p", "k"), Err(KvError::NoSite)));
+    assert!(matches!(st.kv_get("p", "k"), Err(StorageError::NoSite)));
+    assert!(matches!(
+        st.meta_get("p", "deploy_key_hash"),
+        Err(StorageError::NoSite)
+    ));
     site(dir.path(), "p");
     assert_eq!(st.kv_get("p", "k").expect("get"), None);
     assert!(st.kv_keys("p").expect("keys").is_empty());
+    assert_eq!(st.meta_get("p", "deploy_key_hash").expect("meta"), None);
 }

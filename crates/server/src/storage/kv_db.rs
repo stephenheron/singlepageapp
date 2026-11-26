@@ -1,0 +1,318 @@
+//! `kv.sqlite`: the site's key/value store and its quota counters. Values
+//! are JSON texts, checked on write and kept byte for byte.
+//!
+//! The `usage` row (total UTF-8 bytes of keys plus values, and the key
+//! count) is maintained by triggers on `kv`, so it changes in the same
+//! transaction as every write and can't drift from the rows. A write is
+//! applied, the new totals are read back, and the transaction is rolled back
+//! if they exceed the quota.
+//!
+//! Visibility classes gate client access at the `/__kv` boundary and the event
+//! fan-out; backend callers see everything:
+//! - `private`: backend only; never returned over `/__kv`, never broadcast.
+//! - `readonly`: clients may read and subscribe; only the backend writes.
+//! - `readwrite`: clients may read and write (the default).
+
+use rusqlite::types::{FromSql, FromSqlError, FromSqlResult, ToSql, ToSqlOutput, ValueRef};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+
+use super::{Schema, Storage, StorageError, now_ms};
+use crate::config::KvQuota;
+use crate::events::KvChange;
+
+/// The user's data: every commit is synced to disk (`FULL`).
+pub(super) const SCHEMA: Schema = Schema {
+    file: "kv.sqlite",
+    // "SPkv"
+    application_id: 0x5350_6b76,
+    version: 1,
+    synchronous: "FULL",
+    ddl: "CREATE TABLE kv (
+              key TEXT PRIMARY KEY,
+              value TEXT NOT NULL,
+              class TEXT NOT NULL DEFAULT 'readwrite'
+                  CHECK (class IN ('private', 'readonly', 'readwrite')),
+              updated_at INTEGER NOT NULL
+          ) STRICT;
+          CREATE TABLE usage (
+              id INTEGER PRIMARY KEY CHECK (id = 1),
+              bytes INTEGER NOT NULL,
+              keys INTEGER NOT NULL
+          ) STRICT;
+          INSERT INTO usage (id, bytes, keys) VALUES (1, 0, 0);
+          CREATE TRIGGER kv_insert AFTER INSERT ON kv BEGIN
+              UPDATE usage SET
+                  bytes = bytes + octet_length(NEW.key) + octet_length(NEW.value),
+                  keys = keys + 1;
+          END;
+          CREATE TRIGGER kv_update AFTER UPDATE OF key, value ON kv BEGIN
+              UPDATE usage SET
+                  bytes = bytes - octet_length(OLD.key) - octet_length(OLD.value)
+                              + octet_length(NEW.key) + octet_length(NEW.value);
+          END;
+          CREATE TRIGGER kv_delete AFTER DELETE ON kv BEGIN
+              UPDATE usage SET
+                  bytes = bytes - octet_length(OLD.key) - octet_length(OLD.value),
+                  keys = keys - 1;
+          END;",
+};
+
+/// A key's visibility class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KvClass {
+    Private,
+    Readonly,
+    Readwrite,
+}
+
+impl KvClass {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            KvClass::Private => "private",
+            KvClass::Readonly => "readonly",
+            KvClass::Readwrite => "readwrite",
+        }
+    }
+
+    /// Validate a class name from user code (`ctx.kv.setClass`): anything but the
+    /// three names, including `""`, is `invalid kv class: <name>`.
+    pub fn parse(name: &str) -> Result<KvClass, StorageError> {
+        match name {
+            "private" => Ok(KvClass::Private),
+            "readonly" => Ok(KvClass::Readonly),
+            "readwrite" => Ok(KvClass::Readwrite),
+            other => Err(StorageError::InvalidClass(other.to_owned())),
+        }
+    }
+
+    /// An optional class argument: absent or `""` means "keep the existing
+    /// class", anything else must be valid.
+    pub fn parse_optional(name: Option<&str>) -> Result<Option<KvClass>, StorageError> {
+        match name {
+            None | Some("") => Ok(None),
+            Some(n) => KvClass::parse(n).map(Some),
+        }
+    }
+}
+
+impl ToSql for KvClass {
+    fn to_sql(&self) -> rusqlite::Result<ToSqlOutput<'_>> {
+        Ok(ToSqlOutput::from(self.as_str()))
+    }
+}
+
+impl FromSql for KvClass {
+    fn column_result(value: ValueRef<'_>) -> FromSqlResult<Self> {
+        // The column's CHECK constraint admits only the three names.
+        KvClass::parse(value.as_str()?).map_err(|e| FromSqlError::Other(Box::new(e)))
+    }
+}
+
+impl Storage {
+    /// The key's class; `Readwrite` if the key doesn't exist.
+    pub fn kv_class(&self, site: &str, key: &str) -> Result<KvClass, StorageError> {
+        self.with_kv_db(site, |conn| {
+            Ok(conn
+                .prepare_cached("SELECT class FROM kv WHERE key = ?")?
+                .query_row([key], |r| r.get(0))
+                .optional()?
+                .unwrap_or(KvClass::Readwrite))
+        })
+    }
+
+    /// The stored text, or `None`.
+    pub fn kv_get(&self, site: &str, key: &str) -> Result<Option<String>, StorageError> {
+        self.with_kv_db(site, |conn| {
+            Ok(conn
+                .prepare_cached("SELECT value FROM kv WHERE key = ?")?
+                .query_row([key], |r| r.get(0))
+                .optional()?)
+        })
+    }
+
+    /// Store `value` (a JSON text, kept byte for byte) under `key` and notify
+    /// subscribers (unless the key is private). `cls: Some(_)` (re)classifies
+    /// the key; `None` keeps an existing key's class (new keys are readwrite).
+    /// Fails with [`StorageError::NotJson`] for a value that isn't JSON and
+    /// with [`StorageError::Quota`] when the write would exceed a site quota,
+    /// leaving the store unchanged.
+    pub fn kv_set(
+        &self,
+        site: &str,
+        key: &str,
+        value: &str,
+        cls: Option<KvClass>,
+    ) -> Result<(), StorageError> {
+        if serde_json::from_str::<serde::de::IgnoredAny>(value).is_err() {
+            return Err(StorageError::NotJson);
+        }
+        let quota = &self.inner.quota;
+        self.with_kv_db(site, |conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let is_new = tx
+                .prepare_cached("SELECT 1 FROM kv WHERE key = ?")?
+                .query_row([key], |_| Ok(()))
+                .optional()?
+                .is_none();
+            if is_new {
+                check_user_keys(&tx, quota, key)?;
+            }
+            let class: KvClass = match cls {
+                Some(c) => tx
+                    .prepare_cached(
+                        "INSERT INTO kv (key, value, class, updated_at) VALUES (?, ?, ?, ?) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                         class = excluded.class, updated_at = excluded.updated_at \
+                         RETURNING class",
+                    )?
+                    .query_row(params![key, value, c, now_ms()], |r| r.get(0))?,
+                // A new row defaults to readwrite; ON CONFLICT leaves an
+                // existing row's class alone.
+                None => tx
+                    .prepare_cached(
+                        "INSERT INTO kv (key, value, updated_at) VALUES (?, ?, ?) \
+                         ON CONFLICT(key) DO UPDATE SET value = excluded.value, \
+                         updated_at = excluded.updated_at \
+                         RETURNING class",
+                    )?
+                    .query_row(params![key, value, now_ms()], |r| r.get(0))?,
+            };
+            check_totals(&tx, quota, is_new)?;
+            tx.commit()?;
+
+            if class != KvClass::Private {
+                self.inner
+                    .events
+                    .kv_changed(site, KvChange::Set { key, value });
+            }
+            Ok(())
+        })
+    }
+
+    /// Reclassify an existing key (no-op if absent, no event).
+    pub fn kv_set_class(&self, site: &str, key: &str, cls: KvClass) -> Result<(), StorageError> {
+        self.with_kv_db(site, |conn| {
+            conn.prepare_cached("UPDATE kv SET class = ? WHERE key = ?")?
+                .execute(params![cls, key])?;
+            Ok(())
+        })
+    }
+
+    /// Delete `key` and notify subscribers, unless it was private or absent.
+    pub fn kv_remove(&self, site: &str, key: &str) -> Result<(), StorageError> {
+        self.with_kv_db(site, |conn| {
+            let removed: Option<KvClass> = conn
+                .prepare_cached("DELETE FROM kv WHERE key = ? RETURNING class")?
+                .query_row([key], |r| r.get(0))
+                .optional()?;
+            if removed.is_some_and(|c| c != KvClass::Private) {
+                self.inner.events.kv_changed(site, KvChange::Delete { key });
+            }
+            Ok(())
+        })
+    }
+
+    /// Every key, sorted (binary collation). Includes private keys:
+    /// backend use only.
+    pub fn kv_keys(&self, site: &str) -> Result<Vec<String>, StorageError> {
+        self.with_kv_db(site, |conn| keys(conn, "SELECT key FROM kv ORDER BY key"))
+    }
+
+    /// Client-visible keys (no private, no `user:*`), sorted.
+    pub fn kv_visible_keys(&self, site: &str) -> Result<Vec<String>, StorageError> {
+        self.with_kv_db(site, |conn| {
+            keys(
+                conn,
+                // Keys starting with "user:" sort from "user:" up to "user;".
+                "SELECT key FROM kv WHERE class != 'private' AND NOT (key >= 'user:' AND key < 'user;') ORDER BY key",
+            )
+        })
+    }
+}
+
+fn keys(conn: &Connection, sql: &str) -> Result<Vec<String>, StorageError> {
+    let mut stmt = conn.prepare_cached(sql)?;
+    let rows = stmt.query_map([], |r| r.get(0))?;
+    Ok(rows.collect::<Result<_, _>>()?)
+}
+
+/// After a write (inside its transaction): fail if the site's totals now
+/// exceed a cap. The key cap only stops new keys, so a site already over a
+/// lowered cap can still overwrite.
+fn check_totals(conn: &Connection, q: &KvQuota, is_new: bool) -> Result<(), StorageError> {
+    let (bytes, keys): (i64, i64) = conn
+        .prepare_cached("SELECT bytes, keys FROM usage")?
+        .query_row([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+    if bytes.unsigned_abs() > q.bytes {
+        return Err(StorageError::Quota(format!(
+            "site storage limit exceeded ({} bytes)",
+            q.bytes
+        )));
+    }
+    if is_new && keys.unsigned_abs() > q.rows {
+        return Err(StorageError::Quota(format!(
+            "site key limit exceeded ({} keys)",
+            q.rows
+        )));
+    }
+    Ok(())
+}
+
+/// Before writing a new key: fail if it is a per-user key (`user:<id>:*`)
+/// and that user already has the maximum number of keys.
+fn check_user_keys(conn: &Connection, q: &KvQuota, key: &str) -> Result<(), StorageError> {
+    let Some(prefix) = user_prefix(key) else {
+        return Ok(());
+    };
+    // The prefix ends in ':', so its keys sort before the same text ending in ';'.
+    let end = format!("{};", &prefix[..prefix.len() - 1]);
+    let n: i64 = conn
+        .prepare_cached("SELECT COUNT(*) FROM kv WHERE key >= ? AND key < ?")?
+        .query_row([prefix, end.as_str()], |r| r.get(0))?;
+    if n.unsigned_abs() >= q.user_keys {
+        return Err(StorageError::Quota(format!(
+            "per-user key limit exceeded ({} keys)",
+            q.user_keys
+        )));
+    }
+    Ok(())
+}
+
+/// The `user:<id>:` prefix of a per-user key (case-sensitive; `<id>` is
+/// non-empty and has no `:`).
+fn user_prefix(key: &str) -> Option<&str> {
+    let rest = key.strip_prefix("user:")?;
+    let colon = rest.find(':')?;
+    (colon > 0).then(|| &key[..5 + colon + 1])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn user_prefixes() {
+        assert_eq!(user_prefix("user:abc:k"), Some("user:abc:"));
+        assert_eq!(user_prefix("user:abc:k:more"), Some("user:abc:"));
+        assert_eq!(user_prefix("user::k"), None);
+        assert_eq!(user_prefix("user:abc"), None);
+        assert_eq!(user_prefix("users:abc:k"), None);
+        assert_eq!(user_prefix("USER:abc:k"), None);
+    }
+
+    #[test]
+    fn classes() {
+        assert_eq!(KvClass::parse("private").ok(), Some(KvClass::Private));
+        assert_eq!(
+            KvClass::parse("secret").map_err(|e| e.to_string()),
+            Err("invalid kv class: secret".to_owned())
+        );
+        assert_eq!(
+            KvClass::parse("").map_err(|e| e.to_string()),
+            Err("invalid kv class: ".to_owned())
+        );
+        assert_eq!(KvClass::parse_optional(Some("")).ok(), Some(None));
+        assert_eq!(KvClass::parse_optional(None).ok(), Some(None));
+        assert!(KvClass::parse_optional(Some("nope")).is_err());
+    }
+}

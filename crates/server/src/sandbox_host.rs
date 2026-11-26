@@ -11,7 +11,7 @@ use std::path::PathBuf;
 use singlepage_sandbox::{HostError, SandboxHost};
 
 use crate::env::EnvCache;
-use crate::kv::{KvClass, KvError, Storage};
+use crate::storage::{KvClass, StorageError, Storage};
 use crate::sites;
 
 pub struct ServerHost {
@@ -32,9 +32,9 @@ impl ServerHost {
 
 /// A storage failure as user code sees it: the thrown `Error`'s message.
 /// Quota errors keep their kind (the sandbox reports them as quota errors).
-fn host_error(e: KvError) -> HostError {
+fn host_error(e: StorageError) -> HostError {
     match e {
-        KvError::Quota(msg) => HostError::quota(msg),
+        StorageError::Quota(msg) => HostError::quota(msg),
         other => HostError::other(other.to_string()),
     }
 }

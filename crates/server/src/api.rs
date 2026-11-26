@@ -34,7 +34,7 @@ use url::Url;
 
 use crate::domains::{self, DomainError};
 use crate::http::{self, Res};
-use crate::kv::{self, KvError, Storage};
+use crate::storage::{self, StorageError, Storage};
 use crate::kv_route::{blocking, read_body_capped};
 use crate::sites;
 use crate::state::AppState;
@@ -162,7 +162,7 @@ fn unknown_site() -> Res {
     error(StatusCode::NOT_FOUND, "unknown site")
 }
 
-fn storage_error(e: &KvError) -> Res {
+fn storage_error(e: &StorageError) -> Res {
     http::internal_error(&format!("api: {e}"))
 }
 
@@ -198,9 +198,9 @@ pub fn hash_key(raw: &str) -> String {
 }
 
 /// `sp_` + 32 random bytes, base64url without padding.
-pub fn generate_deploy_key() -> Result<String, KvError> {
+pub fn generate_deploy_key() -> Result<String, StorageError> {
     let mut bytes = [0u8; 32];
-    getrandom::fill(&mut bytes).map_err(|e| KvError::Io(io::Error::other(e.to_string())))?;
+    getrandom::fill(&mut bytes).map_err(|e| StorageError::Io(io::Error::other(e.to_string())))?;
     Ok(format!(
         "sp_{}",
         base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
@@ -208,15 +208,15 @@ pub fn generate_deploy_key() -> Result<String, KvError> {
 }
 
 /// Issue a key, store only its hash, return the raw key.
-fn set_site_deploy_key(storage: &Storage, site: &str) -> Result<String, KvError> {
+fn set_site_deploy_key(storage: &Storage, site: &str) -> Result<String, StorageError> {
     let raw = generate_deploy_key()?;
-    storage.meta_set(site, kv::DEPLOY_KEY_META, &hash_key(&raw))?;
+    storage.meta_set(site, storage::DEPLOY_KEY_META, &hash_key(&raw))?;
     Ok(raw)
 }
 
 /// A site with no stored hash accepts no key.
-fn verify_deploy_key(storage: &Storage, site: &str, token: &str) -> Result<bool, KvError> {
-    Ok(match storage.meta_get(site, kv::DEPLOY_KEY_META)? {
+fn verify_deploy_key(storage: &Storage, site: &str, token: &str) -> Result<bool, StorageError> {
+    Ok(match storage.meta_get(site, storage::DEPLOY_KEY_META)? {
         Some(stored) if !stored.is_empty() => secret_equals(&hash_key(token), &stored),
         _ => false,
     })
@@ -329,7 +329,7 @@ async fn create_site(state: &AppState, headers: &HeaderMap, https: bool, body: B
         let name = unique_site_name(&st.config().sites_dir, &base);
         let index = st.site_dir(&name).join("public").join("index.html");
         write_atomic(&index, starter_html(&name).as_bytes())?;
-        st.storage().ensure_db(&name)?;
+        st.storage().open_site(&name)?;
         let key = set_site_deploy_key(st.storage(), &name)?;
         Ok((name, key))
     })
@@ -383,17 +383,18 @@ async fn delete_site(state: &AppState, headers: &HeaderMap, raw_name: &str) -> R
         st.hook_sandbox_invalidate_site(&n);
         st.hook_close_site_sockets(&n);
         st.hook_domains_forget_site(&n);
-        st.storage().close_db(&n);
+        st.storage().close_site(&n);
         let dir = st.site_dir(&n);
         let res = match std::fs::remove_dir_all(&dir) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             other => other,
         };
-        // A request that reopened the database while the files were going
-        // away holds an unlinked file; forget it so a recreated site is fresh.
-        // (Opening never recreates the site directory, so nothing reappears.)
-        st.storage().close_db(&n);
-        res.map_err(KvError::Io)
+        // A request that reopened the databases while the files were going
+        // away holds unlinked files; forget them so a recreated site is
+        // fresh. (Opening never recreates the site directory, so nothing
+        // reappears.)
+        st.storage().close_site(&n);
+        res.map_err(StorageError::Io)
     })
     .await;
     if let Err(e) = removed {
@@ -824,7 +825,7 @@ async fn files(
             None => delete_file(&dir, &rel)?,
         }
         st.storage()
-            .meta_set(&n, kv::DEPLOYED_AT_META, &kv::now_ms().to_string())
+            .meta_set(&n, storage::DEPLOYED_AT_META, &storage::now_ms().to_string())
             .map_err(|e| FileError::Other(io::Error::other(e.to_string())))?;
         after_change(&st, &n, &rel);
         Ok::<(), FileError>(())
@@ -946,7 +947,8 @@ mod tests {
             assert_eq!(allowed_upload_path(ok), Some(ok), "{ok}");
         }
         for bad in [
-            "data/db.sqlite",
+            "data/site.sqlite",
+            "data/kv.sqlite",
             "index.html",
             "publicx/a.txt",
             "public",

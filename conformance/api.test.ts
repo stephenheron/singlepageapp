@@ -21,7 +21,7 @@ async function expectJson(r: Response, status: number, body: unknown): Promise<v
 }
 
 function readMeta(site: string, key: string): string | null {
-  const db = new Database(srv.sitePath(site, "data", "db.sqlite"), { readonly: true });
+  const db = new Database(srv.sitePath(site, "data", "site.sqlite"), { readonly: true });
   try {
     const row = db.query("SELECT value FROM meta WHERE key = ?").get(key) as { value: string } | null;
     return row?.value ?? null;
@@ -64,9 +64,10 @@ describe("POST /api/sites", () => {
     expect(body.url).toBe(`http://${name}.localhost:${srv.port}/`);
     expect(body.deployKey).toMatch(/^sp_[A-Za-z0-9_-]{43}$/); // 32 random bytes, base64url
 
-    // On disk: starter page, SQLite database, and only the key's SHA-256 hash.
+    // On disk: starter page, both SQLite databases, and only the key's SHA-256 hash.
     expect(existsSync(srv.sitePath(name, "public", "index.html"))).toBe(true);
-    expect(existsSync(srv.sitePath(name, "data", "db.sqlite"))).toBe(true);
+    expect(existsSync(srv.sitePath(name, "data", "site.sqlite"))).toBe(true);
+    expect(existsSync(srv.sitePath(name, "data", "kv.sqlite"))).toBe(true);
     expect(readMeta(name, "deploy_key_hash")).toBe(sha256Hex(body.deployKey));
     expect(readFileSync(srv.sitePath(name, "public", "index.html"), "utf8")).toContain(`<title>${name}</title>`);
   });
@@ -241,7 +242,8 @@ describe("uploads", () => {
 
   test("paths outside the allow-list are 400 path not allowed", async () => {
     for (const path of [
-      "data/db.sqlite",
+      "data/site.sqlite",
+      "data/kv.sqlite",
       "index.html",
       "publicx/a.txt",
       "public",
@@ -267,7 +269,7 @@ describe("uploads", () => {
 
   test("data/ is not writable through a dot segment", async () => {
     // The path is validated before it is used, so "public/../data/x" can't
-    // reach data/ (and db.sqlite).
+    // reach data/ (and the databases).
     const r = await srv.putFile(s.name, s.deployKey, "public/../data/evil.txt", "x");
     await expectJson(r, 400, { error: "path not allowed" });
     expect(existsSync(srv.sitePath(s.name, "data", "evil.txt"))).toBe(false);
@@ -318,9 +320,11 @@ describe("file deletes", () => {
   });
 
   test("applies the same allow-list", async () => {
-    await expectJson(await srv.deleteFile(s.name, s.deployKey, "data/db.sqlite"), 400, { error: "path not allowed" });
+    await expectJson(await srv.deleteFile(s.name, s.deployKey, "data/site.sqlite"), 400, { error: "path not allowed" });
+    await expectJson(await srv.deleteFile(s.name, s.deployKey, "data/kv.sqlite"), 400, { error: "path not allowed" });
     await expectJson(await srv.deleteFile(s.name, s.deployKey, "server"), 400, { error: "path not allowed" });
-    expect(existsSync(srv.sitePath(s.name, "data", "db.sqlite"))).toBe(true);
+    expect(existsSync(srv.sitePath(s.name, "data", "site.sqlite"))).toBe(true);
+    expect(existsSync(srv.sitePath(s.name, "data", "kv.sqlite"))).toBe(true);
   });
 
   test("deleting a directory path is 400", async () => {
@@ -350,7 +354,7 @@ describe("site names in API paths", () => {
       const name = `..%2F${basename(outside)}`;
       const r = await srv.api("POST", `/api/sites/${name}/deploy-key`, { token: srv.token });
       await expectJson(r, 404, { error: "unknown site" });
-      expect(existsSync(join(outside, "data", "db.sqlite"))).toBe(false);
+      expect(existsSync(join(outside, "data"))).toBe(false);
       await expectJson(await srv.putFile(name, "sp_whatever", "public/escaped.txt", "x"), 404, { error: "unknown site" });
       await expectJson(await srv.deleteFile(name, "sp_whatever", "public/escaped.txt"), 404, { error: "unknown site" });
       expect(readdirSync(outside)).toEqual([]);

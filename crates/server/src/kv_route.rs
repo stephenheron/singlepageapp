@@ -14,7 +14,7 @@ use http_body_util::BodyExt;
 
 use crate::config::MAX_KV_VALUE_BYTES;
 use crate::http::{self, Res};
-use crate::kv::{KvClass, KvError};
+use crate::storage::{KvClass, StorageError};
 use crate::state::AppState;
 use crate::static_files::decode_text;
 
@@ -118,11 +118,11 @@ pub async fn read_limited_body(
 
 /// Run a storage call on the blocking pool.
 pub async fn blocking<T: Send + 'static>(
-    f: impl FnOnce() -> Result<T, KvError> + Send + 'static,
-) -> Result<T, KvError> {
+    f: impl FnOnce() -> Result<T, StorageError> + Send + 'static,
+) -> Result<T, StorageError> {
     match tokio::task::spawn_blocking(f).await {
         Ok(r) => r,
-        Err(e) => Err(KvError::Io(std::io::Error::other(e))),
+        Err(e) => Err(StorageError::Io(std::io::Error::other(e))),
     }
 }
 
@@ -148,10 +148,10 @@ fn read_only() -> Res {
     )
 }
 
-fn storage_error(e: &KvError) -> Res {
+fn storage_error(e: &StorageError) -> Res {
     match e {
         // Deleted while the request was in flight.
-        KvError::NoSite => http::error(StatusCode::NOT_FOUND, "unknown site"),
+        StorageError::NoSite => http::error(StatusCode::NOT_FOUND, "unknown site"),
         e => http::internal_error(&format!("kv: {e}")),
     }
 }
@@ -231,11 +231,11 @@ pub async fn handle_kv(
             };
             match blocking(move || storage.kv_set(&site, &key, &value, None)).await {
                 Ok(()) => ok(),
-                Err(KvError::Quota(_)) => http::json(
+                Err(StorageError::Quota(_)) => http::json(
                     StatusCode::INSUFFICIENT_STORAGE,
                     r#"{"error":"storage quota exceeded"}"#.to_owned(),
                 ),
-                Err(KvError::NotJson) => http::error(StatusCode::BAD_REQUEST, "value must be JSON"),
+                Err(StorageError::NotJson) => http::error(StatusCode::BAD_REQUEST, "value must be JSON"),
                 Err(e) => storage_error(&e),
             }
         }

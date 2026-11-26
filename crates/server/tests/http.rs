@@ -630,7 +630,8 @@ async fn site_lifecycle() {
     let (name, key) = s.create_site("  My Cool Site!  ").await;
     assert_eq!(name, "my-cool-site");
     assert!(key.starts_with("sp_") && key.len() == 46);
-    assert!(sites.join("my-cool-site/data/db.sqlite").is_file());
+    assert!(sites.join("my-cool-site/data/site.sqlite").is_file());
+    assert!(sites.join("my-cool-site/data/kv.sqlite").is_file());
     assert_eq!(s.create_site("my cool site").await.0, "my-cool-site-1");
 
     // Response shape and origin.
@@ -792,14 +793,14 @@ async fn upload_paths_are_validated() {
         );
     }
     for path in [
-        "public/../data/db.sqlite",
+        "public/../data/site.sqlite",
         "public/../server/x.js",
         "/public/x",
         "public/./x",
         "public//x",
         "public/",
         "public\\x",
-        "data/db.sqlite",
+        "data/kv.sqlite",
         "../other/public/x",
     ] {
         let r = s.put_file(&name, &key, path, b"x").await;
@@ -811,7 +812,7 @@ async fn upload_paths_are_validated() {
         let r = s.delete_file(&name, &key, path).await;
         assert_eq!(r.status, 400, "delete {path:?}");
     }
-    assert!(sites.join("paths/data/db.sqlite").is_file());
+    assert!(sites.join("paths/data/site.sqlite").is_file());
     let r = s.put_file(&name, &key, "public/a", b"x").await;
     assert_eq!(
         (r.status, r.text().as_str()),
@@ -835,7 +836,7 @@ async fn upload_paths_are_validated() {
         .await;
     assert_eq!(r.text(), r#"{"error":"'path' query param is required"}"#);
     // deployed_at is recorded.
-    let c = rusqlite::Connection::open(sites.join("paths/data/db.sqlite")).expect("open");
+    let c = rusqlite::Connection::open(sites.join("paths/data/site.sqlite")).expect("open");
     let at: String = c
         .query_row(
             "SELECT value FROM meta WHERE key = 'deployed_at'",
@@ -922,45 +923,31 @@ async fn kv_over_http() {
 }
 
 #[tokio::test]
-async fn serves_a_site_written_by_the_bun_server() {
-    let fixtures = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
+async fn refuses_a_database_with_an_unknown_schema_version() {
     let s = Server::start(
         |root| {
-            let data = root.join("fixture/data");
-            std::fs::create_dir_all(&data).expect("mkdir");
-            std::fs::copy(fixtures.join("bun-site.sqlite"), data.join("db.sqlite")).expect("copy");
+            std::fs::create_dir_all(root.join("future/public")).expect("mkdir");
+            std::fs::create_dir_all(root.join("future/data")).expect("mkdir");
+            let c = rusqlite::Connection::open(root.join("future/data/kv.sqlite")).expect("open");
+            c.execute_batch(
+                "PRAGMA application_id = 0x53506b76; PRAGMA user_version = 2; CREATE TABLE kv (k);",
+            )
+            .expect("seed");
         },
         &[],
     )
     .await;
-    let key = std::fs::read_to_string(fixtures.join("bun-site.deploy-key")).expect("key");
-    let h = "fixture.localhost";
-    assert_eq!(
-        s.get(h, "/__kv").await.text(),
-        r#"["bom","config","list","open","ключ✓"]"#
-    );
-    assert_eq!(s.get(h, "/__kv/secret").await.text(), "null");
-    assert_eq!(
-        s.send("PUT", h, "/__kv/config", &[], b"{}").await.status,
-        403
-    );
-    assert_eq!(
-        s.put_file(
-            "fixture",
-            key.trim(),
-            "public/index.html",
-            b"<title>Fx</title>"
-        )
-        .await
-        .status,
-        200
-    );
-    assert!(
-        s.get("localhost", "/")
-            .await
-            .text()
-            .contains(r#"<span class="title">Fx</span>"#)
-    );
+    let h = "future.localhost";
+    let r = s.get(h, "/__kv/k").await;
+    assert_eq!(r.status, 500);
+    // The file is left as it was.
+    let c = rusqlite::Connection::open(s.sites.path().join("future/data/kv.sqlite")).expect("open");
+    let version: i64 = c
+        .query_row("PRAGMA user_version", [], |r| r.get(0))
+        .expect("version");
+    assert_eq!(version, 2);
+    // Static files don't touch the databases.
+    assert_eq!(s.get(h, "/").await.status, 404);
 }
 
 /// Poll `f` every 50 ms for up to `secs` seconds.
@@ -1077,7 +1064,7 @@ async fn cron_runs_reschedules_and_stops_on_delete() {
     .await;
     assert!(ticked, "the job ran");
     // The invalid entry was logged under source "cron".
-    let db = s.sites.path().join(&site).join("data/db.sqlite");
+    let db = s.sites.path().join(&site).join("data/site.sqlite");
     let logged: String = rusqlite::Connection::open(&db)
         .expect("db")
         .query_row("SELECT message FROM logs WHERE source = 'cron'", [], |r| {
