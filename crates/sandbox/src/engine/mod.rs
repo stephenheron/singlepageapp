@@ -23,6 +23,7 @@ use std::time::Instant;
 pub(crate) mod quickjs;
 
 pub(crate) use crate::fetch::{FetchRequest, FetchResponse};
+pub(crate) use crate::host::{SqlOutcome, SqlStatement};
 
 /// Identifies one pending async host call (a fetch or a sleep) whose promise
 /// the worker settles later.
@@ -43,6 +44,10 @@ pub(crate) trait HostCalls {
     fn kv_remove(&self, key: &str) -> Result<(), String>;
     /// `__host_kv_keys()` -> string[]
     fn kv_keys(&self) -> Result<Vec<String>, String>;
+    /// `__host_sql(statements)` -> one result record per statement.
+    fn sql_run(&self, statements: &[SqlStatement]) -> Result<Vec<SqlOutcome>, String>;
+    /// `__host_sql_exec(script)`
+    fn sql_exec(&self, script: &str) -> Result<(), String>;
     /// `__host_log(level, message)`
     fn log(&self, level: &str, message: &str);
     /// `__host_fetch(request)` -> Promise<response>: start the request; the

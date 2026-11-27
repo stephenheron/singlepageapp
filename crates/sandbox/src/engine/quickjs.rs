@@ -28,7 +28,8 @@ use rquickjs::module::Declared;
 use rquickjs::prelude::Coerced;
 use rquickjs::promise::PromiseState;
 use rquickjs::{
-    Array, Context, Ctx, Exception, Function, Module, Object, Promise, Runtime, TypedArray, Value,
+    Array, BigInt, Context, Ctx, Exception, Function, Module, Object, Promise, Runtime, TypedArray,
+    Value,
 };
 
 use base64::Engine as _;
@@ -39,6 +40,7 @@ use super::{
     Session, Settlement,
 };
 use crate::crypto::{self, Hash};
+use crate::host::{SqlOutcome, SqlParams, SqlStatement, SqlValue};
 use crate::keys::{self, Curve, KeyKind, Scheme, SigFormat};
 use crate::{Reply, text, web_url};
 
@@ -291,6 +293,29 @@ impl<'js> QjsSession<'js> {
                     Ok(out.into_value())
                 }
                 Err(msg) => Err(throw_error(&ctx, &msg)),
+            },
+        )?;
+        let h = host.clone();
+        let b = bytes.clone();
+        set_fn(
+            &g,
+            "__host_sql",
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                let statements = sql_statements(&ctx, &b, args.0.first())?;
+                match h.sql_run(&statements) {
+                    Ok(outcomes) => sql_outcomes(&ctx, &outcomes),
+                    Err(msg) => Err(throw_error(&ctx, &msg)),
+                }
+            },
+        )?;
+        let h = host.clone();
+        set_fn(
+            &g,
+            "__host_sql_exec",
+            move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+                h.sql_exec(&arg_str(&ctx, &args, 0, "sql script")?)
+                    .map_err(|msg| throw_error(&ctx, &msg))?;
+                Ok(Value::new_undefined(ctx.clone()))
             },
         )?;
         let h = host.clone();
@@ -724,6 +749,170 @@ fn fetch_request<'js>(
         headers,
         body,
         redirect: js_string(ctx, &obj.get("redirect")?, "fetch redirect")?,
+    })
+}
+
+/// Statements in one `__host_sql` call.
+const MAX_SQL_STATEMENTS: usize = 1000;
+/// Parameters of one statement (SQLite's own default limit).
+const MAX_SQL_PARAMS: usize = 32766;
+
+/// `__host_sql`'s argument: an array of `{ sql, params, first }`, where
+/// `params` is an array (`?` values), a plain object (named values) or
+/// `null`, and `first` asks for the first row only.
+fn sql_statements<'js>(
+    ctx: &Ctx<'js>,
+    bytes: &Bytes<'js>,
+    v: Option<&Value<'js>>,
+) -> rquickjs::Result<Vec<SqlStatement>> {
+    let Some(list) = v.and_then(Value::as_object).filter(|o| o.is_array()) else {
+        return Err(throw_type(ctx, "sql statements must be an array"));
+    };
+    let len = array_len(ctx, list, MAX_SQL_STATEMENTS, "sql statements")?;
+    let mut out = Vec::with_capacity(len);
+    for i in 0..len {
+        let st: Value = list.get(i as u32)?;
+        let Some(st) = st.as_object() else {
+            return Err(throw_type(ctx, "a sql statement must be an object"));
+        };
+        let params: Value = st.get("params")?;
+        let params = if params.is_null() || params.is_undefined() {
+            SqlParams::Positional(Vec::new())
+        } else if let Some(arr) = params.as_object().filter(|o| o.is_array()) {
+            let n = array_len(ctx, arr, MAX_SQL_PARAMS, "sql parameters")?;
+            let mut values = Vec::with_capacity(n);
+            for j in 0..n {
+                let v: Value = arr.get(j as u32)?;
+                values.push(sql_value(ctx, bytes, &v, &(j + 1).to_string())?);
+            }
+            SqlParams::Positional(values)
+        } else if let Some(obj) = params.as_object() {
+            let mut pairs = Vec::new();
+            for key in obj.keys::<String>() {
+                let key = key?;
+                if pairs.len() == MAX_SQL_PARAMS {
+                    return Err(Exception::throw_range(
+                        ctx,
+                        &format!("sql parameters: at most {MAX_SQL_PARAMS} entries"),
+                    ));
+                }
+                let v: Value = obj.get(key.as_str())?;
+                let value = sql_value(ctx, bytes, &v, &key)?;
+                pairs.push((key, value));
+            }
+            SqlParams::Named(pairs)
+        } else {
+            return Err(throw_type(
+                ctx,
+                "sql parameters must be an array or an object",
+            ));
+        };
+        out.push(SqlStatement {
+            sql: js_string(ctx, &st.get("sql")?, "sql")?,
+            params,
+            first_row_only: st.get::<_, Value>("first")?.as_bool().unwrap_or(false),
+        });
+    }
+    Ok(out)
+}
+
+/// A parameter: `null` / `undefined` -> NULL, a boolean -> 0 or 1, a number
+/// -> INTEGER when it is a safe integer, else REAL, a BigInt -> INTEGER (it
+/// must fit in 64 bits), a string -> TEXT, a Uint8Array -> BLOB. Anything
+/// else is a TypeError naming the parameter: objects are never coerced.
+fn sql_value<'js>(
+    ctx: &Ctx<'js>,
+    bytes: &Bytes<'js>,
+    v: &Value<'js>,
+    name: &str,
+) -> rquickjs::Result<SqlValue> {
+    const MAX_SAFE: f64 = 9_007_199_254_740_991.0;
+    if v.is_null() || v.is_undefined() {
+        return Ok(SqlValue::Null);
+    }
+    if let Some(b) = v.as_bool() {
+        return Ok(SqlValue::Integer(i64::from(b)));
+    }
+    if let Some(n) = v.as_int() {
+        return Ok(SqlValue::Integer(i64::from(n)));
+    }
+    if let Some(n) = v.as_float() {
+        return Ok(if n.fract() == 0.0 && n.abs() <= MAX_SAFE {
+            SqlValue::Integer(n as i64)
+        } else {
+            SqlValue::Real(n)
+        });
+    }
+    if let Some(s) = v.as_string() {
+        return Ok(SqlValue::Text(s.to_string()?));
+    }
+    if v.is_big_int() {
+        let Coerced(digits) = v.get::<Coerced<String>>()?;
+        return digits.parse::<i64>().map(SqlValue::Integer).map_err(|_| {
+            Exception::throw_range(
+                ctx,
+                &format!("sql parameter {name}: BigInt out of the 64-bit range"),
+            )
+        });
+    }
+    if v.as_object().is_some_and(|o| o.is_typed_array::<u8>()) {
+        return bytes
+            .read(ctx, Some(v), &format!("sql parameter {name}"))
+            .map(SqlValue::Blob);
+    }
+    Err(throw_type(
+        ctx,
+        &format!(
+            "sql parameter {name} must be null, a boolean, a number, a BigInt, a string or a \
+             Uint8Array (JSON.stringify objects)"
+        ),
+    ))
+}
+
+/// `__host_sql`'s result: one `{ columns, rows, changes, lastInsertRowid }`
+/// per statement, with each row an array of values in column order.
+fn sql_outcomes<'js>(ctx: &Ctx<'js>, outcomes: &[SqlOutcome]) -> rquickjs::Result<Value<'js>> {
+    let out = Array::new(ctx.clone())?;
+    for (i, o) in outcomes.iter().enumerate() {
+        let rec = Object::new(ctx.clone())?;
+        let columns = Array::new(ctx.clone())?;
+        for (j, c) in o.columns.iter().enumerate() {
+            columns.set(j, c.as_str())?;
+        }
+        rec.set("columns", columns)?;
+        let rows = Array::new(ctx.clone())?;
+        for (j, row) in o.rows.iter().enumerate() {
+            let r = Array::new(ctx.clone())?;
+            for (k, v) in row.iter().enumerate() {
+                r.set(k, sql_js_value(ctx, v)?)?;
+            }
+            rows.set(j, r)?;
+        }
+        rec.set("rows", rows)?;
+        rec.set("changes", o.changes as f64)?;
+        rec.set(
+            "lastInsertRowid",
+            sql_js_value(ctx, &SqlValue::Integer(o.last_insert_rowid))?,
+        )?;
+        out.set(i, rec)?;
+    }
+    Ok(out.into_value())
+}
+
+/// A column value: NULL -> `null`, INTEGER -> a number when it is a safe
+/// integer and a BigInt otherwise (never rounded), REAL -> a number, TEXT ->
+/// a string, BLOB -> a Uint8Array.
+fn sql_js_value<'js>(ctx: &Ctx<'js>, v: &SqlValue) -> rquickjs::Result<Value<'js>> {
+    const MAX_SAFE: i64 = 9_007_199_254_740_991;
+    Ok(match v {
+        SqlValue::Null => Value::new_null(ctx.clone()),
+        SqlValue::Integer(n) if (-MAX_SAFE..=MAX_SAFE).contains(n) => {
+            Value::new_number(ctx.clone(), *n as f64)
+        }
+        SqlValue::Integer(n) => BigInt::from_i64(ctx.clone(), *n)?.into_value(),
+        SqlValue::Real(n) => Value::new_number(ctx.clone(), *n),
+        SqlValue::Text(s) => rquickjs::String::from_str(ctx.clone(), s)?.into_value(),
+        SqlValue::Blob(b) => Bytes::write(ctx, b)?,
     })
 }
 

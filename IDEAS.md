@@ -22,8 +22,8 @@ here right now; possible follow-ups if abuse patterns show up in practice:
 
 ## Capability primitives (batteries for real apps)
 
-Server/cron handlers get a fixed `ctx` (`kv`, `console`, `fetch`, `json`, `text`,
-`html`, `user`, `env`) built in `crates/sandbox/src/js.rs`. These extend that surface so sites can
+Server/cron handlers get a fixed `ctx` (`kv`, `sql`, `console`, `fetch`, `json`,
+`text`, `html`, `user`, `env`) built in `crates/sandbox/src/js.rs`. These extend that surface so sites can
 do useful work without leaving the sandbox or managing their own secrets.
 
 ### AI primitive (`ctx.ai`)
@@ -56,37 +56,6 @@ SQLite (`crates/server/src/storage/`) for durable job state; needs a concurrency
 global sandbox budget (see abuse-limits #1, rate limiting). Pairs naturally with the AI primitive
 (offload slow generations) and any future email helper (magic links, notifications).
 
-### SQL access (`ctx.sql`)
-
-Each site already has two SQLite files split by owner (`docs/storage.md`):
-`sites/<site>/data/site.sqlite` (`meta` + `logs`, platform only) and
-`data/kv.sqlite` (`kv` + its quota counters, reached only through `ctx.kv` /
-`/__kv`). Site code has no relational store.
-
-Leaning toward: give server/cron code raw SQL (`ctx.sql`) over a third file,
-`data/app.sqlite`, holding whatever tables the site creates.
-
-Why site SQL must not reach the other two files: writing `meta` could replace
-the deploy key hash or attach domains without the admin token; raw writes to
-`kv` would skip the quota, the 256 KB value cap, the visibility classes and
-the change broadcast, or reset the counters; `logs` could be rewritten.
-
-`ctx.sql` rules: backend only (no browser route), `ATTACH`, extension loading
-and `PRAGMA` writes blocked (an authorizer), a file-size cap
-(`max_page_count`), and a per-query time limit tied to the call deadline. No
-live browser subscriptions on SQL tables at first; KV stays the realtime
-store.
-
-Things to get right (the storage side is sketched in `docs/storage.md`,
-"Adding `app.sqlite`"):
-
-- **Stamp the file.** `app.sqlite` gets its own `application_id` and is
-  refused without it, so a platform file in its place is never handed to site
-  code. `user_version` stays the site's, for its own migrations.
-- **One more connection.** A third handle in the site's entry in
-  `crates/server/src/storage/`, synced at `FULL`; `close_site` and site
-  deletion already cover it.
-
 ### File uploads (`ctx.files`)
 
 Today a site has nowhere to put a file a visitor hands it. KV values are JSON
@@ -97,7 +66,7 @@ attachment or a photo has to go to a third party through `ctx.fetch`.
 Leaning toward: a per-site blob store next to KV.
 
 - **Bytes on disk, metadata in SQLite.** One file per object under
-  `sites/<site>/data/blobs/<id>`, and a third database, `data/files.sqlite`,
+  `sites/<site>/data/blobs/<id>`, and a fourth database, `data/files.sqlite`,
   with its own `application_id` (the split-by-owner rule in `docs/storage.md`).
   A row holds the id, size, content type, SHA-256, class, owner (`sp_uid`),
   scan state and created time; usage counters are kept by triggers, as in

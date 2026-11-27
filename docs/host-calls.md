@@ -27,6 +27,8 @@ to an engine behind a stronger boundary, such as QuickJS under wasmtime.
   objects. Header lists are arrays of `[name, value]` pairs, at most 1000.
 - **KV values** stay JSON text: the store keeps JSON, and `/__kv` serves it
   as JSON.
+- **SQL values** are `null`, numbers, BigInts (integers outside the safe
+  range), strings and byte arrays, in both directions (`docs/sql.md`).
 - **Errors**:
   - A bad argument throws a `TypeError` (wrong type) or a `RangeError` (out of
     range). It is never coerced and never panics.
@@ -43,6 +45,8 @@ to an engine behind a stronger boundary, such as QuickJS under wasmtime.
 | `__host_kv_set_class(key, class)` | | |
 | `__host_kv_remove(key)` | | |
 | `__host_kv_keys()` | string array | |
+| `__host_sql(statements)` | array of result records | see `docs/sql.md` |
+| `__host_sql_exec(script)` | | one transaction |
 | `__host_log(level, message)` | | |
 | `__host_fetch(request)` | Promise of response | async; see below |
 | `__host_sleep(id, ms)` | Promise of `"fired"` / `"cancelled"` | async; timers |

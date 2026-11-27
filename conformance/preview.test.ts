@@ -229,10 +229,21 @@ describe("preview delete and reset", () => {
     expect((await srv.fetch(site.name, "/")).status).toBe(200);
   });
 
-  test("reset --from-live copies live's code and KV, not its .env", async () => {
+  test("reset --from-live copies live's code, KV and SQL database, not its .env", async () => {
     const site = await srv.createSite();
     await srv.upload(site.name, site.deployKey, ".env", "A=1\n");
     await srv.upload(site.name, site.deployKey, "public/index.html", "<p>live page</p>");
+    await srv.upload(
+      site.name,
+      site.deployKey,
+      "server/sql.js",
+      `export default (req, ctx) => {
+        ctx.sql.exec("CREATE TABLE IF NOT EXISTS t (v TEXT)");
+        if (req.body) ctx.sql.run("INSERT INTO t VALUES (?)", req.body);
+        return ctx.sql.all("SELECT v FROM t").map((r) => r.v);
+      };`,
+    );
+    expect(await (await srv.fn(site.name, "/sql", { method: "POST", body: "live" })).json()).toEqual(["live"]);
     expect((await srv.fetch(site.name, "/__kv/k", { method: "PUT", body: '"live"' })).status).toBe(200);
     await uploadPreview(site, "public/old.html", "stale");
     const r = await srv.api("POST", `/api/sites/${site.name}/preview/reset`, {
@@ -249,6 +260,11 @@ describe("preview delete and reset", () => {
     // The copy is independent of live.
     await srv.fetch(previewOf(site.name), "/__kv/k", { method: "PUT", body: '"preview"', jar });
     expect(await (await srv.fetch(site.name, "/__kv/k")).text()).toBe('"live"');
+    expect(await (await srv.fn(previewOf(site.name), "/sql", { method: "POST", body: "preview", jar })).json()).toEqual([
+      "live",
+      "preview",
+    ]);
+    expect(await (await srv.fn(site.name, "/sql")).json()).toEqual(["live"]);
   });
 
   test("reset without fromLive leaves an empty preview", async () => {

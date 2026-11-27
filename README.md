@@ -88,7 +88,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | `singlepage diff A [B]` | The files added, changed and removed between two releases (default B: the current one). |
 | `singlepage release [-m MSG]` | Record live as it is as a release (for `watch --live`). |
 | `singlepage preview url [--rotate]` | Print the preview's private link; `--rotate` issues a new one, so earlier links and cookies stop working. |
-| `singlepage preview reset [--from-live]` | Empty the preview (files, KV, logs); `--from-live` makes it a copy of live's code and KV. |
+| `singlepage preview reset [--from-live]` | Empty the preview (files, KV, logs); `--from-live` makes it a copy of live's code, KV and SQL database. |
 | `singlepage preview delete` | Remove the preview. |
 | `singlepage access` | Whether live is public or private, its link when private, and whether the local `singlepage.json` asks for something else. |
 | `singlepage access link [--rotate]` | Print the private site's link; `--rotate` issues a new one, so earlier links and cookies stop working. |
@@ -304,11 +304,12 @@ so a pooled context doesn't stay busy.
   `", "`, cookies with `"; "`, values read as UTF-8), the body as text
   (`body`: UTF-8, invalid sequences replaced; empty for GET and HEAD) and the
   exact body bytes (`bytes`, a `Uint8Array`).
-- **`ctx`** — `{ kv, console, fetch, json, text, html, user, env }`. `ctx.fetch`
+- **`ctx`** — `{ kv, sql, console, fetch, json, text, html, user, env }`. `ctx.fetch`
   (the same function as the global `fetch`) is guarded against SSRF
   (loopback/private/link-local hosts blocked, every redirect re-checked, 5 MB
-  response cap); `console` output is captured as logs. `ctx.env` exposes the
-  site's secrets (below).
+  response cap); `console` output is captured as logs. `ctx.sql` is the
+  site's own SQLite database (below). `ctx.env` exposes the site's secrets
+  (below).
 
 What a handler returns becomes the response:
 
@@ -380,6 +381,55 @@ be a JSON text, else it is a 400 `{"error":"value must be JSON"}`; values over
 sent and returned unchanged, both by `GET` and in the `value` of `kv` event
 frames. Deleting a key that doesn't exist succeeds but announces nothing.
 
+### SQL database (`ctx.sql`)
+
+Server and cron code also get a SQLite database of the site's own,
+`data/app.sqlite`, created on first use. Browsers can't reach it, and writes
+to it are not broadcast: use KV for state pages read or subscribe to, and SQL
+for records to query, sort, join and count.
+
+```js
+ctx.sql.exec(`CREATE TABLE IF NOT EXISTS notes (
+  id INTEGER PRIMARY KEY, body TEXT NOT NULL, at INTEGER NOT NULL)`);
+ctx.sql.run("INSERT INTO notes (body, at) VALUES (?, ?)", req.body, Date.now());
+ctx.sql.all("SELECT * FROM notes ORDER BY at DESC LIMIT ?", 20); // [{ id, body, at }, ...]
+ctx.sql.get("SELECT * FROM notes WHERE id = :id", { id: 1 });   // a row or null
+ctx.sql.batch([                                                  // one transaction
+  ["UPDATE acct SET bal = bal - ? WHERE id = ?", 5, "a"],
+  ["UPDATE acct SET bal = bal + ? WHERE id = ?", 5, "b"],
+]);
+```
+
+| Call | Returns |
+| --- | --- |
+| `all(sql, ...params)` | Every row, as objects keyed by column name. |
+| `get(sql, ...params)` | The first row, or `null`. |
+| `run(sql, ...params)` | `{ changes, lastInsertRowid }`. |
+| `exec(script)` | Nothing. Several statements, no parameters, one transaction. |
+| `batch([[sql, ...params], ...])` | `[{ rows, changes, lastInsertRowid }]`, all in one transaction. |
+
+- **Parameters:** values after the SQL for `?`, one array of them, or one
+  plain object for `:name`/`@name`/`$name`. Every parameter needs a value.
+- **Values in:** `null`/`undefined`, booleans (stored as 0/1), numbers,
+  BigInts, strings and `Uint8Array`s. Anything else is a `TypeError`:
+  `JSON.stringify` objects yourself.
+- **Values out:** integers outside JavaScript's safe range come back as
+  BigInts, never rounded; blobs come back as `Uint8Array`s.
+- **One statement per call** except `exec` and `batch`. `BEGIN`/`COMMIT`
+  are refused; `batch` and `exec` are the transactions.
+- The schema is the site's: `PRAGMA user_version` is free for its
+  migrations. `ATTACH`, `VACUUM`, temporary tables, extensions and other
+  pragmas are refused, and foreign keys are enforced.
+- **Limits:** the file is capped by `SINGLEPAGE_MAX_SITE_SQL_BYTES` (default
+  100 MB). Going over throws `site sql storage limit exceeded`, a 500 from a
+  function, like a KV quota. A statement stops at the call's deadline. A
+  call returns at most 8 MiB of rows.
+- SQL errors are thrown as `Error`s with SQLite's message (`UNIQUE constraint
+  failed: users.email`).
+
+The preview has its own database; `preview reset --from-live` copies live's.
+Design and guards: `docs/sql.md`.
+
 ### Secrets (`.env` → `ctx.env`)
 
 API keys and other secrets live in a `.env` file at the project root, created
@@ -442,7 +492,7 @@ by default.
   token is an HMAC of the site name and a rotation counter, so nothing secret
   is stored and rotating invalidates every earlier link and cookie. Every
   preview response is `X-Robots-Tag: noindex`.
-- **Separate runtime.** The preview has its own KV and logs (in
+- **Separate runtime.** The preview has its own KV, SQL database and logs (in
   `preview/data/`), event sockets, sandbox contexts and visitor identities.
   Cron never runs there (jobs would run twice), and custom domains never
   serve it.
@@ -551,7 +601,7 @@ Two secret types, strictly scoped:
 | `PUT /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `singlepage.json`, or `.env` (live only). `slot=preview` writes to the preview, creating it. |
 | `DELETE /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Delete a file. |
 | `POST /api/sites/<name>/preview/link` | deploy key | `{ rotate? }` → `{ url }`: the preview's private link. |
-| `POST /api/sites/<name>/preview/reset` | deploy key | `{ fromLive? }`: empty the preview, or make it a copy of live's code and KV. |
+| `POST /api/sites/<name>/preview/reset` | deploy key | `{ fromLive? }`: empty the preview, or make it a copy of live's code, KV and SQL database. |
 | `DELETE /api/sites/<name>/preview` | deploy key | Remove the preview. |
 | `POST /api/sites/<name>/promote` | deploy key | `{ message?, git?: { commit, dirty }, dryRun? }` → `{ release, changes, access: { before, after } }`. 409 without a preview, 507 over the release storage cap. |
 | `POST /api/sites/<name>/rollback` | deploy key | `{ to?, dryRun? }` → `{ release, target, changes, access: { before, after } }`. 409 with no earlier release, 404 for an unknown one. |
@@ -607,6 +657,7 @@ Sizes are UTF-8 bytes of keys plus values.
 | `SINGLEPAGE_RELEASE_STORAGE_BYTES` | `209715200` (200 MB) | Max bytes of a site's release archive (`.releases/objects/`); a promote or snapshot past it is a 507. |
 | `SINGLEPAGE_MAX_USER_KV_KEYS` | `100` | Max keys per anonymous user (`user:<id>:*`). |
 | `SINGLEPAGE_MAX_USER_KV_BYTES` | `1048576` (1 MB) | Max bytes per anonymous user. |
+| `SINGLEPAGE_MAX_SITE_SQL_BYTES` | `104857600` (100 MB) | Max size of a site's `ctx.sql` database file (`data/app.sqlite`), indexes and free pages included. |
 
 **Per-client rate limits** (token bucket on the expensive/writable routes)
 

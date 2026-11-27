@@ -571,7 +571,7 @@ pub async fn preview(cmd: PreviewCommand) -> anyhow::Result<()> {
             .check()?;
             if from_live {
                 println!(
-                    "✓ Reset the preview of \"{}\" to a copy of live (code and KV).",
+                    "✓ Reset the preview of \"{}\" to a copy of live (code, KV and SQL).",
                     cfg.site
                 );
             } else {

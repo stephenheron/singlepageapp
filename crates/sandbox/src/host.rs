@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::Instant;
 
 /// A host call that failed. Surfaces in site code as a thrown `Error` with
 /// exactly `message` (e.g. `ctx.kv.set` over quota throws).
@@ -49,6 +50,43 @@ impl fmt::Display for HostError {
 
 impl std::error::Error for HostError {}
 
+/// One SQLite value, as it crosses the `ctx.sql` boundary.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlValue {
+    Null,
+    Integer(i64),
+    Real(f64),
+    Text(String),
+    Blob(Vec<u8>),
+}
+
+/// A statement's parameters: `?` values in order, or `:name` / `@name` /
+/// `$name` values by name (given without the prefix).
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlParams {
+    Positional(Vec<SqlValue>),
+    Named(Vec<(String, SqlValue)>),
+}
+
+/// One statement of a `ctx.sql` call.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SqlStatement {
+    pub sql: String,
+    pub params: SqlParams,
+    /// Only the first row is wanted (`ctx.sql.get`): the host stops there.
+    pub first_row_only: bool,
+}
+
+/// What one statement produced.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SqlOutcome {
+    pub columns: Vec<String>,
+    pub rows: Vec<Vec<SqlValue>>,
+    /// Rows the statement inserted, updated or deleted (0 for anything else).
+    pub changes: u64,
+    pub last_insert_rowid: i64,
+}
+
 /// What the sandbox needs from the server: storage, logs and `.env`.
 pub trait SandboxHost: Send + Sync + 'static {
     /// `sites/<site>`: the root every script and module import must stay inside.
@@ -70,6 +108,17 @@ pub trait SandboxHost: Send + Sync + 'static {
     fn kv_remove(&self, site: &str, key: &str) -> Result<(), HostError>;
     /// Every key, sorted.
     fn kv_keys(&self, site: &str) -> Result<Vec<String>, HostError>;
+    /// `ctx.sql`: run `statements` against the site's own database, in
+    /// one transaction when there are several, stopping at `deadline`.
+    fn sql_run(
+        &self,
+        site: &str,
+        statements: &[SqlStatement],
+        deadline: Instant,
+    ) -> Result<Vec<SqlOutcome>, HostError>;
+    /// `ctx.sql.exec`: run a script of statements without parameters, in one
+    /// transaction, stopping at `deadline`.
+    fn sql_exec(&self, site: &str, script: &str, deadline: Instant) -> Result<(), HostError>;
     /// `appendLog`. Infallible from the sandbox's point of view.
     fn append_log(&self, site: &str, source: &str, level: &str, message: &str);
     /// The parsed `.env` (empty if absent).
@@ -91,10 +140,25 @@ struct MemoryState {
     kv: HashMap<String, BTreeMap<String, (String, String)>>,
     logs: Vec<LogLine>,
     max_keys: Option<usize>,
+    /// Every `sql_run` batch and `sql_exec` script, in order.
+    sql: Vec<SqlCall>,
+}
+
+/// A `ctx.sql` call [`MemoryHost`] received.
+#[derive(Debug, Clone, PartialEq)]
+pub enum SqlCall {
+    Run(Vec<SqlStatement>),
+    Exec(String),
 }
 
 /// An in-memory [`SandboxHost`] for tests: sites live under `root`, KV and logs
 /// in memory, `.env` is read (with a small dotenv parser) from the site dir.
+///
+/// It has no SQL engine: `sql_run` echoes each statement back as one row
+/// whose columns are `sql` and then the parameters (`0`, `1`, ... or their
+/// names), with `changes` 1 and `last_insert_rowid` the statement's index.
+/// A statement whose text starts with `fail:` fails with the rest as the
+/// message. [`MemoryHost::sql_calls`] has what arrived.
 pub struct MemoryHost {
     root: PathBuf,
     state: Mutex<MemoryState>,
@@ -126,6 +190,10 @@ impl MemoryHost {
 
     pub fn logs(&self) -> Vec<LogLine> {
         self.lock().logs.clone()
+    }
+
+    pub fn sql_calls(&self) -> Vec<SqlCall> {
+        self.lock().sql.clone()
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, MemoryState> {
@@ -208,6 +276,54 @@ impl SandboxHost for MemoryHost {
             .get(site)
             .map(|m| m.keys().cloned().collect())
             .unwrap_or_default())
+    }
+
+    fn sql_run(
+        &self,
+        _site: &str,
+        statements: &[SqlStatement],
+        _deadline: Instant,
+    ) -> Result<Vec<SqlOutcome>, HostError> {
+        self.lock().sql.push(SqlCall::Run(statements.to_vec()));
+        statements
+            .iter()
+            .enumerate()
+            .map(|(i, st)| {
+                if let Some(msg) = st.sql.strip_prefix("fail:") {
+                    return Err(HostError::other(msg.trim()));
+                }
+                let mut columns = vec!["sql".to_owned()];
+                let mut row = vec![SqlValue::Text(st.sql.clone())];
+                match &st.params {
+                    SqlParams::Positional(values) => {
+                        for (j, v) in values.iter().enumerate() {
+                            columns.push(j.to_string());
+                            row.push(v.clone());
+                        }
+                    }
+                    SqlParams::Named(pairs) => {
+                        for (name, v) in pairs {
+                            columns.push(name.clone());
+                            row.push(v.clone());
+                        }
+                    }
+                }
+                Ok(SqlOutcome {
+                    columns,
+                    rows: vec![row],
+                    changes: 1,
+                    last_insert_rowid: i64::try_from(i).unwrap_or(i64::MAX),
+                })
+            })
+            .collect()
+    }
+
+    fn sql_exec(&self, _site: &str, script: &str, _deadline: Instant) -> Result<(), HostError> {
+        self.lock().sql.push(SqlCall::Exec(script.to_owned()));
+        match script.strip_prefix("fail:") {
+            Some(msg) => Err(HostError::other(msg.trim())),
+            None => Ok(()),
+        }
     }
 
     fn append_log(&self, site: &str, source: &str, level: &str, message: &str) {

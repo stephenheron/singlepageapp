@@ -1,5 +1,5 @@
 // Server functions (/__fn/*): path mapping, the req object, return shapes,
-// errors, ctx.env / ctx.kv, logging, module imports, reloads, concurrency.
+// errors, ctx.env / ctx.kv (ctx.sql: sql.test.ts), logging, module imports, reloads, concurrency.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { Database } from "bun:sqlite";
 import { createHash } from "node:crypto";
@@ -477,7 +477,7 @@ describe("ctx", () => {
       `export default (req, ctx) => ({ keys: Object.keys(ctx).sort(), fetchSame: ctx.fetch === fetch, consoleSame: ctx.console === console });`,
     );
     expect(await (await call("/ctx/keys")).json()).toEqual({
-      keys: ["console", "env", "fetch", "html", "json", "kv", "text", "user"],
+      keys: ["console", "env", "fetch", "html", "json", "kv", "sql", "text", "user"],
       fetchSame: true,
       consoleSame: true,
     });

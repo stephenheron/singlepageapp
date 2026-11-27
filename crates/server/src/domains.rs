@@ -962,7 +962,7 @@ mod tests {
     fn storage_with_site(dir: &std::path::Path, site: &str) -> Storage {
         std::fs::create_dir_all(dir.join(site)).expect("mkdir");
         let quota = crate::config::KvQuota::UNLIMITED;
-        Storage::new(dir.to_path_buf(), quota, Arc::new(NoEvents))
+        Storage::new(dir.to_path_buf(), quota, u64::MAX, Arc::new(NoEvents))
     }
 
     #[test]

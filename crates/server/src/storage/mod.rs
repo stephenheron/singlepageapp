@@ -1,15 +1,16 @@
-//! Per-site SQLite storage. Each site has two database files under
+//! Per-site SQLite storage. Each site has up to three database files under
 //! `sites/<site>/data/`, split by owner:
 //!
 //! | File | Tables | Module |
 //! | --- | --- | --- |
 //! | `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` | [`site_db`] |
 //! | `kv.sqlite` | `kv`, `usage` (the quota counters) | [`kv_db`] |
+//! | `app.sqlite` | whatever the site creates (`ctx.sql`), opened on first use | [`app_db`] |
 //!
-//! No operation spans the two files: every write is one statement or one
+//! No operation spans two files: every write is one statement or one
 //! transaction inside a single file. Each file has its own connection and
 //! lock, so log appends never wait behind KV writes. `docs/storage.md`
-//! describes the layout, the pragmas and where `app.sqlite` (`ctx.sql`) fits.
+//! describes the layout and the pragmas, `docs/sql.md` `ctx.sql`.
 //!
 //! [`Storage`] is the one entry point for every consumer: the `/__kv` route
 //! ([`crate::kv_route`]), the management API (deploy-key hashes,
@@ -24,6 +25,7 @@
 //! role, or a version this server has no steps for, is refused with
 //! [`StorageError::Schema`] rather than read.
 
+mod app_db;
 mod kv_db;
 mod site_db;
 
@@ -47,6 +49,8 @@ pub use site_db::{DEPLOY_KEY_META, DEPLOYED_AT_META, PREVIEW_DEPLOYED_AT_META};
 pub const DATA_DIR: &str = "data";
 /// The KV database's file name inside [`DATA_DIR`].
 pub const KV_FILE: &str = kv_db::SCHEMA.file;
+/// The site's own database (`ctx.sql`) inside [`DATA_DIR`].
+pub const APP_FILE: &str = app_db::SCHEMA.file;
 
 /// How long a statement waits for a lock held by another connection (an
 /// operator's `sqlite3` shell or backup) before failing with `SQLITE_BUSY`.
@@ -61,6 +65,9 @@ pub enum StorageError {
     InvalidClass(String),
     /// A value that isn't a JSON text.
     NotJson,
+    /// Site SQL failed (`ctx.sql`); the message is what server code sees,
+    /// usually SQLite's own.
+    Sql(String),
     /// The site directory doesn't exist (databases are never created
     /// outside an existing site).
     NoSite,
@@ -80,6 +87,7 @@ impl fmt::Display for StorageError {
             StorageError::Quota(msg) => f.write_str(msg),
             StorageError::InvalidClass(name) => write!(f, "invalid kv class: {name}"),
             StorageError::NotJson => f.write_str("kv value must be JSON"),
+            StorageError::Sql(msg) => f.write_str(msg),
             StorageError::NoSite => f.write_str("site directory does not exist"),
             StorageError::Schema { path, problem } => write!(f, "{}: {problem}", path.display()),
             StorageError::Db(e) => write!(f, "sqlite: {e}"),
@@ -123,6 +131,9 @@ struct Schema {
     also_reads: &'static [i32],
     /// `PRAGMA synchronous` for the connection (see `docs/storage.md`).
     synchronous: &'static str,
+    /// The site owns the schema and `user_version` (`app.sqlite`): a new
+    /// file is only stamped, and `version`, `ddl` and `upgrades` are unused.
+    site_owned: bool,
 }
 
 /// One schema upgrade: the DDL taking a file from version `from` to
@@ -146,6 +157,8 @@ impl Schema {
 struct SiteDbs {
     site: Mutex<Connection>,
     kv: Mutex<Connection>,
+    /// `app.sqlite`, opened the first time the site uses `ctx.sql`.
+    app: Mutex<Option<app_db::AppDb>>,
 }
 
 /// The per-site databases. Cheap to clone (shared handle).
@@ -157,6 +170,8 @@ pub struct Storage {
 struct Inner {
     sites_dir: PathBuf,
     quota: KvQuota,
+    /// The most a site's `app.sqlite` may hold.
+    sql_bytes: u64,
     events: Arc<dyn StorageEvents>,
     /// Open connections, by site key.
     open: Mutex<HashMap<String, Arc<SiteDbs>>>,
@@ -176,11 +191,17 @@ pub fn now_ms() -> i64 {
 }
 
 impl Storage {
-    pub fn new(sites_dir: PathBuf, quota: KvQuota, events: Arc<dyn StorageEvents>) -> Storage {
+    pub fn new(
+        sites_dir: PathBuf,
+        quota: KvQuota,
+        sql_bytes: u64,
+        events: Arc<dyn StorageEvents>,
+    ) -> Storage {
         Storage {
             inner: Arc::new(Inner {
                 sites_dir,
                 quota,
+                sql_bytes,
                 events,
                 open: Mutex::new(HashMap::new()),
             }),
@@ -211,6 +232,7 @@ impl Storage {
         let dbs = Arc::new(SiteDbs {
             site: Mutex::new(open_file(&dir, &site_db::SCHEMA)?),
             kv: Mutex::new(open_file(&dir, &kv_db::SCHEMA)?),
+            app: Mutex::new(None),
         });
         open.insert(site.to_owned(), Arc::clone(&dbs));
         Ok(dbs)
@@ -281,7 +303,7 @@ fn open_file(dir: &Path, schema: &Schema) -> Result<Connection, StorageError> {
     let application_id: i32 = conn.pragma_query_value(None, "application_id", |r| r.get(0))?;
     let version: i32 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
     let objects: i64 = conn.query_row("SELECT COUNT(*) FROM sqlite_schema", [], |r| r.get(0))?;
-    let fresh = application_id == 0 && version == 0 && objects == 0;
+    let fresh = application_id == 0 && (version == 0 || schema.site_owned) && objects == 0;
     let mut upgrades = Vec::new();
     if !fresh {
         let refuse = |problem: String| StorageError::Schema {
@@ -294,7 +316,8 @@ fn open_file(dir: &Path, schema: &Schema) -> Result<Connection, StorageError> {
                 schema.file
             )));
         }
-        if version != schema.version && !schema.also_reads.contains(&version) {
+        if !schema.site_owned && version != schema.version && !schema.also_reads.contains(&version)
+        {
             match schema
                 .upgrade_path(version)
                 .filter(|_| version < schema.version)
@@ -327,7 +350,9 @@ fn open_file(dir: &Path, schema: &Schema) -> Result<Connection, StorageError> {
         let tx = conn.transaction()?;
         tx.execute_batch(schema.ddl)?;
         tx.pragma_update(None, "application_id", schema.application_id)?;
-        tx.pragma_update(None, "user_version", schema.version)?;
+        if !schema.site_owned {
+            tx.pragma_update(None, "user_version", schema.version)?;
+        }
         tx.commit()?;
     }
     for step in upgrades {
@@ -363,6 +388,7 @@ mod tests {
         ],
         also_reads: &[5],
         synchronous: "NORMAL",
+        site_owned: false,
     };
 
     fn seed(dir: &Path, version: i32, sql: &str) -> PathBuf {

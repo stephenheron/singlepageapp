@@ -480,6 +480,8 @@ describe("__host_* functions (bytes in, bytes out)", () => {
       "__host_random",
       "__host_sign",
       "__host_sleep",
+      "__host_sql",
+      "__host_sql_exec",
       "__host_uuid",
       "__host_verify",
     ]);

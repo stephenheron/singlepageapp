@@ -165,10 +165,10 @@ pub enum PreviewCommand {
         #[arg(long)]
         rotate: bool,
     },
-    /// Empty the preview (files and KV), or with --from-live make it a copy
-    /// of live.
+    /// Empty the preview (files, KV and SQL), or with --from-live make it a
+    /// copy of live.
     Reset {
-        /// Copy live's code and KV data into the preview.
+        /// Copy live's code, KV data and SQL database into the preview.
         #[arg(long)]
         from_live: bool,
     },

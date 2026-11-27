@@ -2,13 +2,13 @@
 
 Each site keeps its databases in `sites/<site>/data/`, one SQLite file per
 owner. The code is `crates/server/src/storage/` (`mod.rs` opens files,
-`site_db.rs` and `kv_db.rs` own one file each).
+`site_db.rs`, `kv_db.rs` and `app_db.rs` own one file each).
 
 | File | Tables | Owner | Reached by |
 | --- | --- | --- | --- |
 | `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` (last 1000 lines), `stats` (hourly page-load and function-call counters, 90 days) | Platform | The management API, the domain index, the apex page, log appends, the stats flush |
 | `kv.sqlite` | `kv` (key, value, class, `updated_at`), `usage` (quota counters, one row per pool) | Site, through the platform | `/__kv`, `/__me/kv`, `ctx.kv` |
-| `app.sqlite` (not built yet) | Whatever the site creates | Site | `ctx.sql` |
+| `app.sqlite` | Whatever the site creates; created on the site's first `ctx.sql` call | Site | `ctx.sql` (`docs/sql.md`) |
 
 `data/` is outside every upload path and is never served, so no client can
 reach the files directly.
@@ -25,13 +25,16 @@ and lets each file be synced according to its value.
 
 ## Opening a file
 
-On first use the server opens both files for the site (creating `data/` but
+On first use the server opens `site.sqlite` and `kv.sqlite` for the site (creating `data/` but
 never the site directory, so a request racing a deletion can't resurrect it)
 and keeps one connection per file, each behind its own lock: a burst of log
 lines never waits behind a KV write.
 
 Every file is stamped with an `application_id` naming its role (`SPst` for
-`site.sqlite`, `SPkv` for `kv.sqlite`) and a `user_version`. On open:
+`site.sqlite`, `SPkv` for `kv.sqlite`, `SPap` for `app.sqlite`) and a
+`user_version`. In `app.sqlite` the `user_version` and the schema are the
+site's own: a new file is only stamped, and an existing one is checked only
+for its stamp. On open:
 
 - an empty file (no stamp, no tables) gets the current schema, created and
   stamped in one transaction, so a crash leaves either an empty file or the
@@ -56,6 +59,7 @@ own `site.sqlite`) is upgraded on its first use after a deploy.
 | --- | --- | --- |
 | `site.sqlite` | 2 | 1 → 2 adds `stats` |
 | `kv.sqlite` | 2 | none (a version-1 file is refused) |
+| `app.sqlite` | the site's | none: the site migrates its own tables |
 
 ### Changing a schema
 
@@ -98,11 +102,13 @@ back always has the declared type.
 
 ## Pragmas
 
-| Pragma | `site.sqlite` | `kv.sqlite` | Why |
-| --- | --- | --- | --- |
-| `journal_mode` | `WAL` | `WAL` | Readers (a backup, the operator's `sqlite3` shell) never block the server, and the server never blocks them. Persists in the file. |
-| `synchronous` | `NORMAL`, `FULL` for meta writes | `FULL` | KV is the user's data: every commit is on disk before the write returns. Logs and stats are frequent and expendable: in WAL mode `NORMAL` can lose the last commits on power loss but never corrupts the file. A meta write (rotated key, removed domain) switches the connection to `FULL` for its own commit, so it can't come back after a power loss. |
-| `busy_timeout` | 5 s | 5 s | Another process holding a lock (a backup) delays a statement instead of failing it. |
+| Pragma | `site.sqlite` | `kv.sqlite` | `app.sqlite` | Why |
+| --- | --- | --- | --- | --- |
+| `journal_mode` | `WAL` | `WAL` | `WAL` | Readers (a backup, the operator's `sqlite3` shell) never block the server, and the server never blocks them. Persists in the file. |
+| `synchronous` | `NORMAL`, `FULL` for meta writes | `FULL` | `FULL` | KV and SQL are the user's data: every commit is on disk before the write returns. Logs and stats are frequent and expendable: in WAL mode `NORMAL` can lose the last commits on power loss but never corrupts the file. A meta write (rotated key, removed domain) switches the connection to `FULL` for its own commit, so it can't come back after a power loss. |
+| `busy_timeout` | 5 s | 5 s | 5 s | Another process holding a lock (a backup) delays a statement instead of failing it. |
+| `foreign_keys` | | | `ON` | Site tables' `REFERENCES` are enforced. |
+| `max_page_count` | | | `SINGLEPAGE_MAX_SITE_SQL_BYTES` / page size | The size cap; see `docs/sql.md` for the rest of `app.sqlite`'s guards. |
 
 ## Transactions
 
@@ -116,6 +122,10 @@ transaction inside a single file:
   counters always equal the rows, whatever statement changed them.
 - **KV delete.** One `DELETE ... RETURNING class` (its trigger adjusts
   `usage`).
+- **SQL.** A single `ctx.sql` statement is its own transaction; `batch` and
+  `exec` wrap theirs in one `IMMEDIATE` transaction. Site SQL can't open or
+  end transactions itself, and a failed call is rolled back before the
+  connection is used again (`docs/sql.md`).
 - **Log append.** The insert and the trim to 1000 rows in one transaction.
 - **Stats flush.** Every 10 s (and on shutdown, and before the stats API
   reads), one transaction per site with pending counts: an upsert per
@@ -125,14 +135,16 @@ transaction inside a single file:
   counts, with a line in the server log.
 - **Schema upgrade.** One transaction per step, with its version bump.
 - **Meta write.** One upsert.
-- **Site creation.** Writes `public/index.html`, creates both files, then
-  stores the deploy-key hash. A crash before the hash is stored leaves a site
-  that accepts no deploy key until one is rotated in.
+- **Site creation.** Writes `public/index.html`, creates `site.sqlite` and
+  `kv.sqlite`, then stores the deploy-key hash. A crash before the hash is
+  stored leaves a site that accepts no deploy key until one is rotated in.
 - **Site deletion.** Closes the connections, renames the whole site directory
   to `.deleting-<name>-...` (one atomic step), then removes it. A crash during
   the removal leaves a leftover that is not a site (site listings only see
   slug-shaped directories) instead of a site with one database gone; the next
   start removes it.
+- **Preview reset from live.** `VACUUM INTO` copies live's `kv.sqlite` and,
+  if the site has one, `app.sqlite` into the new preview's `data/`.
 
 ## Quotas and disk use
 
@@ -150,7 +162,9 @@ and the WAL. `logs` is bounded by row count (1000), not bytes; `stats` by
 names, hours and retention (at most about 2.2 M rows, ~100 MB, for a site
 with 500 pages and 500 functions all hit every hour; around 1 MB for a
 ten-page site). Neither file
-has a hard size cap; `app.sqlite` will (below).
+has a hard size cap. `app.sqlite` has one, counting real file pages
+(`SINGLEPAGE_MAX_SITE_SQL_BYTES`, default 100 MiB, enforced with
+`max_page_count`).
 
 ## Backups
 
@@ -160,24 +174,8 @@ WAL database can miss recent commits or be torn):
 ```bash
 sqlite3 sites/<site>/data/kv.sqlite ".backup /backup/<site>-kv.sqlite"
 sqlite3 sites/<site>/data/site.sqlite ".backup /backup/<site>-site.sqlite"
+sqlite3 sites/<site>/data/app.sqlite ".backup /backup/<site>-app.sqlite"   # if the site uses ctx.sql
 ```
 
 or `VACUUM INTO '<path>'`. A copy of the whole `sites/` volume taken while the
 server is stopped is also consistent.
-
-## Adding `app.sqlite` (`ctx.sql`)
-
-The layout already has its place: `data/app.sqlite`, a third connection in
-the site's entry, opened by the same code. What differs:
-
-- The site owns the schema, so the file gets no DDL; it is stamped with its
-  own `application_id` (for example `SPap`) and refused without it, so a
-  misplaced platform file is never handed to site code. `user_version` is
-  left to the site for its own migrations.
-- `synchronous = FULL` (user data), `max_page_count` as the size cap, and a
-  per-query time limit tied to the call deadline.
-- Site SQL runs behind an authorizer that blocks `ATTACH`, extension
-  loading and `PRAGMA` writes (including `application_id`), so it can't open
-  the other two files or restamp its own.
-- Site deletion already removes it with the directory; `close_site` closes
-  it with the others.

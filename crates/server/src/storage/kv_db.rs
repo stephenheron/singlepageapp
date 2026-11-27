@@ -34,6 +34,7 @@ pub(super) const SCHEMA: Schema = Schema {
     upgrades: &[],
     also_reads: &[],
     synchronous: "FULL",
+    site_owned: false,
     ddl: "CREATE TABLE kv (
               key TEXT PRIMARY KEY,
               value TEXT NOT NULL,

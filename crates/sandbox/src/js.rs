@@ -47,6 +47,51 @@ globalThis.__ctx = (() => {
     remove(key) { __host_kv_remove(String(key)); },
     keys() { return __host_kv_keys(); },
   };
+  // ctx.sql: the site's own SQLite database. Parameters are given as values
+  // after the SQL (`?`), as one array of them, or as one plain object
+  // (`:name`, `@name`, `$name`). Rows are objects keyed by column name.
+  const isPlain = (x) => {
+    if (x === null || typeof x !== "object") return false;
+    const p = Object.getPrototypeOf(x);
+    return p === Object.prototype || p === null;
+  };
+  const sqlParams = (args) => {
+    if (args.length === 1 && (Array.isArray(args[0]) || isPlain(args[0]))) return args[0];
+    return args;
+  };
+  const sqlText = (sql) => {
+    if (typeof sql !== "string") throw new TypeError("ctx.sql: the SQL must be a string");
+    return sql;
+  };
+  const toRows = (r) => r.rows.map((row) => {
+    const o = {};
+    for (let i = 0; i < r.columns.length; i++) {
+      Object.defineProperty(o, r.columns[i], {
+        value: row[i], writable: true, enumerable: true, configurable: true,
+      });
+    }
+    return o;
+  });
+  const summary = (r) => ({ changes: r.changes, lastInsertRowid: r.lastInsertRowid });
+  const one = (sql, args, first) =>
+    __host_sql([{ sql: sqlText(sql), params: sqlParams(args), first }])[0];
+  const sql = {
+    all(sql, ...params) { return toRows(one(sql, params, false)); },
+    get(sql, ...params) { const rows = toRows(one(sql, params, true)); return rows.length ? rows[0] : null; },
+    run(sql, ...params) { return summary(one(sql, params, false)); },
+    exec(script) { __host_sql_exec(sqlText(script)); },
+    batch(statements) {
+      if (!Array.isArray(statements)) {
+        throw new TypeError("ctx.sql.batch takes an array of statements: [sql, ...params] or a string");
+      }
+      const list = statements.map((s) => {
+        if (typeof s === "string") return { sql: s, params: null, first: false };
+        if (!Array.isArray(s)) throw new TypeError("ctx.sql.batch: each statement is [sql, ...params] or a string");
+        return { sql: sqlText(s[0]), params: sqlParams(s.slice(1)), first: false };
+      });
+      return __host_sql(list).map((r) => ({ rows: toRows(r), ...summary(r) }));
+    },
+  };
   // Response helpers: a { status?, headers, body } descriptor. The given
   // content-type wins over the helper's (names are case-insensitive).
   const reply = (ct, encode) => (body, init) => {
@@ -73,7 +118,7 @@ globalThis.__ctx = (() => {
     };
   };
   return {
-    kv, console, user: null, env: {},
+    kv, sql, console, user: null, env: {},
     // The global fetch (runtime/fetch.js, SSRF-guarded on the host), read
     // when used so a context that never fetches doesn't compile it.
     get fetch() { return globalThis.fetch; },

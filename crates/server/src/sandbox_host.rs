@@ -7,8 +7,9 @@
 //! so the blocking SQLite calls need no `spawn_blocking`.
 
 use std::path::PathBuf;
+use std::time::Instant;
 
-use singlepage_sandbox::{HostError, SandboxHost};
+use singlepage_sandbox::{HostError, SandboxHost, SqlOutcome, SqlStatement};
 
 use crate::env::EnvCache;
 use crate::sites;
@@ -76,6 +77,23 @@ impl SandboxHost for ServerHost {
         self.storage.kv_keys(site).map_err(host_error)
     }
 
+    fn sql_run(
+        &self,
+        site: &str,
+        statements: &[SqlStatement],
+        deadline: Instant,
+    ) -> Result<Vec<SqlOutcome>, HostError> {
+        self.storage
+            .sql_run(site, statements, deadline)
+            .map_err(host_error)
+    }
+
+    fn sql_exec(&self, site: &str, script: &str, deadline: Instant) -> Result<(), HostError> {
+        self.storage
+            .sql_exec(site, script, deadline)
+            .map_err(host_error)
+    }
+
     fn append_log(&self, site: &str, source: &str, level: &str, message: &str) {
         // `appendLog` from the sandbox never throws into user code; a site
         // deleted mid-run just loses the line.
@@ -125,7 +143,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join("s")).expect("site dir");
         let events = Arc::new(Recorder::default());
-        let storage = Storage::new(dir.path().to_path_buf(), quota, events.clone());
+        let storage = Storage::new(dir.path().to_path_buf(), quota, u64::MAX, events.clone());
         let env = EnvCache::new(dir.path().to_path_buf());
         let h = ServerHost::new(dir.path().to_path_buf(), storage, env);
         (dir, h, events)

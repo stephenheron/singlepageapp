@@ -48,7 +48,10 @@ impl Recorder {
 
 fn storage(dir: &Path, quota: KvQuota) -> (Storage, Arc<Recorder>) {
     let rec = Arc::new(Recorder::default());
-    (Storage::new(dir.to_owned(), quota, rec.clone()), rec)
+    (
+        Storage::new(dir.to_owned(), quota, u64::MAX, rec.clone()),
+        rec,
+    )
 }
 
 fn site(dir: &Path, name: &str) -> PathBuf {

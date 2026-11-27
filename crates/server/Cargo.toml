@@ -30,7 +30,7 @@ url = "2.5.9"
 jiff = { version = "1.0.3", default-features = false, features = ["std"] }
 # Per-site SQLite databases (`data/site.sqlite`, `data/kv.sqlite`), compiled in so the
 # image doesn't depend on the system library's version or build options.
-rusqlite = { version = "0.43.0", features = ["bundled"] }
+rusqlite = { version = "0.43.0", features = ["bundled", "hooks", "limits"] }
 # API bodies and responses (derive(Serialize) structs, fields in a fixed order).
 serde = { version = "1.0.229", features = ["derive"] }
 # raw_value: a function's JSON result is passed through without re-serialising.

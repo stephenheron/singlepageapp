@@ -35,7 +35,7 @@ use crate::engine::{
     Limits, OpId, Session, Settlement,
 };
 use crate::fetch::Fetcher;
-use crate::host::SandboxHost;
+use crate::host::{SandboxHost, SqlOutcome, SqlStatement};
 use crate::js;
 use crate::paths;
 
@@ -281,6 +281,7 @@ impl Worker<'_> {
     fn drain(&mut self) -> bool {
         let limit = self.host.run_deadline.get() + self.spec.cfg.late_job_grace;
         self.interrupt.set_limit(limit);
+        self.host.code_limit.set(limit);
         loop {
             self.session.run_jobs();
             if self.interrupt.fired() {
@@ -373,6 +374,9 @@ struct WorkerHost {
     /// Log lines this call has written ([`MAX_LOG_LINES_PER_CALL`]).
     logged: Cell<usize>,
     run_deadline: Cell<Instant>,
+    /// When site code is stopped: the call's deadline, then (for detached
+    /// work after the reply) the drain's limit. SQL statements stop there too.
+    code_limit: Cell<Instant>,
     next_op: Cell<OpId>,
     pending: RefCell<Pending>,
     deps: Deps,
@@ -391,6 +395,7 @@ impl WorkerHost {
             source: RefCell::new(String::new()),
             logged: Cell::new(0),
             run_deadline: Cell::new(Instant::now()),
+            code_limit: Cell::new(Instant::now()),
             next_op: Cell::new(1),
             pending: RefCell::new(Pending::default()),
             deps: Deps::default(),
@@ -400,6 +405,7 @@ impl WorkerHost {
 
     fn begin_call(&self, deadline: Instant, source: &str, rt: Option<Handle>) {
         self.run_deadline.set(deadline);
+        self.code_limit.set(deadline);
         *self.source.borrow_mut() = source.to_owned();
         self.logged.set(0);
         if rt.is_some() {
@@ -501,6 +507,18 @@ impl HostCalls for WorkerHost {
 
     fn kv_keys(&self) -> Result<Vec<String>, String> {
         self.host.kv_keys(&self.site).map_err(|e| e.message)
+    }
+
+    fn sql_run(&self, statements: &[SqlStatement]) -> Result<Vec<SqlOutcome>, String> {
+        self.host
+            .sql_run(&self.site, statements, self.code_limit.get())
+            .map_err(|e| e.message)
+    }
+
+    fn sql_exec(&self, script: &str) -> Result<(), String> {
+        self.host
+            .sql_exec(&self.site, script, self.code_limit.get())
+            .map_err(|e| e.message)
     }
 
     fn log(&self, level: &str, message: &str) {

@@ -427,7 +427,7 @@ async fn the_global_object_is_as_documented() {
 
 /// The host functions site code can see (the text natives are deleted by the
 /// runtime). The runtime, the prelude and the node:crypto shim call them.
-const HOST_FUNCTIONS: [&str; 17] = [
+const HOST_FUNCTIONS: [&str; 19] = [
     "__host_clear_sleep",
     "__host_digest",
     "__host_fetch",
@@ -443,6 +443,8 @@ const HOST_FUNCTIONS: [&str; 17] = [
     "__host_random",
     "__host_sign",
     "__host_sleep",
+    "__host_sql",
+    "__host_sql_exec",
     "__host_uuid",
     "__host_verify",
 ];

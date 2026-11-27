@@ -339,7 +339,7 @@ async fn ctx_exposes_the_documented_keys() {
     env.write("server/keys.js", "export default (req, ctx) => ({ keys: Object.keys(ctx).sort(), fetchSame: ctx.fetch === fetch, consoleSame: ctx.console === console });");
     assert_eq!(
         env.ok("server/keys.js", json!({})).await,
-        json!({ "keys": ["console", "env", "fetch", "html", "json", "kv", "text", "user"], "fetchSame": true, "consoleSame": true })
+        json!({ "keys": ["console", "env", "fetch", "html", "json", "kv", "sql", "text", "user"], "fetchSame": true, "consoleSame": true })
     );
 }
 
@@ -450,6 +450,137 @@ async fn ctx_kv_errors_surface_as_thrown_errors() {
     assert_eq!(
         env.err("server/quota-uncaught.js").await,
         err("site key limit exceeded (1 keys)")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_sql_marshals_parameters_and_rows() {
+    use singlepage_sandbox::{SqlCall, SqlParams, SqlStatement, SqlValue};
+    let env = Env::new();
+    // MemoryHost echoes each statement as one row: `sql`, then its parameters.
+    let v = env
+        .js(
+            "",
+            r#"
+        const bytes = ctx.sql.get("b", new Uint8Array([1, 2, 255]));
+        return {
+          spread: ctx.sql.all("a", 1, 2.5, "s", null, undefined, true, 2 ** 52, 12n),
+          list: ctx.sql.get("l", [7, 8]),
+          named: ctx.sql.get("n", { id: 3, __proto__x: "p" }),
+          bytes: [bytes.sql, Array.from(bytes["0"]), bytes["0"] instanceof Uint8Array],
+          big: typeof ctx.sql.get("g", 2n ** 62n)["0"],
+          run: ctx.sql.run("r"),
+          batch: ctx.sql.batch(["x", ["y", 1], ["z", { a: 2 }]]),
+          exec: ctx.sql.exec("CREATE TABLE t (x)"),
+        };"#,
+        )
+        .await;
+    assert_eq!(
+        v,
+        json!({
+          "spread": [{ "sql": "a", "0": 1, "1": 2.5, "2": "s", "3": null, "4": null, "5": 1, "6": 4_503_599_627_370_496u64, "7": 12 }],
+          "list": { "sql": "l", "0": 7, "1": 8 },
+          "named": { "sql": "n", "id": 3, "__proto__x": "p" },
+          "bytes": ["b", [1, 2, 255], true],
+          "big": "bigint",
+          "run": { "changes": 1, "lastInsertRowid": 0 },
+          "batch": [
+            { "rows": [{ "sql": "x" }], "changes": 1, "lastInsertRowid": 0 },
+            { "rows": [{ "sql": "y", "0": 1 }], "changes": 1, "lastInsertRowid": 1 },
+            { "rows": [{ "sql": "z", "a": 2 }], "changes": 1, "lastInsertRowid": 2 }
+          ]
+        })
+    );
+    let calls = env.host.sql_calls();
+    let st = |sql: &str, params: SqlParams, first| {
+        SqlCall::Run(vec![SqlStatement {
+            sql: sql.to_owned(),
+            params,
+            first_row_only: first,
+        }])
+    };
+    assert_eq!(
+        calls[1],
+        st(
+            "a",
+            SqlParams::Positional(vec![
+                SqlValue::Integer(1),
+                SqlValue::Real(2.5),
+                SqlValue::Text("s".into()),
+                SqlValue::Null,
+                SqlValue::Null,
+                SqlValue::Integer(1),
+                SqlValue::Integer(1 << 52),
+                SqlValue::Integer(12),
+            ]),
+            false
+        )
+    );
+    assert_eq!(
+        calls[0],
+        st(
+            "b",
+            SqlParams::Positional(vec![SqlValue::Blob(vec![1, 2, 255])]),
+            true
+        )
+    );
+    assert_eq!(
+        calls[3],
+        st(
+            "n",
+            SqlParams::Named(vec![
+                ("id".into(), SqlValue::Integer(3)),
+                ("__proto__x".into(), SqlValue::Text("p".into()))
+            ]),
+            true
+        )
+    );
+    assert_eq!(
+        calls.last(),
+        Some(&SqlCall::Exec("CREATE TABLE t (x)".into()))
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_sql_rejects_values_it_cannot_store_and_throws_host_errors() {
+    let env = Env::new();
+    let v = env
+        .js(
+            "",
+            r#"
+        const out = [];
+        for (const f of [
+          () => ctx.sql.all("a", { nested: { x: 1 } }),
+          () => ctx.sql.all("a", new Date(0)),
+          () => ctx.sql.all("a", [[1]]),
+          () => ctx.sql.all("a", 2n ** 64n),
+          () => ctx.sql.all("a", new ArrayBuffer(2)),
+          () => ctx.sql.all(42),
+          () => ctx.sql.batch("SELECT 1"),
+          () => ctx.sql.batch([{ sql: "x" }]),
+          () => ctx.sql.run("fail: no such table: t"),
+          () => ctx.sql.exec("fail: near \"x\": syntax error"),
+        ]) {
+          try { f(); out.push("ok"); } catch (e) { out.push(e.constructor.name + ": " + e.message); }
+        }
+        return out;"#,
+        )
+        .await;
+    let kinds = "must be null, a boolean, a number, a BigInt, a string or a Uint8Array (JSON.stringify objects)";
+    assert_eq!(
+        v,
+        json!([
+            format!("TypeError: sql parameter nested {kinds}"),
+            format!("TypeError: sql parameter 1 {kinds}"),
+            format!("TypeError: sql parameter 1 {kinds}"),
+            "RangeError: sql parameter 1: BigInt out of the 64-bit range",
+            format!("TypeError: sql parameter 1 {kinds}"),
+            "TypeError: ctx.sql: the SQL must be a string",
+            "TypeError: ctx.sql.batch takes an array of statements: [sql, ...params] or a string",
+            "TypeError: ctx.sql.batch: each statement is [sql, ...params] or a string",
+            "Error: no such table: t",
+            "Error: near \"x\": syntax error"
+        ])
     );
 }
 

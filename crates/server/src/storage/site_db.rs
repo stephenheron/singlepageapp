@@ -39,6 +39,7 @@ pub(super) const SCHEMA: Schema = Schema {
     }],
     also_reads: &[],
     synchronous: "NORMAL",
+    site_owned: false,
     ddl: "CREATE TABLE meta (
               key TEXT PRIMARY KEY,
               value TEXT NOT NULL

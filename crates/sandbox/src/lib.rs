@@ -31,7 +31,10 @@ mod worker;
 use std::time::Duration;
 
 pub use config::{DnsResolver, SandboxConfig, SystemDns};
-pub use host::{HostError, HostErrorKind, LogLine, MemoryHost, SandboxHost};
+pub use host::{
+    HostError, HostErrorKind, LogLine, MemoryHost, SandboxHost, SqlCall, SqlOutcome, SqlParams,
+    SqlStatement, SqlValue,
+};
 pub use paths::{FnPathError, fn_relpath};
 pub use pool::{PoolSnapshot, Sandbox, SandboxStats};
 

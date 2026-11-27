@@ -33,9 +33,9 @@ directory until it is back); delete the files themselves to remove them.
 - `singlepage watch` syncs to the preview, `preview--{{SITE}}` on the same
   host, and prints its link. The link carries an access token: only people
   with it can open the preview. `singlepage preview url` prints it again.
-- The preview has its **own KV data and logs**, so trying things there never
-  touches live data. `singlepage preview reset --from-live` makes it a fresh
-  copy of live (code and KV).
+- The preview has its **own KV data, SQL database and logs**, so trying
+  things there never touches live data. `singlepage preview reset --from-live`
+  makes it a fresh copy of live (code, KV and SQL).
 - `singlepage promote` puts the preview's code live as a numbered release.
   **Ask the user before promoting**: it changes the public site. It shows the
   file changes and asks for confirmation (`-y` skips that, `-m` adds a note).
@@ -182,6 +182,7 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
 - `ctx`:
   - `ctx.kv` — the same store with full access, including `private` keys and
     `set(key, value, { class })`.
+  - `ctx.sql` — the site's own SQLite database (see "SQL database" below).
   - `ctx.json(data, init?)`, `ctx.text(body, init?)`, `ctx.html(body, init?)` —
     response helpers.
   - `ctx.fetch(url, init?)` — outbound HTTP; the same standard `fetch` as the
@@ -251,10 +252,58 @@ yourself and pass it to `createLocalJWKSet`).
 **Not available:** the filesystem (`fs`), processes, raw sockets
 (`net`/`http`), streams (`Response.body` is null), `Blob`/`File`,
 ciphers, key generation for RSA/EC, PS256 (RSA-PSS), EdDSA and ES512. Importing `fs`, `child_process`,
-`http` and the like fails the build with a reason — store data with `ctx.kv`,
+`http` and the like fails the build with a reason — store data with `ctx.kv`
+or `ctx.sql`,
 call out with `fetch`. If a build fails, `watch` prints the error and the last
 working version stays live. Timers stop at the call's deadline (60 s for
 requests, 30 s for cron).
+
+## SQL database — `ctx.sql`
+
+Server functions and cron jobs share a SQLite database that belongs to the
+site. Browsers can't reach it and its changes aren't broadcast, so use KV for
+what pages read or subscribe to directly, and SQL for records you query.
+
+```js
+// server/notes.js
+export default (req, ctx) => {
+  ctx.sql.exec(`CREATE TABLE IF NOT EXISTS notes (
+    id INTEGER PRIMARY KEY, body TEXT NOT NULL, at INTEGER NOT NULL)`);
+  if (req.method === "POST") {
+    ctx.sql.run("INSERT INTO notes (body, at) VALUES (?, ?)", req.body, Date.now());
+  }
+  return ctx.sql.all("SELECT id, body, at FROM notes ORDER BY at DESC LIMIT ?", 50);
+};
+```
+
+- `ctx.sql.all(sql, ...params)` → array of row objects; `ctx.sql.get(...)` →
+  the first row or `null`; `ctx.sql.run(...)` → `{ changes, lastInsertRowid }`.
+- Parameters: values after the SQL for `?`, one array, or one object for
+  `:name` (`ctx.sql.get("SELECT * FROM t WHERE id = :id", { id })`). Always
+  pass values as parameters; never build SQL from request data.
+- Values: `null`, booleans (stored as 0/1), numbers, BigInts, strings and
+  `Uint8Array`s. `JSON.stringify` objects and store them as TEXT. Integers too
+  big for a JS number come back as BigInts.
+- Synchronous (no `await`), one statement per call. For several statements in
+  one transaction use `ctx.sql.batch([[sql, ...params], ...])` (all or
+  nothing; returns `[{ rows, changes, lastInsertRowid }]`) or
+  `ctx.sql.exec(script)` (no parameters). `BEGIN`/`COMMIT` are refused.
+- The schema is yours. Create tables with `IF NOT EXISTS`, and migrate with
+  `PRAGMA user_version`:
+  ```js
+  const v = ctx.sql.get("PRAGMA user_version").user_version;
+  if (v < 1) ctx.sql.exec("ALTER TABLE notes ADD COLUMN tag TEXT; PRAGMA user_version = 1;");
+  ```
+  Migrations aren't promoted like code: the preview and live each run them
+  on their own database the first time the new code runs there.
+- Not allowed: `ATTACH`, `VACUUM`, temporary tables, extensions, and pragmas
+  other than read-only ones such as `table_info`. Foreign keys are enforced.
+  FTS5 full-text tables work.
+- Limits: the database file is capped at about 100 MB (an insert past it
+  throws `site sql storage limit exceeded`), a call returns at most 8 MiB of
+  rows (use `LIMIT`), and a statement stops at the call's deadline. Errors are
+  thrown as `Error`s with SQLite's message, e.g. `UNIQUE constraint failed:
+  users.email`; catch them to answer with a 4xx.
 
 ## Secrets — `.env`
 
@@ -313,7 +362,7 @@ Same handler and `ctx` shape, run on a schedule. Declare the schedule in
 }
 ```
 
-This runs `cron/cleanup.js` at the top of every hour. Use `ctx.kv` for state and
+This runs `cron/cleanup.js` at the top of every hour. Use `ctx.kv` or `ctx.sql` for state and
 `ctx.console` for logs. There's no caller, so `ctx.user` is `null` in cron jobs;
 the handler's first argument is `{ job, scheduledAt }`.
 
@@ -374,6 +423,9 @@ Functions                 calls  errors       avg
   `readonly` key; pages `kv.on` / `kv.subscribe` to it.
 - **User-editable state:** the page writes a `readwrite` key directly with
   `kv.set`.
+- **Records to list, search, sort or count (posts, orders, scores):** rows in
+  `ctx.sql`, read and written by server functions; the page calls `fn.get` /
+  `fn.post`. Write a `readonly` KV key as well if pages should update live.
 - **Per-visitor data (cart, drafts, preferences, progress):** the page uses
   `user.kv` — private and scoped to that visitor, no login required.
 - **Enforced per-visitor rules (one vote, quotas, "my submissions"):** a server

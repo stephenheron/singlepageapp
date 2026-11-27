@@ -85,6 +85,9 @@ pub struct Config {
     /// `SINGLEPAGE_MAX_BODY_BYTES`: host-memory backstop for every request body.
     pub max_body_bytes: u64,
     pub kv_quota: KvQuota,
+    /// `SINGLEPAGE_MAX_SITE_SQL_BYTES` (default 100 MiB): the most a site's
+    /// `ctx.sql` database (`data/app.sqlite`) may hold.
+    pub sql_bytes: u64,
     /// `SINGLEPAGE_RELEASE_STORAGE_BYTES` (default 200 MiB): the most a site's
     /// release archive (`.releases/objects/`) may hold.
     pub release_storage_bytes: u64,
@@ -239,6 +242,7 @@ impl Config {
             user_keys: env.count("SINGLEPAGE_MAX_USER_KV_KEYS", 100)?,
             user_bytes: env.count("SINGLEPAGE_MAX_USER_KV_BYTES", 1024 * 1024)?,
         };
+        let sql_bytes = env.count("SINGLEPAGE_MAX_SITE_SQL_BYTES", 100 * 1024 * 1024)?;
         let release_storage_bytes =
             env.count("SINGLEPAGE_RELEASE_STORAGE_BYTES", 200 * 1024 * 1024)?;
         let rate_limits = RateLimits {
@@ -327,6 +331,7 @@ impl Config {
             sites_dir,
             max_body_bytes,
             kv_quota,
+            sql_bytes,
             release_storage_bytes,
             rate_limits,
             auth_secret,
@@ -442,6 +447,7 @@ mod tests {
                 user_bytes: 1048576,
             }
         );
+        assert_eq!(c.sql_bytes, 104857600);
         assert_eq!(
             c.rate_limits.r#fn,
             RateLimit {
@@ -495,6 +501,7 @@ mod tests {
             ("SINGLEPAGE_MAX_USER_POOL_KV_ROWS", "12"),
             ("SINGLEPAGE_MAX_USER_KV_KEYS", "3"),
             ("SINGLEPAGE_MAX_USER_KV_BYTES", "13"),
+            ("SINGLEPAGE_MAX_SITE_SQL_BYTES", "4096"),
             ("SINGLEPAGE_RL_FN_RPS", "0.5"),
             ("SINGLEPAGE_RL_FN_BURST", "1"),
         ])
@@ -514,6 +521,7 @@ mod tests {
                 user_bytes: 13,
             }
         );
+        assert_eq!(c.sql_bytes, 4096);
         assert_eq!(c.rate_limits.r#fn, RateLimit { rps: 0.5, burst: 1 });
     }
 

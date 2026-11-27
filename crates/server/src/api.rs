@@ -1204,6 +1204,8 @@ async fn preview_route(
                             let data = staging.join(storage::DATA_DIR);
                             std::fs::create_dir(&data)?;
                             st.storage().copy_kv_to(&n, &data.join(storage::KV_FILE))?;
+                            st.storage()
+                                .copy_app_to(&n, &data.join(storage::APP_FILE))?;
                         }
                         std::fs::rename(&staging, st.site_dir(&key))?;
                         Ok::<(), StorageError>(())
