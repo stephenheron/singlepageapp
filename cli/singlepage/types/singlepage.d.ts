@@ -120,3 +120,12 @@ declare module "singlepage" {
   /** A cron job (`cron/<name>`). `ctx.user` is `null`. */
   export type CronHandler = (event: CronEvent, ctx: Ctx) => unknown;
 }
+
+/**
+ * A `.wasm` file imported by server or cron code: its bytes, for
+ * `WebAssembly.instantiate` or a package's init function.
+ */
+declare module "*.wasm" {
+  const bytes: Uint8Array;
+  export default bytes;
+}

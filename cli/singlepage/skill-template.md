@@ -384,6 +384,51 @@ call out with `fetch`. If a build fails, `watch` prints the error and the last
 working version stays live. Timers stop at the call's deadline (60 s for
 requests, 30 s for cron).
 
+#### WebAssembly
+
+Server code can run WebAssembly, so npm packages that ship a `.wasm` file
+work: importing one gives its bytes (a `Uint8Array`), which you pass to the
+package's init function or to `WebAssembly.instantiate`.
+
+```ts
+// server/thumb.ts
+import init, { PhotonImage, resize, SamplingFilter } from "@silvia-odwyer/photon";
+import wasm from "@silvia-odwyer/photon/photon_rs_bg.wasm"; // the bytes
+
+let ready: Promise<unknown> | undefined;
+export default async (req, ctx) => {
+  await (ready ??= init(wasm)); // once per context, not per request
+  // ...
+};
+```
+
+- **Reach for it when the work is heavy.** Plain JavaScript is slow here, so
+  for hashing passwords (`hash-wasm`'s argon2 or bcrypt), decoding, resizing
+  and encoding images (`@silvia-odwyer/photon`, `@jsquash/*`), rendering SVG
+  to PNG (`@resvg/resvg-wasm`, with `satori` for og:images), compression or
+  parsing, a wasm package is several times faster than a pure-JS one. A
+  password hash that takes seconds in JavaScript takes a fraction of a
+  second in wasm.
+- **Initialise once**, at module level, as above: the first call in a fresh
+  context pays to load the module, later calls don't.
+- **Free what the package tells you to free** (`.free()` on wasm-bindgen
+  objects) or the memory grows with every call.
+- **Decode binary data with `Uint8Array.fromBase64(text)`**, not
+  `Uint8Array.from(atob(text), ...)`, which can use up the 64 MB JS heap on a
+  file of a megabyte.
+- **Limits:** 128 MiB of wasm memory per context; the call's deadline applies
+  to wasm too. No threads, SIMD, 64-bit memories or wasm exceptions, so a
+  package built for those fails with a `WebAssembly.CompileError`: pick its
+  plain build. Very large runtimes (Pyodide, ffmpeg, DuckDB) won't fit.
+- A `.wasm` file is inlined into the bundle as base64, so a big one makes a
+  big upload.
+
+`Intl.Segmenter` is available (graphemes, words and sentences; the same rules
+for every locale, and Chinese, Japanese and Thai text is not split into
+dictionary words). Nothing else on `Intl` is, so `Intl.DateTimeFormat` and
+`Intl.NumberFormat` throw: format dates and numbers in your own code or with
+a package that doesn't need `Intl`.
+
 ## SQL database — `ctx.sql`
 
 Server functions and cron jobs share a SQLite database that belongs to the
