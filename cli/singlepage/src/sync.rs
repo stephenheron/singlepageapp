@@ -241,6 +241,26 @@ struct MigrateState {
     wanted: bool,
 }
 
+/// Whether the server has exactly the local migration files (`local`;
+/// `None`: the directory can't be read, so nothing there is synced and the
+/// server's files stand): each uploaded as it is now, and none it still has
+/// that was deleted here.
+fn migrations_synced(
+    local: &Option<HashMap<String, Sig>>,
+    snapshot: &HashMap<String, Sig>,
+) -> bool {
+    let Some(local) = local else {
+        return true;
+    };
+    local
+        .iter()
+        .all(|(rel, sig)| snapshot.get(rel) == Some(sig))
+        && snapshot
+            .keys()
+            .filter(|rel| is_migration(rel))
+            .all(|rel| local.contains_key(rel))
+}
+
 fn is_migration(rel: &str) -> bool {
     rel.strip_prefix(MIGRATIONS_DIR)
         .is_some_and(|r| r.starts_with('/'))
@@ -482,17 +502,25 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
                 };
             }
         }
+        // Read before taking the lock (it is file-system work).
+        let local = is_migration(&rel).then(|| self.local_migrations());
         let run_migrations = {
             let mut f = lock(&self.files);
             f.running.remove(&rel);
             // The last migration transfer in flight starts a run, so the
-            // server sees every file of a burst before it runs them.
-            let wanted = is_migration(&rel)
-                && !f
-                    .running
+            // server sees every file of a burst before it runs them. And
+            // only once every local migration is on the server as it is
+            // here: after a failed upload the server would otherwise run
+            // the later files without the earlier one, which it then
+            // refuses as out of order. The failed file's retry, when it
+            // succeeds, starts the run instead.
+            let wanted = local.is_some_and(|local| {
+                !f.running
                     .iter()
                     .chain(f.dirty.iter())
-                    .any(|r| is_migration(r));
+                    .any(|r| is_migration(r))
+                    && migrations_synced(&local, &f.snapshot)
+            });
             if wanted {
                 lock(&self.migrate).wanted = true;
             }
@@ -502,6 +530,22 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
             self.run_migrations().await;
         }
         self.progress.notify_waiters();
+    }
+
+    /// The local migration files with their signatures, or `None` when
+    /// `migrations/` can't be read (then nothing under it is synced either,
+    /// so the server's files are the ones it has).
+    fn local_migrations(&self) -> Option<HashMap<String, Sig>> {
+        let files = scan_dir(&self.project, MIGRATIONS_DIR).ok()?;
+        Some(
+            files
+                .into_iter()
+                .filter_map(|rel| {
+                    let m = std::fs::metadata(self.project.join(&rel)).ok()?;
+                    Some((rel, sig_of(&m)))
+                })
+                .collect(),
+        )
     }
 
     /// Ask the server to run pending migrations, until no run is wanted. If

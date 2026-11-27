@@ -52,6 +52,8 @@ struct FakeUp {
     failing: Arc<Mutex<HashSet<String>>>,
     in_flight: Arc<AtomicUsize>,
     max_in_flight: Arc<AtomicUsize>,
+    /// Migration files the fake server has (uploaded and not deleted).
+    has: Arc<Mutex<HashSet<String>>>,
     /// Migration files the fake server has run.
     ran: Arc<Mutex<HashSet<String>>>,
     /// The next migration runs fail with this, until cleared.
@@ -73,6 +75,12 @@ impl FakeUp {
         if lock(&self.fail_once).remove(rel) || lock(&self.failing).contains(rel) {
             return Err("500".into());
         }
+        if let Some(name) = rel.strip_prefix("migrations/") {
+            match &call {
+                Call::Put(..) => lock(&self.has).insert(name.to_owned()),
+                _ => lock(&self.has).remove(name),
+            };
+        }
         lock(&self.calls).push(call);
         Ok(())
     }
@@ -92,20 +100,10 @@ impl Uploader for FakeUp {
         if let Some(e) = lock(&self.migrate_error).clone() {
             return Err(e);
         }
-        let uploaded: Vec<String> = lock(&self.calls)
-            .iter()
-            .filter_map(|c| match c {
-                Call::Put(rel, _) => rel.strip_prefix("migrations/").map(str::to_owned),
-                _ => None,
-            })
-            .collect();
+        let has: Vec<String> = lock(&self.has).iter().cloned().collect();
         let mut ran = lock(&self.ran);
-        let mut now: Vec<String> = uploaded
-            .into_iter()
-            .filter(|n| ran.insert(n.clone()))
-            .collect();
+        let mut now: Vec<String> = has.into_iter().filter(|n| ran.insert(n.clone())).collect();
         now.sort();
-        now.dedup();
         lock(&self.calls).push(Call::Migrate(now.clone()));
         Ok(now)
     }
@@ -692,4 +690,53 @@ async fn a_project_without_migrations_says_nothing_about_them() {
     let (_, err) = t.con.take();
     assert!(err.is_empty(), "{err:?}");
     assert!(!t.up.take().iter().any(|c| matches!(c, Call::Migrate(_))));
+}
+
+#[tokio::test]
+async fn migrations_wait_for_a_failed_upload_to_succeed() {
+    let t = T::new();
+    t.write("migrations/0001_a.sql", "CREATE TABLE a (x);");
+    t.write("migrations/0002_b.sql", "CREATE TABLE b (x);");
+    lock(&t.up.fail_once).insert("migrations/0001_a.sql".into());
+    t.initial().await;
+    // 0002 is on the server but 0001 isn't: running now would run 0002 alone.
+    assert_eq!(
+        t.up.take(),
+        [put("migrations/0002_b.sql", "CREATE TABLE b (x);")]
+    );
+    t.con.take();
+    // The retry uploads 0001, and only then do both run, in order.
+    t.reconcile().await;
+    assert_eq!(
+        t.up.take(),
+        [
+            Call::Migrate(vec!["0001_a.sql".into(), "0002_b.sql".into()]),
+            put("migrations/0001_a.sql", "CREATE TABLE a (x);"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn migrations_wait_for_a_failed_delete_too() {
+    let t = T::new();
+    t.write("migrations/0001_a.sql", "CREATE TABLE a (x);");
+    t.write("migrations/0002_b.sql", "CREATE TABLE b (x);");
+    t.initial().await;
+    t.up.take();
+    // 0002 is deleted locally, but its delete fails, while 0003 uploads.
+    t.rm("migrations/0002_b.sql");
+    t.write("migrations/0003_c.sql", "CREATE TABLE c (x);");
+    lock(&t.up.fail_once).insert("migrations/0002_b.sql".into());
+    t.reconcile().await;
+    assert!(!t.up.take().iter().any(|c| matches!(c, Call::Migrate(_))));
+    t.reconcile().await;
+    let calls = t.up.take();
+    assert!(
+        calls.contains(&Call::Delete("migrations/0002_b.sql".into())),
+        "{calls:?}"
+    );
+    assert!(
+        calls.iter().any(|c| matches!(c, Call::Migrate(_))),
+        "{calls:?}"
+    );
 }
