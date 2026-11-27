@@ -38,7 +38,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 /// The top-level entries of a slot that make up its code.
-pub const CODE_ENTRIES: [&str; 4] = ["public", "server", "cron", "singlepage.json"];
+pub const CODE_ENTRIES: [&str; 5] = ["public", "server", "cron", "migrations", "singlepage.json"];
 /// The release archive's directory inside a site's directory.
 pub const RELEASES_DIR: &str = ".releases";
 /// How many releases a site keeps.

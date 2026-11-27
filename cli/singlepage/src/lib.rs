@@ -7,6 +7,7 @@ pub mod commands;
 pub mod docs;
 pub mod domain;
 pub mod http;
+pub mod migrations;
 pub mod project;
 pub mod releases;
 pub mod stats;
@@ -124,6 +125,23 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// Where the site's SQL migrations (migrations/*.sql) stand.
+    ///
+    /// `watch` runs new migrations on the preview as you save them, and
+    /// `promote` runs them on live. This shows which have run.
+    Migrations {
+        /// Live's database instead of the preview's.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Run the pending migrations now (watch and promote do this by
+    /// themselves).
+    Migrate {
+        /// Run them on live's database instead of the preview's. Prefer
+        /// `promote`, which runs only migrations that worked on the preview.
+        #[arg(long)]
+        live: bool,
+    },
     /// Issue a new deploy key for the site; the old one stops working.
     RotateKey,
     /// Re-render the agent guide (SKILL.md and the AGENTS.md block).
@@ -238,6 +256,8 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Preview(cmd) => releases::preview(cmd).await,
         Command::Access { cmd } => access::access(cmd).await,
         Command::Stats { days, hourly, json } => stats::stats(days, hourly, json).await,
+        Command::Migrations { live } => migrations::status(live).await,
+        Command::Migrate { live } => migrations::migrate(live).await,
         Command::RotateKey => commands::rotate_key().await,
         Command::RegenDocs => commands::regen_docs(),
         Command::Delete => commands::delete().await,

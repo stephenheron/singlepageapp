@@ -170,8 +170,9 @@ fn handle(conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
     let mut w = conn;
     write!(
         w,
-        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
-        body.len()
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nsinglepage-api: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len(),
+        singlepage_cli::http::API_VERSION
     )?;
     w.flush()
 }

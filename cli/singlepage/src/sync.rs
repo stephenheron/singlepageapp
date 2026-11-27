@@ -11,7 +11,12 @@
 //!   first pass's included, are retried on the next pass. A failure is
 //!   logged once until the path succeeds or fails differently.
 //! - A missing sync directory counts as "not present": nothing under it is
-//!   uploaded or deleted until it exists again.
+//!   uploaded or deleted until it exists again. `migrations/` is optional, so
+//!   its absence isn't reported.
+//! - Migrations (`migrations/*.sql`) are uploaded as files, in any order; once
+//!   the last migration transfer in flight finishes, the engine asks the
+//!   server to run the pending ones (`Uploader::migrate`), which it does in
+//!   number order. Runs never overlap; a request during one runs one more.
 //! - Code entries (`server/`, `cron/` JS/TS): bundled and uploaded at the
 //!   `.js` path. Rebuilt only when one of the bundle's inputs changes,
 //!   re-uploaded only when the bundle bytes change; a failed build is reported
@@ -36,8 +41,17 @@ use crate::ui::Console;
 
 pub use singlepage_bundler::{CODE_DIRS, bundled_path, is_code_entry};
 
+/// The site's migrations directory.
+pub const MIGRATIONS_DIR: &str = "migrations";
 /// The directories `watch` syncs.
-pub const SYNC_DIRS: [&str; 3] = SCAFFOLD_DIRS;
+pub const SYNC_DIRS: [&str; 4] = [
+    SCAFFOLD_DIRS[0],
+    SCAFFOLD_DIRS[1],
+    SCAFFOLD_DIRS[2],
+    MIGRATIONS_DIR,
+];
+/// Sync directories a project usually doesn't have: not reported missing.
+const OPTIONAL_DIRS: [&str; 1] = [MIGRATIONS_DIR];
 /// Site-root files synced alongside them.
 pub const EXTRA_FILES: [&str; 2] = [CONFIG, ENV_FILE];
 /// At most this many transfers in flight.
@@ -48,6 +62,8 @@ pub const MAX_CONCURRENT: usize = 8;
 pub trait Uploader: Send + Sync + 'static {
     fn put(&self, rel: &str, body: Vec<u8>) -> impl Future<Output = Result<(), String>> + Send;
     fn delete(&self, rel: &str) -> impl Future<Output = Result<(), String>> + Send;
+    /// Run the slot's pending migrations; `Ok` is the names that ran.
+    fn migrate(&self) -> impl Future<Output = Result<Vec<String>, String>> + Send;
 }
 
 /// A successful build.
@@ -218,6 +234,18 @@ struct PassState {
     again: bool,
 }
 
+/// Migration runs: `wanted` is set when one should start (again).
+#[derive(Default)]
+struct MigrateState {
+    running: bool,
+    wanted: bool,
+}
+
+fn is_migration(rel: &str) -> bool {
+    rel.strip_prefix(MIGRATIONS_DIR)
+        .is_some_and(|r| r.starts_with('/'))
+}
+
 pub struct Engine<U, B, C> {
     project: PathBuf,
     up: U,
@@ -227,6 +255,7 @@ pub struct Engine<U, B, C> {
     files: Mutex<FileState>,
     code: Mutex<CodeState>,
     pass: Mutex<PassState>,
+    migrate: Mutex<MigrateState>,
     /// path -> the last transfer error logged for it (no repeats)
     failing: Mutex<HashMap<String, String>>,
     /// Sync directories reported missing (reported again once back).
@@ -257,6 +286,7 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
             files: Mutex::default(),
             code: Mutex::default(),
             pass: Mutex::default(),
+            migrate: Mutex::default(),
             failing: Mutex::default(),
             missing: Mutex::default(),
             progress: Notify::new(),
@@ -294,7 +324,8 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
                 }
                 Err(e) => {
                     absent.push(dir);
-                    if lock(&self.missing).insert(dir) {
+                    let quiet = OPTIONAL_DIRS.contains(&dir) && e.kind() == io::ErrorKind::NotFound;
+                    if !quiet && lock(&self.missing).insert(dir) {
                         let why = match e.kind() {
                             io::ErrorKind::NotFound => "doesn't exist".to_string(),
                             io::ErrorKind::NotADirectory => "isn't a directory".to_string(),
@@ -451,8 +482,58 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
                 };
             }
         }
-        lock(&self.files).running.remove(&rel);
+        let run_migrations = {
+            let mut f = lock(&self.files);
+            f.running.remove(&rel);
+            // The last migration transfer in flight starts a run, so the
+            // server sees every file of a burst before it runs them.
+            let wanted = is_migration(&rel)
+                && !f
+                    .running
+                    .iter()
+                    .chain(f.dirty.iter())
+                    .any(|r| is_migration(r));
+            if wanted {
+                lock(&self.migrate).wanted = true;
+            }
+            wanted
+        };
+        if run_migrations {
+            self.run_migrations().await;
+        }
         self.progress.notify_waiters();
+    }
+
+    /// Ask the server to run pending migrations, until no run is wanted. If
+    /// a run is going, it picks up the request.
+    async fn run_migrations(&self) {
+        {
+            let mut m = lock(&self.migrate);
+            if m.running {
+                return;
+            }
+            m.running = true;
+        }
+        loop {
+            lock(&self.migrate).wanted = false;
+            match self.up.migrate().await {
+                Ok(ran) => {
+                    lock(&self.failing).remove(MIGRATIONS_DIR);
+                    for name in ran {
+                        self.con.out(&format!("  ✓ ran {MIGRATIONS_DIR}/{name}"));
+                    }
+                }
+                Err(e) => self.failed(
+                    MIGRATIONS_DIR,
+                    format!("  ✗ migrations → {e}\n      (the files stay uploaded; fix the file and save to run it again)"),
+                ),
+            }
+            let mut m = lock(&self.migrate);
+            if !m.wanted {
+                m.running = false;
+                break;
+            }
+        }
     }
 
     /// Rescan, diff against the baseline, and start workers for what differs;
@@ -490,7 +571,11 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
             let busy = {
                 let f = lock(&self.files);
                 !f.running.is_empty() || !f.dirty.is_empty()
-            } || lock(&self.pass).running;
+            } || lock(&self.pass).running
+                || {
+                    let m = lock(&self.migrate);
+                    m.running || m.wanted
+                };
             if !busy {
                 return;
             }

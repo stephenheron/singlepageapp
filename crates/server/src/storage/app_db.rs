@@ -82,14 +82,14 @@ const READABLE_PRAGMAS: [&str; 16] = [
 /// The site's connection and the state its authorizer shares.
 pub(super) struct AppDb {
     conn: Connection,
-    /// While set, statements are the platform's own (BEGIN, COMMIT) and the
-    /// authorizer lets them through.
-    internal: Arc<AtomicBool>,
+    /// While set, statements are the platform's own (BEGIN, COMMIT, the
+    /// migration record) and the authorizer lets them through.
+    pub(super) internal: Arc<AtomicBool>,
     /// Why the authorizer last refused something, for the error message
     /// (SQLite itself only says "not authorized").
-    denied: Arc<Mutex<Option<String>>>,
+    pub(super) denied: Arc<Mutex<Option<String>>>,
     /// The size cap, for the quota message.
-    max_bytes: u64,
+    pub(super) max_bytes: u64,
 }
 
 impl AppDb {
@@ -134,6 +134,11 @@ impl AppDb {
         })
     }
 
+    /// The connection, for the platform's own reads.
+    pub(super) fn conn(&self) -> &Connection {
+        &self.conn
+    }
+
     /// Run one of the platform's own statements (past the authorizer).
     fn internal(&self, sql: &str) -> rusqlite::Result<()> {
         self.internal.store(true, Ordering::Relaxed);
@@ -145,7 +150,7 @@ impl AppDb {
     /// Run `f` with statements stopped at `deadline`, in a transaction when
     /// `transaction` is set. However `f` ends, the connection is left outside
     /// any transaction and without the progress handler.
-    fn guarded<T>(
+    pub(super) fn guarded<T>(
         &mut self,
         deadline: Instant,
         transaction: bool,
@@ -180,6 +185,14 @@ impl AppDb {
 
 /// What site SQL may do (see the module docs). `Err` is the reason.
 fn authorize(action: &AuthAction<'_>) -> Result<(), String> {
+    if let Some(table) = changed_table(action)
+        && table.eq_ignore_ascii_case(super::migrations::TABLE)
+    {
+        return Err(format!(
+            "{} is kept by the platform: site SQL can read it but not change it",
+            super::migrations::TABLE
+        ));
+    }
     match action {
         AuthAction::Select
         | AuthAction::Read { .. }
@@ -269,9 +282,30 @@ fn authorize(action: &AuthAction<'_>) -> Result<(), String> {
     }
 }
 
+/// The table a schema or data change acts on, if it is one.
+fn changed_table<'a>(action: &AuthAction<'a>) -> Option<&'a str> {
+    match *action {
+        AuthAction::Insert { table_name }
+        | AuthAction::Update { table_name, .. }
+        | AuthAction::Delete { table_name }
+        | AuthAction::CreateTable { table_name }
+        | AuthAction::CreateIndex { table_name, .. }
+        | AuthAction::CreateTrigger { table_name, .. }
+        | AuthAction::DropTable { table_name }
+        | AuthAction::DropIndex { table_name, .. }
+        | AuthAction::DropTrigger { table_name, .. }
+        | AuthAction::AlterTable { table_name, .. } => Some(table_name),
+        _ => None,
+    }
+}
+
 /// A SQLite error as site code sees it: SQLite's own message, the
 /// authorizer's reason, or the quota.
-fn sql_error(e: rusqlite::Error, denied: &Mutex<Option<String>>, max_bytes: u64) -> StorageError {
+pub(super) fn sql_error(
+    e: rusqlite::Error,
+    denied: &Mutex<Option<String>>,
+    max_bytes: u64,
+) -> StorageError {
     match e {
         rusqlite::Error::SqliteFailure(f, msg) => match f.code {
             ErrorCode::DiskFull => StorageError::Quota(format!(
@@ -406,9 +440,28 @@ fn collect(
     })
 }
 
+/// Run every statement of `script` under the authorizer, discarding rows.
+/// A statement with parameters is refused with `no_params`.
+pub(super) fn run_script(
+    conn: &Connection,
+    script: &str,
+    err: &impl Fn(rusqlite::Error) -> StorageError,
+    no_params: &str,
+) -> Result<(), StorageError> {
+    let mut batch = Batch::new(conn, script);
+    while let Some(mut stmt) = batch.next().map_err(err)? {
+        if stmt.parameter_count() > 0 {
+            return Err(StorageError::Sql(no_params.to_owned()));
+        }
+        let mut rows = stmt.raw_query();
+        while rows.next().map_err(err)?.is_some() {}
+    }
+    Ok(())
+}
+
 impl Storage {
     /// Run `f` on the site's `app.sqlite`, opening it on first use.
-    fn with_app_db<T>(
+    pub(super) fn with_app_db<T>(
         &self,
         site: &str,
         f: impl FnOnce(&mut AppDb) -> Result<T, StorageError>,
@@ -420,6 +473,12 @@ impl Storage {
             None => slot.insert(AppDb::open(&self.data_dir(site), self.inner.sql_bytes)?),
         };
         f(db)
+    }
+
+    /// True if the site has an `app.sqlite` (open or on disk), without
+    /// creating one.
+    pub(super) fn app_db_exists(&self, site: &str) -> bool {
+        self.data_dir(site).join(SCHEMA.file).is_file()
     }
 
     /// `ctx.sql`: run `statements`, each exactly one statement, stopping at
@@ -466,18 +525,12 @@ impl Storage {
             let max = db.max_bytes;
             let err = move |e| sql_error(e, &denied, max);
             db.guarded(deadline, true, |conn| {
-                let mut batch = Batch::new(conn, script);
-                while let Some(mut stmt) = batch.next().map_err(&err)? {
-                    if stmt.parameter_count() > 0 {
-                        return Err(StorageError::Sql(
-                            "ctx.sql.exec takes no parameters: use ctx.sql.run or ctx.sql.batch"
-                                .to_owned(),
-                        ));
-                    }
-                    let mut rows = stmt.raw_query();
-                    while rows.next().map_err(&err)?.is_some() {}
-                }
-                Ok(())
+                run_script(
+                    conn,
+                    script,
+                    &err,
+                    "ctx.sql.exec takes no parameters: use ctx.sql.run or ctx.sql.batch",
+                )
             })
         })
     }
@@ -487,7 +540,7 @@ impl Storage {
     /// never used `ctx.sql`. Seeds a preview from live.
     pub fn copy_app_to(&self, site: &str, dest: &Path) -> Result<bool, StorageError> {
         let src = self.data_dir(site).join(SCHEMA.file);
-        if !src.is_file() {
+        if !self.app_db_exists(site) {
             return Ok(false);
         }
         // A connection of its own, outside the site's authorizer; reading in

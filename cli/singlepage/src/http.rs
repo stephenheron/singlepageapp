@@ -15,7 +15,7 @@ use url::Url;
 
 /// The management API version this CLI is built for. Keep it equal to
 /// `API_VERSION` in `crates/server/src/api.rs` (a test checks).
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 const API_VERSION_HEADER: &str = "singlepage-api";
 

@@ -1,5 +1,6 @@
 ---
 source: singlepage/tests/cli.rs
+assertion_line: 970
 expression: transcript
 ---
 $ singlepage watch
@@ -17,7 +18,7 @@ stdout (lines sorted):
   | Preview: http://preview--ws.localhost:3000/?__preview=tok
   | Stopped.
   | Uploading 7 file(s) to the preview of site "ws" on http://localhost:PORT...
-  | Watching public/, server/, cron/ and singlepage.json, .env. Press Ctrl-C to stop.
+  | Watching public/, server/, cron/, migrations/ and singlepage.json, .env. Press Ctrl-C to stop.
 stderr (lines sorted):
   |       SINGLEPAGE_DEPLOY_KEY
   |     Move SINGLEPAGE_* out of .env (into ./.singlepage.credentials.json or your shell environment); keep only site secrets in .env.

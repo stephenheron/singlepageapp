@@ -27,6 +27,7 @@
 
 mod app_db;
 mod kv_db;
+pub mod migrations;
 mod site_db;
 
 use std::collections::HashMap;

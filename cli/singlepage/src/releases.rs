@@ -123,6 +123,9 @@ struct Outcome {
     /// leave it out).
     #[serde(default)]
     access: Option<AccessChange>,
+    /// Promote: the migrations that ran (or, dry, will run) on live.
+    #[serde(default)]
+    migrations: Vec<String>,
 }
 
 #[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
@@ -324,14 +327,23 @@ pub async fn promote(message: Option<String>, yes: bool) -> anyhow::Result<()> {
         )
         .await?
     {
-        r if r.status == StatusCode::CONFLICT => bail!(
-            "{}; run `singlepage watch` to deploy one",
-            r.error_message()
-        ),
+        r if r.status == StatusCode::CONFLICT => {
+            let msg = r.error_message();
+            if msg.contains("no preview") {
+                bail!("{msg}; run `singlepage watch` to deploy one");
+            }
+            bail!("{msg}");
+        }
         r => r.json()?,
     };
     println!("Promoting the preview of \"{}\" to live:", cfg.site);
     dry.changes.print("no file changes");
+    if !dry.migrations.is_empty() {
+        println!("Migrations to run on live's database first:");
+        for m in &dry.migrations {
+            println!("  migrations/{m}");
+        }
+    }
     let makes_public = show_access(dry.access.as_ref());
     if !approved("Promote?", yes, makes_public) {
         bail!("not promoted");
@@ -347,6 +359,9 @@ pub async fn promote(message: Option<String>, yes: bool) -> anyhow::Result<()> {
         .call(Method::POST, &path, Body::Json(body))
         .await?
         .json()?;
+    for m in &out.migrations {
+        println!("✓ Ran migrations/{m} on live");
+    }
     let release = out.release.map(|r| r.id).unwrap_or_default();
     println!("✓ Released {} to {}", v(release), cfg.site_url()?);
     print_link_if_private(&api, &cfg, out.access.as_ref()).await?;
@@ -388,7 +403,7 @@ pub async fn rollback(to: Option<u64>, yes: bool) -> anyhow::Result<()> {
             "warning: live has changes that aren't in any release (from `watch --live`); rolling back discards them. `singlepage release` records them first."
         );
     }
-    println!("KV data and .env are not rolled back.");
+    println!("KV data, the SQL database (schema included) and .env are not rolled back.");
     if !approved("Roll back?", yes, makes_public) {
         bail!("not rolled back");
     }

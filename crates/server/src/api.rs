@@ -47,6 +47,7 @@ use crate::sites;
 use crate::state::AppState;
 use crate::static_files::decode_text;
 use crate::stats::{self, By};
+use crate::storage::migrations::{self, MigrateError, Migration};
 use crate::storage::{self, Storage, StorageError};
 
 /// The request and response header carrying an API version.
@@ -57,7 +58,7 @@ pub const API_VERSION_HEADER: &str = "singlepage-api";
 /// version misbehaves against the other: a route or body changes shape, a
 /// request changes meaning, or the sandbox host calls the CLI's bundled
 /// shims use change.
-pub const API_VERSION: u32 = 1;
+pub const API_VERSION: u32 = 2;
 
 /// The oldest client version this server serves. Raise it to
 /// [`API_VERSION`] when older CLIs would do the wrong thing rather than
@@ -105,6 +106,8 @@ pub enum ApiRoute {
     Stats { name: String },
     /// `GET /api/sites/<name>/access`, `POST …/access/link`
     Access { name: String, link: bool },
+    /// `GET|POST /api/sites/<name>/migrations?slot=`
+    Migrations { name: String },
 }
 
 /// What a [`ApiRoute::Releases`] request does.
@@ -194,6 +197,9 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
         ["stats"] if method == Method::GET => Some(ApiRoute::Stats { name }),
         ["access"] if method == Method::GET => Some(ApiRoute::Access { name, link: false }),
         ["access", "link"] if method == Method::POST => Some(ApiRoute::Access { name, link: true }),
+        ["migrations"] if method == Method::GET || method == Method::POST => {
+            Some(ApiRoute::Migrations { name })
+        }
         _ => None,
     }
 }
@@ -243,6 +249,9 @@ async fn route_api(
             release_route(state, headers, body, &name, action).await
         }
         Some(ApiRoute::Stats { name }) => stats_route(state, url, headers, &name).await,
+        Some(ApiRoute::Migrations { name }) => {
+            migrations_route(state, method, url, headers, &name).await
+        }
         Some(ApiRoute::Access { name, link }) => {
             access_route(state, headers, https, body, &name, link).await
         }
@@ -839,8 +848,9 @@ async fn handle_domains(
 
 // --- files ---------------------------------------------------------------------
 
-/// Top-level directories the upload API may write below.
-const WRITABLE_ROOTS: [&str; 3] = ["public", "server", "cron"];
+/// Top-level directories the upload API may write below. `migrations/`
+/// holds only migration files, one level deep ([`migrations::valid_name`]).
+const WRITABLE_ROOTS: [&str; 4] = ["public", "server", "cron", migrations::MIGRATIONS_DIR];
 /// Exact site-root files it may write. `.env` holds the site's secrets
 /// (outside `public/`, so never served; `ctx.env` for server code);
 /// `singlepage.json` carries the cron config.
@@ -860,6 +870,8 @@ pub fn allowed_upload_path(rel: &str) -> Option<&str> {
     }
     let ok = match segs.as_slice() {
         [file] => WRITABLE_FILES.contains(file),
+        [migrations::MIGRATIONS_DIR, file] => migrations::valid_name(file),
+        [migrations::MIGRATIONS_DIR, ..] => false,
         [root, _, ..] => WRITABLE_ROOTS.contains(root),
         [] => false,
     };
@@ -872,6 +884,8 @@ enum FileError {
     NoSite,
     /// The target, or a would-be parent directory, is the wrong kind of entry.
     Conflict(&'static str),
+    /// The upload is refused, with this status and reason.
+    Refused(StatusCode, String),
     Other(io::Error),
 }
 
@@ -1000,6 +1014,9 @@ async fn files(
         return error(StatusCode::BAD_REQUEST, "'path' query param is required");
     }
     if allowed_upload_path(&relpath).is_none() {
+        if relpath.starts_with("migrations/") {
+            return error(StatusCode::BAD_REQUEST, migrations::NAME_RULE);
+        }
         return error(StatusCode::BAD_REQUEST, "path not allowed");
     }
     let slot = match param("slot").as_deref() {
@@ -1029,6 +1046,14 @@ async fn files(
     {
         return error(StatusCode::BAD_REQUEST, msg);
     }
+    // A migration file, as text: checked against the slot's record below.
+    let migration = match (relpath.strip_prefix("migrations/"), &bytes) {
+        (Some(file), Some(b)) => match std::str::from_utf8(b) {
+            Ok(sql) => Some(Migration::new(file, sql)),
+            Err(_) => return error(StatusCode::BAD_REQUEST, "a migration must be UTF-8 text"),
+        },
+        _ => None,
+    };
 
     let st = state.clone();
     let (n, rel) = (name.clone(), relpath.clone());
@@ -1051,6 +1076,13 @@ async fn files(
                 _ => {}
             }
         }
+        if let Some(m) = &migration {
+            // Changing a migration that has run would leave the file and the
+            // schema disagreeing; refuse it before writing.
+            st.storage()
+                .check_migration_upload(&key, m)
+                .map_err(|e| FileError::Refused(migrate_status(&e), e.to_string()))?;
+        }
         match &bytes {
             Some(b) => put_file(&dir, &rel, b)?,
             None => delete_file(&dir, &rel)?,
@@ -1066,6 +1098,7 @@ async fn files(
         Ok(Ok(())) => {}
         Ok(Err(FileError::NoSite)) => return unknown_site(),
         Ok(Err(FileError::Conflict(msg))) => return error(StatusCode::BAD_REQUEST, msg),
+        Ok(Err(FileError::Refused(status, msg))) => return error(status, &msg),
         Ok(Err(FileError::Other(e))) => return http::internal_error(&format!("files: {e}")),
         Err(e) => return http::internal_error(&format!("files: {e}")),
     }
@@ -1338,6 +1371,18 @@ enum ReleaseFail {
     NoSite,
     Release(releases::ReleaseError),
     Storage(StorageError),
+    /// The preview's migrations can't run on live (or haven't run on the
+    /// preview).
+    Migrate(StatusCode, String),
+}
+
+impl From<MigrateError> for ReleaseFail {
+    fn from(e: MigrateError) -> Self {
+        match e {
+            MigrateError::Storage(e) => ReleaseFail::Storage(e),
+            other => ReleaseFail::Migrate(migrate_status(&other), format!("live: {other}")),
+        }
+    }
 }
 
 impl From<releases::ReleaseError> for ReleaseFail {
@@ -1519,8 +1564,24 @@ async fn release_route(
                 }
                 ReleaseAction::Promote | ReleaseAction::Rollback => {
                     let before = access::read_mode(&site_dir);
+                    // Promote: the migrations that ran (or, dry, would run) on live.
+                    let mut migrated: Option<Vec<String>> = None;
                     let (outcome, after) = if action == ReleaseAction::Promote {
-                        let preview = st.site_dir(&sites::preview_key(&name));
+                        let key = sites::preview_key(&name);
+                        let preview = st.site_dir(&key);
+                        if preview.is_dir() {
+                            let files = migrations::read_slot(&preview)?;
+                            check_preview_migrated(st.storage(), &key, &files)?;
+                            // Before the code: the new code may need the new
+                            // schema, and the old code must cope with it
+                            // (docs/sql.md). A failure leaves live's code as
+                            // it was.
+                            migrated = Some(if dry_run {
+                                st.storage().pending_migrations(&name, &files)?
+                            } else {
+                                st.storage().migrate(&name, &files, migrate_deadline())?
+                            });
+                        }
                         let o = releases::promote(&store, &site_dir, &preview, note, dry_run, now)?;
                         (o, access::read_mode(&preview))
                     } else {
@@ -1552,6 +1613,9 @@ async fn release_route(
                     }
                     let mut body = to_json(&outcome);
                     body["access"] = serde_json::json!({ "before": before, "after": after });
+                    if let Some(m) = migrated {
+                        body["migrations"] = serde_json::json!(m);
+                    }
                     Ok((StatusCode::OK, body))
                 }
             }
@@ -1563,7 +1627,159 @@ async fn release_route(
         Ok(Err(ReleaseFail::NoSite)) => unknown_site(),
         Ok(Err(ReleaseFail::Release(e))) => release_error(&e),
         Ok(Err(ReleaseFail::Storage(e))) => storage_error(&e),
+        Ok(Err(ReleaseFail::Migrate(status, msg))) => error(status, &msg),
         Err(e) => http::internal_error(&format!("releases: {e}")),
+    }
+}
+
+// --- migrations ------------------------------------------------------------------
+
+/// How long one migrate request (or a promote's migrations) may run SQL. It
+/// holds the lifecycle lock, so it is kept well under a request's minute.
+const MIGRATE_DEADLINE: std::time::Duration = std::time::Duration::from_secs(30);
+
+fn migrate_deadline() -> std::time::Instant {
+    std::time::Instant::now() + MIGRATE_DEADLINE
+}
+
+/// The status a [`MigrateError`] answers with.
+fn migrate_status(e: &MigrateError) -> StatusCode {
+    match e {
+        MigrateError::SameNumber(..) | MigrateError::Failed { .. } => StatusCode::BAD_REQUEST,
+        MigrateError::Changed(_) | MigrateError::OutOfOrder { .. } => StatusCode::CONFLICT,
+        MigrateError::Storage(StorageError::Quota(_)) => StatusCode::INSUFFICIENT_STORAGE,
+        MigrateError::Storage(_) => StatusCode::INTERNAL_SERVER_ERROR,
+    }
+}
+
+/// Refuse to promote a preview whose migrations haven't all run on it:
+/// only migrations that worked on the preview go to live.
+fn check_preview_migrated(
+    storage: &Storage,
+    key: &str,
+    files: &[Migration],
+) -> Result<(), ReleaseFail> {
+    let status = storage.migration_status(key, files)?;
+    let not_run: Vec<String> = status
+        .iter()
+        .filter(|s| {
+            matches!(
+                s.state,
+                migrations::State::Pending | migrations::State::Changed
+            )
+        })
+        .map(|s| {
+            format!(
+                "migrations/{} ({})",
+                s.name,
+                to_json(&s.state).as_str().unwrap_or("")
+            )
+        })
+        .collect();
+    if not_run.is_empty() {
+        return Ok(());
+    }
+    Err(ReleaseFail::Migrate(
+        StatusCode::CONFLICT,
+        format!(
+            "the preview's migrations haven't all run on it: {}. `singlepage watch` runs them \
+             and shows why one fails",
+            not_run.join(", ")
+        ),
+    ))
+}
+
+/// Migrations (deploy key):
+///
+/// ```text
+/// GET  /api/sites/<name>/migrations?slot=live|preview -> { migrations: [{ name, state, appliedAt? }] }
+/// POST /api/sites/<name>/migrations?slot=live|preview -> { applied: [name], migrations }
+/// ```
+///
+/// `state` is `applied`, `pending`, `changed` (ran, file edited since) or
+/// `missing` (ran, file deleted). POST runs the slot's pending files in
+/// order; a failure is 400 `{ error, applied }` with what ran before it.
+async fn migrations_route(
+    state: &AppState,
+    method: &Method,
+    url: &Url,
+    headers: &HeaderMap,
+    raw_name: &str,
+) -> Res {
+    let name = match deploy_auth(state, headers, raw_name).await {
+        Ok(n) => n,
+        Err(res) => return *res,
+    };
+    let slot = url
+        .query_pairs()
+        .find(|(k, _)| k == "slot")
+        .map(|(_, v)| v.into_owned());
+    let preview = match slot.as_deref() {
+        None | Some("live") => false,
+        Some("preview") => true,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "'slot' must be live or preview"),
+    };
+    let run = method == Method::POST;
+    let st = state.clone();
+    let done = blocking(move || {
+        let _guard = lifecycle_lock().read().unwrap_or_else(|e| e.into_inner());
+        if !st.site_dir(&name).is_dir() {
+            return Ok(Err((
+                StatusCode::NOT_FOUND,
+                "unknown site".to_owned(),
+                None,
+            )));
+        }
+        let key = if preview {
+            sites::preview_key(&name)
+        } else {
+            name.clone()
+        };
+        let dir = st.site_dir(&key);
+        if preview && !dir.is_dir() {
+            return Ok(Err((
+                StatusCode::CONFLICT,
+                "the site has no preview yet: `singlepage watch` creates it".to_owned(),
+                None,
+            )));
+        }
+        let files = migrations::read_slot(&dir)?;
+        let applied = if run {
+            match st.storage().migrate(&key, &files, migrate_deadline()) {
+                Ok(ran) => Some(ran),
+                Err(MigrateError::Storage(e)) => return Err(e),
+                Err(e) => {
+                    let ran = match &e {
+                        MigrateError::Failed { applied, .. } => Some(applied.clone()),
+                        _ => None,
+                    };
+                    return Ok(Err((migrate_status(&e), e.to_string(), ran)));
+                }
+            }
+        } else {
+            None
+        };
+        let status = st.storage().migration_status(&key, &files)?;
+        Ok(Ok((applied, status)))
+    })
+    .await;
+    match done {
+        Ok(Ok((applied, status))) => {
+            let mut body = serde_json::json!({ "migrations": to_json(&status) });
+            if let Some(a) = applied {
+                body["applied"] = serde_json::json!(a);
+            }
+            respond(StatusCode::OK, &body)
+        }
+        Ok(Err((StatusCode::NOT_FOUND, _, _))) => unknown_site(),
+        Ok(Err((status, msg, ran))) => {
+            let mut body = serde_json::json!({ "error": msg });
+            if let Some(ran) = ran {
+                body["applied"] = serde_json::json!(ran);
+            }
+            respond(status, &body)
+        }
+        Err(e) => storage_error(&e),
     }
 }
 
@@ -1854,6 +2070,8 @@ mod tests {
             "public/.well-known/x",
             "public/..x",
             "public/a..b",
+            "migrations/0001_init.sql",
+            "migrations/2.sql",
         ] {
             assert_eq!(allowed_upload_path(ok), Some(ok), "{ok}");
         }
@@ -1879,6 +2097,10 @@ mod tests {
             "Public/a.txt",
             "public\\..\\data",
             "public/a\0b",
+            "migrations/init.sql",
+            "migrations/0001_init.txt",
+            "migrations/sub/0001_init.sql",
+            "migrations",
             "",
         ] {
             assert_eq!(allowed_upload_path(bad), None, "{bad:?}");

@@ -81,8 +81,8 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | Command | What it does |
 | --- | --- |
 | `singlepage init [--endpoint URL] [--private]` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). `--private` creates the site private (`"access": "link"`) and prints its link. In an existing project: refresh the agent guide only. |
-| `singlepage watch [--live]` | Upload the project to the site's preview (with `--live`: to the live site), print the preview link, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). `.env` always goes to the site itself (live and preview share it). Stops before uploading if the server has no previews, since it would put the files live. `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
-| `singlepage promote [-m MSG] [-y]` | Show the files the preview would change on live (and any change of access), ask, then put the preview's code live as a new release (deploy key). Records the git commit (and whether the tree is dirty) when run in a git work tree. A promote that makes the site public asks even with `-y`; one that makes it private prints the link. |
+| `singlepage watch [--live]` | Upload the project to the site's preview (with `--live`: to the live site), print the preview link, then watch `public/ server/ cron/ migrations/` + `singlepage.json` + `.env` and sync changes (deploy key). New migrations are run on the preview's database once they are uploaded (see [Migrations](#migrations)). `.env` always goes to the site itself (live and preview share it). Stops before uploading if the server has no previews, since it would put the files live. `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
+| `singlepage promote [-m MSG] [-y]` | Show the files the preview would change on live, the migrations it would run on live's database, and any change of access; ask; then run those migrations and put the preview's code live as a new release (deploy key). Refused while the preview has migrations that haven't run on it. Records the git commit (and whether the tree is dirty) when run in a git work tree. A promote that makes the site public asks even with `-y`; one that makes it private prints the link. |
 | `singlepage rollback [--to ID] [-y]` | Show the target release and the files that change, warn about live changes no release holds, ask, then restore it as a new release. Default: the release before the current one. Access changes are shown and asked about as for `promote`. |
 | `singlepage releases [show ID]` | List the releases, newest first (`*` = live), or one release's files. Says when live has changes no release holds. |
 | `singlepage diff A [B]` | The files added, changed and removed between two releases (default B: the current one). |
@@ -92,6 +92,8 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | `singlepage preview delete` | Remove the preview. |
 | `singlepage access` | Whether live is public or private, its link when private, and whether the local `singlepage.json` asks for something else. |
 | `singlepage access link [--rotate]` | Print the private site's link; `--rotate` issues a new one, so earlier links and cookies stop working. |
+| `singlepage migrations [--live]` | Where the preview's (or live's) migrations stand: ran, pending, changed since they ran, or deleted after running. |
+| `singlepage migrate [--live]` | Run the pending migrations now. `watch` and `promote` do this themselves. |
 | `singlepage stats [--days N] [--hourly] [--json]` | Page loads per page and calls, errors (5xx) and average time per server function, summed over the last N UTC days (default 30, at most 90; deploy key). `--hourly` prints one line per hour instead (loads, calls, errors) in the local time zone, for the last N × 24 hours (default 24). `--json` prints the server's response as it is. See [Stats](#stats). |
 | `singlepage rotate-key` | Issue a new deploy key for the site and save it to the credentials file; the old one stops working. Also how a checkout without the credentials file gets a key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
@@ -105,7 +107,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 `singlepage --help` lists the commands and `singlepage <command> --help`
 describes one. Admin commands take the admin token from the credentials file,
 else from `SINGLEPAGE_APP_TOKEN` in the environment; `watch` takes the deploy
-key (as do `promote`, `rollback`, `releases`, `preview`, `access` and `stats`) from the
+key (as do `promote`, `rollback`, `releases`, `preview`, `access`, `migrations`, `migrate` and `stats`) from the
 credentials file, else `SINGLEPAGE_DEPLOY_KEY`. Only `init` saves
 the admin token; `rotate-key` and `delete` change nothing but the deploy key.
 The CLI never reads its tokens from `.env` (that file holds the site's own
@@ -428,6 +430,41 @@ ctx.sql.batch([                                                  // one transact
   failed: users.email`).
 
 The preview has its own database; `preview reset --from-live` copies live's.
+
+#### Migrations
+
+Tables are set up by migrations: SQL files in `migrations/`, named
+`<number>_<name>.sql` (`0001_create_notes.sql`), which are part of the
+site's code.
+
+```sql
+-- migrations/0001_create_notes.sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, at INTEGER NOT NULL);
+CREATE INDEX notes_at ON notes (at);
+```
+
+- **When they run:** `watch` uploads them and then has the server run the
+  pending ones on the preview's database, in number order, printing
+  `✓ ran migrations/…` or the SQL error. `promote` runs the preview's pending
+  migrations on live's database before it puts the code live. It is refused
+  while any migration hasn't run on the preview, and a migration that fails
+  on live aborts it with live's code unchanged. `watch --live` runs them on
+  live.
+- **Once each, in order, all or nothing:** each file runs in its own
+  transaction under the same guards as `ctx.sql`. The server records what
+  has run, with each file's SHA-256, in the table `_singlepage_migrations`
+  inside `app.sqlite`. Site SQL can read that table but not change it.
+- **A migration that has run can't change:** an upload that changes one is
+  a 409. Add a new migration instead. In the preview, `singlepage preview
+  reset --from-live` starts the database again from live's. A new file
+  must also be numbered after every migration that has run. A pending
+  file, including one that failed, can still be edited.
+- **Forward only:** rollback restores code, not schema (like KV data). So
+  write migrations the previous release's code still works with: add
+  tables and columns first, and remove old ones in a later release.
+
+`singlepage migrations` shows where each one stands; the API is
+`GET|POST /api/sites/<name>/migrations?slot=live|preview`.
 Design and guards: `docs/sql.md`.
 
 ### Secrets (`.env` → `ctx.env`)
@@ -598,12 +635,14 @@ Two secret types, strictly scoped:
 | `POST /api/sites/<name>/domains/<domain>/verify` | admin token | Re-check DNS; activates the domain when it points here. |
 | `PATCH /api/sites/<name>/domains/<domain>` | admin token | `{ primary: true }` makes it the canonical host; `{ primary: false }` on the primary clears it. |
 | `DELETE /api/sites/<name>/domains/<domain>` | admin token | Detach the domain. |
-| `PUT /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `singlepage.json`, or `.env` (live only). `slot=preview` writes to the preview, creating it. |
+| `PUT /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `migrations/` (`<number>_<name>.sql`, UTF-8, one level; 409 if it changes a migration that has run), `singlepage.json`, or `.env` (live only). `slot=preview` writes to the preview, creating it. |
 | `DELETE /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Delete a file. |
 | `POST /api/sites/<name>/preview/link` | deploy key | `{ rotate? }` → `{ url }`: the preview's private link. |
 | `POST /api/sites/<name>/preview/reset` | deploy key | `{ fromLive? }`: empty the preview, or make it a copy of live's code, KV and SQL database. |
 | `DELETE /api/sites/<name>/preview` | deploy key | Remove the preview. |
-| `POST /api/sites/<name>/promote` | deploy key | `{ message?, git?: { commit, dirty }, dryRun? }` → `{ release, changes, access: { before, after } }`. 409 without a preview, 507 over the release storage cap. |
+| `POST /api/sites/<name>/promote` | deploy key | `{ message?, git?: { commit, dirty }, dryRun? }` → `{ release, changes, access: { before, after }, migrations }` (`migrations`: the files run, or with `dryRun` to be run, on live first). 409 without a preview or while the preview has migrations that haven't run on it, 400 when a migration fails on live (nothing is promoted), 507 over the release storage cap. |
+| `GET /api/sites/<name>/migrations[?slot=live\|preview]` | deploy key | `{ migrations: [{ name, state, appliedAt? }] }`; `state` is `applied`, `pending`, `changed` or `missing`. Default slot: live. |
+| `POST /api/sites/<name>/migrations[?slot=live\|preview]` | deploy key | Run the slot's pending migrations in order: `{ applied, migrations }`. 400 `{ error, applied }` when one fails (`applied` ran before it), 409 when a file that ran has changed or a new one is numbered before one that ran. |
 | `POST /api/sites/<name>/rollback` | deploy key | `{ to?, dryRun? }` → `{ release, target, changes, access: { before, after } }`. 409 with no earlier release, 404 for an unknown one. |
 | `GET /api/sites/<name>/access` | deploy key | `{ mode }`: `public` or `link`, as live is serving it. |
 | `POST /api/sites/<name>/access/link` | deploy key | `{ rotate? }` → `{ url }`: the private site's link (on the primary custom domain if there is one). 409 when live is public. |

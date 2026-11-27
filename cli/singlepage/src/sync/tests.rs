@@ -39,6 +39,8 @@ impl Cap {
 enum Call {
     Put(String, String),
     Delete(String),
+    /// A migration run, with the files it ran.
+    Migrate(Vec<String>),
 }
 
 #[derive(Clone, Default)]
@@ -50,6 +52,10 @@ struct FakeUp {
     failing: Arc<Mutex<HashSet<String>>>,
     in_flight: Arc<AtomicUsize>,
     max_in_flight: Arc<AtomicUsize>,
+    /// Migration files the fake server has run.
+    ran: Arc<Mutex<HashSet<String>>>,
+    /// The next migration runs fail with this, until cleared.
+    migrate_error: Arc<Mutex<Option<String>>>,
 }
 
 impl FakeUp {
@@ -79,6 +85,29 @@ impl Uploader for FakeUp {
     }
     async fn delete(&self, rel: &str) -> Result<(), String> {
         self.record(Call::Delete(rel.into()), rel).await
+    }
+    /// Runs every uploaded migration it hasn't run, in name order.
+    async fn migrate(&self) -> Result<Vec<String>, String> {
+        tokio::time::sleep(Duration::from_millis(2)).await;
+        if let Some(e) = lock(&self.migrate_error).clone() {
+            return Err(e);
+        }
+        let uploaded: Vec<String> = lock(&self.calls)
+            .iter()
+            .filter_map(|c| match c {
+                Call::Put(rel, _) => rel.strip_prefix("migrations/").map(str::to_owned),
+                _ => None,
+            })
+            .collect();
+        let mut ran = lock(&self.ran);
+        let mut now: Vec<String> = uploaded
+            .into_iter()
+            .filter(|n| ran.insert(n.clone()))
+            .collect();
+        now.sort();
+        now.dedup();
+        lock(&self.calls).push(Call::Migrate(now.clone()));
+        Ok(now)
     }
 }
 
@@ -573,4 +602,94 @@ fn env_files_relying_on_dollar_expansion_are_refused() {
         let why = env_file_problem(expands).expect(expands);
         assert!(why.contains("no $VAR expansion"), "{expands}: {why}");
     }
+}
+
+#[tokio::test]
+async fn migrations_run_once_after_the_last_migration_upload() {
+    let t = T::new();
+    t.write("public/index.html", "hi");
+    t.write("migrations/0001_a.sql", "CREATE TABLE a (x);");
+    t.write("migrations/0002_b.sql", "CREATE TABLE b (x);");
+    t.write("migrations/0003_c.sql", "CREATE TABLE c (x);");
+    t.initial().await;
+    let calls = lock(&t.up.calls).clone();
+    // One run, after every migration file was uploaded.
+    let runs: Vec<usize> = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, c)| matches!(c, Call::Migrate(_)))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(runs.len(), 1, "{calls:?}");
+    let last_migration_put = calls
+        .iter()
+        .rposition(|c| matches!(c, Call::Put(rel, _) if rel.starts_with("migrations/")))
+        .expect("puts");
+    assert!(runs[0] > last_migration_put, "{calls:?}");
+    assert_eq!(
+        calls[runs[0]],
+        Call::Migrate(vec![
+            "0001_a.sql".into(),
+            "0002_b.sql".into(),
+            "0003_c.sql".into()
+        ])
+    );
+    let (out, err) = t.con.take();
+    assert!(err.is_empty(), "{err:?}");
+    for name in ["0001_a.sql", "0002_b.sql", "0003_c.sql"] {
+        assert!(
+            out.contains(&format!("  ✓ ran migrations/{name}")),
+            "{out:?}"
+        );
+    }
+    t.up.take();
+
+    // Other changes don't run migrations; a new migration does.
+    t.write("public/index.html", "hi again");
+    t.reconcile().await;
+    assert_eq!(t.up.take(), [put("public/index.html", "hi again")]);
+    t.write("migrations/0004_d.sql", "CREATE TABLE d (x);");
+    t.reconcile().await;
+    assert_eq!(
+        t.up.take(),
+        [
+            Call::Migrate(vec!["0004_d.sql".into()]),
+            put("migrations/0004_d.sql", "CREATE TABLE d (x);"),
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_migration_run_is_reported_once_and_retried_on_the_next_change() {
+    let t = T::new();
+    *lock(&t.up.migrate_error) = Some("400: migrations/0001_a.sql failed: no such table: x".into());
+    t.write("migrations/0001_a.sql", "INSERT INTO x VALUES (1);");
+    t.initial().await;
+    let (_, err) = t.con.take();
+    assert_eq!(
+        err,
+        [
+            "  ✗ migrations → 400: migrations/0001_a.sql failed: no such table: x\n      (the files stay uploaded; fix the file and save to run it again)"
+        ]
+    );
+    *lock(&t.up.migrate_error) = None;
+    t.write("migrations/0001_a.sql", "CREATE TABLE x (y);");
+    t.reconcile().await;
+    let (out, err) = t.con.take();
+    assert!(err.is_empty(), "{err:?}");
+    assert!(
+        out.contains(&"  ✓ ran migrations/0001_a.sql".to_owned()),
+        "{out:?}"
+    );
+}
+
+#[tokio::test]
+async fn a_project_without_migrations_says_nothing_about_them() {
+    let t = T::new();
+    t.rmdir("migrations");
+    t.write("public/index.html", "hi");
+    t.initial().await;
+    let (_, err) = t.con.take();
+    assert!(err.is_empty(), "{err:?}");
+    assert!(!t.up.take().iter().any(|c| matches!(c, Call::Migrate(_))));
 }

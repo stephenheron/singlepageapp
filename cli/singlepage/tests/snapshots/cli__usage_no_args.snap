@@ -1,5 +1,6 @@
 ---
 source: singlepage/tests/cli.rs
+assertion_line: 319
 expression: transcript
 ---
 $ singlepage 
@@ -21,6 +22,8 @@ stderr:
   |   preview     The site's private preview
   |   access      Who can open the live site, and its link when it is private
   |   stats       Page loads and function calls (with errors and average time)
+  |   migrations  Where the site's SQL migrations (migrations/*.sql) stand
+  |   migrate     Run the pending migrations now (watch and promote do this by themselves)
   |   rotate-key  Issue a new deploy key for the site; the old one stops working
   |   regen-docs  Re-render the agent guide (SKILL.md and the AGENTS.md block)
   |   delete      Permanently delete this project's site on the server

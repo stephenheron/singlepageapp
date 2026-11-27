@@ -57,6 +57,26 @@ impl Uploader for HttpUploader {
     async fn delete(&self, rel: &str) -> Result<(), String> {
         self.send(Method::DELETE, rel, Body::None).await
     }
+    async fn migrate(&self) -> Result<Vec<String>, String> {
+        #[derive(serde::Deserialize)]
+        struct Ran {
+            applied: Vec<String>,
+        }
+        let mut url = self.api.url(&[&self.site, "migrations"]);
+        let slot = if self.live { "live" } else { "preview" };
+        url.query_pairs_mut().append_pair("slot", slot);
+        let res = self
+            .api
+            .send(Method::POST, url, Body::None)
+            .await
+            .map_err(|e| format!("{e:#}"))?;
+        if !res.status.is_success() {
+            return Err(res.describe());
+        }
+        res.json::<Ran>()
+            .map(|r| r.applied)
+            .map_err(|e| format!("{e:#}"))
+    }
 }
 
 /// File-system watches: the project root (for the site-root files and sync

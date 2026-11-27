@@ -611,6 +611,100 @@ fn watch_deploys_to_the_preview_then_promote_and_rollback_move_live() {
 }
 
 #[test]
+fn watch_runs_migrations_on_the_preview_and_promote_runs_them_on_live() {
+    let server = Server::start();
+    let p = Project::new("migrations");
+    p.init(&server);
+    let site = p.name.clone();
+    p.write(
+        "server/notes.js",
+        "export default (req, ctx) => ctx.sql.all(\"SELECT body FROM notes\").map((r) => r.body);\n",
+    );
+    p.write(
+        "migrations/0001_notes.sql",
+        "CREATE TABLE notes (body TEXT NOT NULL);\n",
+    );
+    p.write(
+        "migrations/0002_seed.sql",
+        "INSERT INTO notes VALUES ('hello');\n",
+    );
+
+    let w = p.spawn(&["watch"], &[]);
+    w.wait_for("✓ ran migrations/0002_seed.sql", 1, WAIT);
+    let out = w.stdout();
+    let first = out
+        .find("✓ ran migrations/0001_notes.sql")
+        .expect("0001 ran");
+    assert!(
+        first
+            < out
+                .find("✓ ran migrations/0002_seed.sql")
+                .expect("0002 ran"),
+        "{out}"
+    );
+    let url = out
+        .lines()
+        .find_map(|l| l.strip_prefix("Preview: "))
+        .unwrap_or_else(|| panic!("no preview link: {out}"))
+        .to_owned();
+    let token = url.split("__preview=").nth(1).expect("token").to_owned();
+    poll("preview notes", WAIT, || {
+        preview_get(&server, &site, &token, "/__fn/notes").filter(|(_, b)| b == r#"["hello"]"#)
+    });
+
+    // A failing migration is reported; fixing the file runs it.
+    p.write("migrations/0003_bad.sql", "INSERT INTO nope VALUES (1);\n");
+    w.wait_for(
+        "migrations/0003_bad.sql failed: no such table: nope",
+        1,
+        WAIT,
+    );
+    p.write(
+        "migrations/0003_bad.sql",
+        "INSERT INTO notes VALUES ('again');\n",
+    );
+    w.wait_for("✓ ran migrations/0003_bad.sql", 1, WAIT);
+    // Editing one that ran is refused.
+    p.write(
+        "migrations/0001_notes.sql",
+        "CREATE TABLE notes (body TEXT);\n",
+    );
+    w.wait_for("has already run and can't change", 1, WAIT);
+    p.write(
+        "migrations/0001_notes.sql",
+        "CREATE TABLE notes (body TEXT NOT NULL);\n",
+    );
+    let r = w.interrupt();
+    assert_eq!(r.code, Some(0), "{r:?}");
+
+    let r = p.run(&["migrations"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(
+        r.stdout.contains("Migrations of the preview:")
+            && r.stdout.lines().filter(|l| l.ends_with(" ran")).count() == 3,
+        "{r:?}"
+    );
+
+    let r = p.run(&["promote", "-y"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(
+        r.stdout
+            .contains("Migrations to run on live's database first:\n  migrations/0001_notes.sql\n  migrations/0002_seed.sql\n  migrations/0003_bad.sql"),
+        "{r:?}"
+    );
+    assert!(
+        r.stdout.contains("✓ Ran migrations/0003_bad.sql on live"),
+        "{r:?}"
+    );
+    let (_, live) = server.get(&site, "/__fn/notes").expect("live fn");
+    assert_eq!(live, r#"["hello","again"]"#);
+    let r = p.run(&["migrations", "--live"], "", &[]);
+    assert!(r.stdout.contains("Migrations of the live site:"), "{r:?}");
+    let r = p.run(&["migrate", "--live"], "", &[]);
+    assert!(r.stdout.contains("Nothing to run."), "{r:?}");
+}
+
+#[test]
 fn stats_shows_what_the_server_counted() {
     let server = Server::start();
     let p = Project::new("stats");

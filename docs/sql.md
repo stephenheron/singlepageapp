@@ -1,8 +1,9 @@
 # `ctx.sql`: each site's own SQLite database
 
 Status: built, not yet deployed. Scope is the sandbox (`crates/sandbox`), the
-server (`crates/server/src/storage/app_db.rs`) and the docs; the CLI needs
-nothing new beyond wording.
+server (`crates/server/src/storage/app_db.rs`, `storage/migrations.rs`, the
+`migrations` route and promote in `api.rs`) and the CLI (`watch`, `promote`,
+`migrations`, `migrate`).
 
 ## Problem
 
@@ -18,10 +19,13 @@ site: `sites/<site>/data/app.sqlite`, the third file of the split by owner
 (`docs/storage.md`). Browsers have no route to it. KV stays the realtime
 store: SQL writes are not broadcast on `/__events`.
 
+```sql
+-- migrations/0001_create_notes.sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, at INTEGER NOT NULL);
+```
+
 ```js
 export default (req, ctx) => {
-  ctx.sql.exec(`CREATE TABLE IF NOT EXISTS notes (
-    id INTEGER PRIMARY KEY, body TEXT NOT NULL, at INTEGER NOT NULL)`);
   const { lastInsertRowid } = ctx.sql.run(
     "INSERT INTO notes (body, at) VALUES (?, ?)", req.body, Date.now());
   return ctx.sql.all("SELECT * FROM notes ORDER BY at DESC LIMIT ?", 20);
@@ -52,10 +56,34 @@ error, never a silent `NULL`.
 | Values out | INTEGER → a number when it is a safe integer, else a **BigInt**; REAL → number; TEXT → string; BLOB → `Uint8Array`. | Never rounded. node:sqlite throws on a large integer instead, but that would throw after a write had already happened (`RETURNING`). A BigInt breaks `JSON.stringify` loudly, which is the right place to notice. |
 | Transactions | **`batch` and `exec` each run in one transaction.** `BEGIN`, `COMMIT`, `SAVEPOINT` and `ROLLBACK` from site SQL are refused. | All calls of a site share one connection. A `BEGIN` left open by a call that threw would carry its writes into other calls. The common read-then-write cases fit one statement (`UPDATE ... RETURNING`, `INSERT ... ON CONFLICT`), and the rest fit a batch. An interactive transaction (a callback) is possible later; see "Later". |
 | One statement per call | `all`, `get`, `run` and each batch entry take **exactly one** statement; more is an error that points to `exec` and `batch`. | Otherwise a second statement would run without its rows being seen. |
-| Schema and migrations | **The site's own.** `PRAGMA user_version` (read and write) is allowed for its migrations. | The file has no platform DDL. The role stamp is `application_id` (`SPap`), which site SQL can't change. |
+| Schema | **The site's own**, set up by migrations (below). `PRAGMA user_version` (read and write) stays the site's. | The file has no platform DDL. The role stamp is `application_id` (`SPap`), which site SQL can't change. |
 | Who opens the file | **The first `ctx.sql` call.** | Sites that never use SQL have no file. `close_site` closes it with the others. |
 | `lastInsertRowid` | **The connection's**, as SQLite reports it (also after a statement that inserted nothing). | Same as better-sqlite3 and D1. Read it right after the insert. |
 | Previews | The preview has its own `app.sqlite` (its own `data/`). `preview reset --from-live` copies live's with `VACUUM INTO`. | The same rule as KV: a preview must never touch live data. |
+
+## Migrations
+
+Without them every handler would have to `CREATE TABLE IF NOT EXISTS` and
+check `user_version` itself, the first visitor after a deploy would be the
+one to hit a broken migration, and promote couldn't tell whether live's
+schema was ready for the code. So schema changes are code: SQL files in
+`migrations/<number>_<name>.sql`, synced, released and promoted like
+`server/`, and run by the platform when they are deployed.
+
+| Question | Decision | Why |
+| --- | --- | --- |
+| Format | **SQL files only**, `<digits>[_-<name>].sql`, one level under `migrations/`. Ordered by number (as a number), then name; two files with one number are refused. | A SQL file says exactly what changes. A data backfill is an `UPDATE`; anything needing JS can be a one-off handler. |
+| When they run | **When deployed, not on first use.** `POST …/migrations?slot=` runs a slot's pending files; `watch` calls it once the migration uploads of a burst are done (its uploads run 8 at a time in any order, so uploading can't mean running). `promote` runs the preview's files on live before swapping the code in. | A failing migration is reported to the developer by `watch` or `promote`, never to a visitor. Running before the code swap means new code never meets the old schema. |
+| Promote rules | Refused (409) while any of the preview's migrations is pending or changed there. A failure on live aborts the promote (400, `live: migrations/… failed: …`) and live's code stays as it was. A dry run lists what would run. | Only migrations that worked on the preview go live. |
+| The record | **`_singlepage_migrations (name, sha256, applied_at)` in `app.sqlite`**, written in the same transaction as each migration. Site SQL may read it; the authorizer refuses writes, DDL and triggers on it. | In the same file, the record can't disagree with the schema, and `preview reset --from-live` copies it with the data. |
+| Changing a migration | **Refused once it has run**: the upload is a 409, and a changed file blocks the run. A new file must be numbered after every file that has run. A pending file, one that failed included, can still change. | Two slots that ran the same files then have the same schema. In the preview, `preview reset --from-live` starts again from live's database. |
+| Deleting one | Allowed; the record keeps it (`missing` in the status). | Code can drop old migrations once every slot has run them. |
+| Rollback | **Code only.** The schema stays, like KV data. | Down migrations would have to be written and trusted for every change. Instead each migration must keep the previous release working: add first, remove in a later release. |
+| Each file | One transaction, run under the `ctx.sql` authorizer and limits (no `BEGIN`, `ATTACH`, ...), no parameters, at most 30 s per request. | The same guards as site SQL. 30 s because migrations run under the lifecycle lock, which uploads also take. |
+
+Run state per slot: `GET …/migrations?slot=` lists every file and recorded
+name as `applied`, `pending`, `changed` or `missing`. `singlepage
+migrations` prints it, `singlepage migrate` runs the pending ones by hand.
 
 ## Guards
 
@@ -127,6 +155,8 @@ nothing. The prelude (`crates/sandbox/src/js.rs`) builds row objects (with
 
 ## Later
 
+- Running migrations on a large live table can take longer than 30 s;
+  a background migration with progress would be the answer if that happens.
 - `ctx.sql.transaction(fn)`, a synchronous callback run inside `BEGIN` /
   `COMMIT` and rolled back if it throws or returns a promise.
 - A `singlepage sql "<query>"` command for owners (read-only against live,

@@ -18,6 +18,8 @@ never edit the host's storage directly.
   home page; anything here is served publicly as-is.
 - `server/` — server functions (sandboxed JS), one file per endpoint.
 - `cron/` — scheduled jobs (sandboxed JS), scheduled from `singlepage.json`.
+- `migrations/` — SQL migrations for the site's database (`ctx.sql`), e.g.
+  `migrations/0001_create_notes.sql`. Create the directory when you need it.
 - `singlepage.json` — endpoint, site name, site URL, and the `cron` schedule
   map. Synced.
 - `.singlepage.credentials.json` — secrets (admin token + deploy key). Gitignored;
@@ -40,8 +42,9 @@ directory until it is back); delete the files themselves to remove them.
   **Ask the user before promoting**: it changes the public site. It shows the
   file changes and asks for confirmation (`-y` skips that, `-m` adds a note).
 - `singlepage releases` lists the history; `singlepage rollback` restores the
-  previous release (`--to 7` any kept one). KV data and `.env` are never
-  promoted or rolled back: data belongs to live and only moves forward.
+  previous release (`--to 7` any kept one). KV data, SQL data and `.env` are
+  never promoted or rolled back: data belongs to live and only moves forward.
+  Migrations are promoted (and run on live) but a rollback never undoes them.
 - `singlepage watch --live` syncs straight to the live site instead. Avoid it
   unless the user asks.
 
@@ -264,11 +267,14 @@ Server functions and cron jobs share a SQLite database that belongs to the
 site. Browsers can't reach it and its changes aren't broadcast, so use KV for
 what pages read or subscribe to directly, and SQL for records you query.
 
+```sql
+-- migrations/0001_create_notes.sql
+CREATE TABLE notes (id INTEGER PRIMARY KEY, body TEXT NOT NULL, at INTEGER NOT NULL);
+```
+
 ```js
 // server/notes.js
 export default (req, ctx) => {
-  ctx.sql.exec(`CREATE TABLE IF NOT EXISTS notes (
-    id INTEGER PRIMARY KEY, body TEXT NOT NULL, at INTEGER NOT NULL)`);
   if (req.method === "POST") {
     ctx.sql.run("INSERT INTO notes (body, at) VALUES (?, ?)", req.body, Date.now());
   }
@@ -288,14 +294,8 @@ export default (req, ctx) => {
   one transaction use `ctx.sql.batch([[sql, ...params], ...])` (all or
   nothing; returns `[{ rows, changes, lastInsertRowid }]`) or
   `ctx.sql.exec(script)` (no parameters). `BEGIN`/`COMMIT` are refused.
-- The schema is yours. Create tables with `IF NOT EXISTS`, and migrate with
-  `PRAGMA user_version`:
-  ```js
-  const v = ctx.sql.get("PRAGMA user_version").user_version;
-  if (v < 1) ctx.sql.exec("ALTER TABLE notes ADD COLUMN tag TEXT; PRAGMA user_version = 1;");
-  ```
-  Migrations aren't promoted like code: the preview and live each run them
-  on their own database the first time the new code runs there.
+- Create and change tables with **migrations**, not from handlers (see
+  below).
 - Not allowed: `ATTACH`, `VACUUM`, temporary tables, extensions, and pragmas
   other than read-only ones such as `table_info`. Foreign keys are enforced.
   FTS5 full-text tables work.
@@ -304,6 +304,29 @@ export default (req, ctx) => {
   rows (use `LIMIT`), and a statement stops at the call's deadline. Errors are
   thrown as `Error`s with SQLite's message, e.g. `UNIQUE constraint failed:
   users.email`; catch them to answer with a 4xx.
+
+### Migrations
+
+- One SQL file per change in `migrations/`, named `<number>_<name>.sql`
+  (`0001_create_notes.sql`, `0002_add_note_tags.sql`). They run in number
+  order, once each, every file in one transaction (all of it or none).
+- `singlepage watch` uploads them and runs new ones on the **preview's**
+  database, printing `✓ ran migrations/…` or the SQL error. A failed
+  migration hasn't run: fix the file and save, and it runs again.
+- `singlepage promote` runs them on **live's** database before putting the
+  code live, and shows them in its summary. It refuses while a migration
+  hasn't run on the preview; a migration failing on live stops the promote
+  with live unchanged.
+- **Never edit a migration that has run** (the upload is refused). Add a
+  new one. If one that ran on the preview was wrong, `singlepage preview
+  reset --from-live` restores the preview's database from live, and watch
+  runs the migrations again. Number new files after the existing ones.
+- Rollback restores code but **not** the schema. Write each migration so the
+  code before it still works: add tables and columns (with defaults) first;
+  drop or rename old ones only in a later release, once no live code uses
+  them.
+- `singlepage migrations` (or `--live`) shows what has run. Don't touch the
+  `_singlepage_migrations` table; it is the record.
 
 ## Secrets — `.env`
 
@@ -423,9 +446,9 @@ Functions                 calls  errors       avg
   `readonly` key; pages `kv.on` / `kv.subscribe` to it.
 - **User-editable state:** the page writes a `readwrite` key directly with
   `kv.set`.
-- **Records to list, search, sort or count (posts, orders, scores):** rows in
-  `ctx.sql`, read and written by server functions; the page calls `fn.get` /
-  `fn.post`. Write a `readonly` KV key as well if pages should update live.
+- **Records to list, search, sort or count (posts, orders, scores):** a table
+  created by a migration, read and written through `ctx.sql` in server
+  functions; the page calls `fn.get` / `fn.post`. Write a `readonly` KV key as well if pages should update live.
 - **Per-visitor data (cart, drafts, preferences, progress):** the page uses
   `user.kv` — private and scoped to that visitor, no login required.
 - **Enforced per-visitor rules (one vote, quotas, "my submissions"):** a server
