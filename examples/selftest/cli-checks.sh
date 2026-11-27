@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Checks the selftest page can't: deploy-key auth and rotation, file upload
-# and delete through the API, and custom-domain add/list/remove.
+# and delete through the API, reading live's logs, and custom-domain
+# add/list/remove.
 #
 # Run from examples/selftest with `singlepage watch` stopped (rotating the key
 # invalidates the key a running watch holds). Needs the CLI on PATH or
@@ -45,6 +46,13 @@ check "the new key uploads" 200 "$(upload "$NEW" "two")"
 check "the new upload is served" two "$(served)"
 check "the new key deletes the file" 200 "$(remove "$NEW")"
 check "the deleted file is gone" 404 "$(curl -s -o /dev/null -w '%{http_code}' "${URL}cli-probe.txt")"
+
+echo "Logs"
+TOKEN="cli-$RANDOM$RANDOM"
+curl -s -o /dev/null "${URL}__fn/log?token=$TOKEN"
+logs=$("$SP" logs --live --json -n 50 2>&1)
+check "logs --live shows the function's console.log" yes "$(grep -q "\"selftest log $TOKEN\"" <<<"$logs" && echo yes || echo no)"
+check "logs --live shows its warning as warn" yes "$(grep "selftest warn $TOKEN" <<<"$logs" | grep -q '"level":"warn"' && echo yes || echo no)"
 
 echo "Custom domains (about a minute: add waits for DNS that will never resolve)"
 "$SP" domain add --no-primary "$DOMAIN" >/dev/null 2>&1 || true

@@ -365,20 +365,15 @@ test("Sandbox APIs", "web and node APIs (from a bundled TypeScript function)", a
   return Object.entries(results).map(([name, r]) => ({ name, ok: r.ok, detail: r.ok ? "" : `got ${r.got}` }));
 });
 
-test("Logs", "console output streams as log frames", async () => {
+test("Logs", "console output is not sent to pages", async () => {
   const ev = await openEvents();
   try {
     const token = RUN + "log";
     await fn.get("log", { token });
-    const logs = await waitFor(() => {
-      const l = ev.frames.filter((f) => f.type === "log" && f.data.message.includes(token));
-      return l.length >= 2 ? l : null;
-    }, 5000, "two log frames");
-    eq(
-      logs.map((f) => [f.data.source, f.data.level, f.data.message]),
-      [["server/log.js", "log", `selftest log ${token}`], ["server/log.js", "warn", `selftest warn ${token}`]],
-      "frames",
-    );
+    // Server code may log what visitors must not see: read logs with
+    // `singlepage logs`, never from the page's event stream.
+    await sleep(1500);
+    eq(ev.frames.filter((f) => f.type === "log"), [], "log frames");
   } finally {
     ev.close();
   }

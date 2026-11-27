@@ -5,7 +5,7 @@ real server: static files, the injected client, KV and its visibility
 classes, live updates, per-visitor identity and storage, server functions
 (request shape, every return form, errors, `.env`, outbound fetch and the
 SSRF guard, the sandbox's web and node APIs, bundled TypeScript, shared code
-and npm packages), log streaming, cron, `ctx.sql` with its migrations
+and npm packages), that logs never reach pages, cron, `ctx.sql` with its migrations
 (`migrations/`), and rate limits.
 
 ## Set up

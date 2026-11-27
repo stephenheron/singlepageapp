@@ -383,14 +383,13 @@ describe("web APIs", () => {
   });
 
   test("an error thrown in a timer callback is logged, not fatal", async () => {
-    const ws = await srv.events(s.name);
+    const before = (await srv.logs(s)).length;
     const v = await run(`await new Promise((r) => { setTimeout(() => { throw new Error("in timer"); }, 1); setTimeout(r, 20); }); return "survived";`);
     expect(v).toBe("survived");
-    const f = await ws.next((x) => x.type === "log");
-    expect(f.data.level).toBe("error");
-    expect(f.data.message).toStartWith("Uncaught error in timer: ");
-    expect(f.data.message).toContain("in timer");
-    ws.close();
+    const f = (await srv.waitLogs(s, before + 1))[before];
+    expect(f.level).toBe("error");
+    expect(f.message).toStartWith("Uncaught error in timer: ");
+    expect(f.message).toContain("in timer");
   });
 
   test("FormData exists but isn't a supported fetch body", async () => {

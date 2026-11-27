@@ -1,4 +1,4 @@
-// /__events WebSocket: live-reload "change" frames, filtered "kv" frames, "log"
+// /__events WebSocket: live-reload "change" frames, filtered "kv" frames, no log
 // frames, and socket teardown.
 //
 // Absence is asserted without sleeps: frames on one socket arrive in order, and
@@ -239,8 +239,8 @@ describe("kv frames", () => {
   });
 });
 
-describe("log frames", () => {
-  test("console output from server code is broadcast unfiltered", async () => {
+describe("logs", () => {
+  test("console output from server code is never sent to pages, only kept for the logs API", async () => {
     const s = await srv.createSite("ev-log");
     await srv.upload(
       s.name,
@@ -257,17 +257,21 @@ describe("log frames", () => {
     );
     const ws = await srv.events(s.name); // no subscription needed
     expect(await (await srv.fn(s.name, "/log")).json()).toBe("done");
-    const logs = (await ws.barrier(s.deployKey)).filter((f) => f.type === "log");
-    expect(logs.map((f) => ({ source: f.data.source, level: f.data.level, message: f.data.message }))).toEqual([
+    // Server code may log what visitors must not see.
+    expect((await ws.barrier(s.deployKey)).filter((f) => f.type === "log")).toEqual([]);
+    const r = await srv.api("GET", `/api/sites/${s.name}/logs`, { token: s.deployKey });
+    expect(r.status).toBe(200);
+    const { logs } = (await r.json()) as { logs: { id: number; ts: number; source: string; level: string; message: string }[] };
+    expect(logs.map(({ source, level, message }) => ({ source, level, message }))).toEqual([
       { source: "server/log.js", level: "log", message: 'hello {"a":1} 2 [3]' },
       { source: "server/log.js", level: "warn", message: "careful" },
       { source: "server/log.js", level: "error", message: "bad" },
       { source: "server/log.js", level: "log", message: "info is log" },
       { source: "server/log.js", level: "log", message: "undefined null true" },
     ]);
-    for (const f of logs) {
-      expect(Object.keys(f.data)).toEqual(["ts", "source", "level", "message"]);
-      expect(Math.abs(f.data.ts - Date.now())).toBeLessThan(60_000);
+    for (const l of logs) {
+      expect(Object.keys(l).sort()).toEqual(["id", "level", "message", "source", "ts"]);
+      expect(Math.abs(l.ts - Date.now())).toBeLessThan(60_000);
     }
     ws.close();
   });

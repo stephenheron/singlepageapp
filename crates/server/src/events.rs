@@ -8,8 +8,6 @@
 //!   stored text re-serialised as `JSON.stringify(JSON.parse(text))`, or the
 //!   raw text as a JSON string when it doesn't parse. Private keys never get
 //!   here (storage filters them).
-//! - `log`: `{"ts":…,"source":…,"level":…,"message":…}` from server/cron
-//!   code, to every socket of the site.
 //!
 //! A socket subscribes by sending `{"type":"sub","patterns":[…]}`, which
 //! replaces its previous patterns (non-strings dropped, at most 256 kept). A
@@ -52,17 +50,9 @@ pub enum KvChange<'a> {
     Delete { key: &'a str },
 }
 
-/// One persisted log line.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct LogEntry {
-    /// Epoch milliseconds, as stored in `logs.ts` (the column).
-    pub ts: i64,
-    pub source: String,
-    pub level: String,
-    pub message: String,
-}
-
-/// Receiver for storage change notifications.
+/// Receiver for storage change notifications. Log lines are not among them:
+/// they are only read through the deploy-key API (`GET …/logs`), never sent
+/// to pages, since server code may log what visitors must not see.
 ///
 /// Called after the write has committed, while the site's database lock is
 /// still held, so notifications for one site arrive in commit order.
@@ -71,7 +61,6 @@ pub struct LogEntry {
 /// must not call back into [`crate::storage::Storage`] for the same site.
 pub trait StorageEvents: Send + Sync {
     fn kv_changed(&self, site: &str, change: KvChange<'_>);
-    fn log_appended(&self, site: &str, entry: &LogEntry);
 }
 
 /// Drops every notification.
@@ -80,7 +69,6 @@ pub struct NoEvents;
 
 impl StorageEvents for NoEvents {
     fn kv_changed(&self, _site: &str, _change: KvChange<'_>) {}
-    fn log_appended(&self, _site: &str, _entry: &LogEntry) {}
 }
 
 pub const EVENTS_PATH: &str = "/__events";
@@ -431,10 +419,6 @@ impl StorageEvents for EventHub {
         let f = Utf8Bytes::from(kv_frame(change));
         self.send(site, &f, |c| matches(&c.patterns, key));
     }
-
-    fn log_appended(&self, site: &str, entry: &LogEntry) {
-        self.broadcast(site, "log", entry);
-    }
 }
 
 /// Drive one upgraded socket until it closes, is closed by the hub, stalls
@@ -602,16 +586,6 @@ mod tests {
         assert_eq!(
             frame("change", "/styles/main.css").expect("frame").as_str(),
             r#"{"type":"change","data":"/styles/main.css"}"#
-        );
-        let log = LogEntry {
-            ts: 5,
-            source: "server/x.js".into(),
-            level: "warn".into(),
-            message: "m".into(),
-        };
-        assert_eq!(
-            frame("log", &log).expect("frame").as_str(),
-            r#"{"type":"log","data":{"ts":5,"source":"server/x.js","level":"warn","message":"m"}}"#
         );
     }
 

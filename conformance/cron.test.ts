@@ -1,6 +1,6 @@
 // Cron jobs scheduled from singlepage.json. Uses a every-second expression
 // ("* * * * * *", croner's 6-field form) and observes runs through KV frames on
-// /__events, so nothing sleeps.
+// /__events and log lines through the logs API, so nothing sleeps for long.
 import { test, expect, beforeAll, afterAll, describe } from "bun:test";
 import { startServer, type TestServer, type CreatedSite, type EventSocket } from "./harness.ts";
 
@@ -121,17 +121,15 @@ describe("errors", () => {
       JSON.stringify({ cron: { bad: "not a cron expression", empty: "   ", nonstring: 5, good: EVERY_SECOND } }),
     );
     // Each bad entry is logged once, in job-name order.
-    const logs = [];
-    for (let i = 0; i < 3; i++) logs.push((await ws.next((f) => f.type === "log")).data);
+    const logs = await srv.waitLogs(s, 3);
     for (const l of logs) expect([l.source, l.level]).toEqual(["cron", "error"]);
     expect(logs[0].message).toStartWith(`invalid cron expression for "bad": `);
     expect(logs[1].message).toStartWith(`invalid cron expression for "empty": `);
     expect(logs[2].message).toBe(`invalid cron expression for "nonstring": 5 is not a string`);
     await runFrame(ws, "good");
-    // Nothing more is logged as the good job keeps running.
-    const mark = ws.cursor;
     await runFrame(ws, "good");
-    expect(ws.frames.slice(mark).filter((f) => f.type === "log")).toEqual([]);
+    // Nothing more is logged as the good job keeps running.
+    expect((await srv.logs(s)).length).toBe(3);
     ws.close();
   });
 
@@ -161,7 +159,7 @@ describe("errors", () => {
     await runFrame(ws, "good");
     await runFrame(ws, "good");
     // No "invalid cron expression" line for any of them.
-    expect(ws.frames.filter((f) => f.type === "log")).toEqual([]);
+    expect((await srv.logs(s)).map((l) => l.message).filter((m) => m.startsWith("invalid cron expression"))).toEqual([]);
     ws.close();
   });
 
@@ -204,8 +202,8 @@ describe("errors", () => {
   test("a scheduled job with no file logs 'not found' each tick", async () => {
     const { s, ws } = await site("cron-ghost");
     await srv.upload(s.name, s.deployKey, "singlepage.json", JSON.stringify({ cron: { ghost: EVERY_SECOND } }));
-    const log = await ws.next((f) => f.type === "log", 4000);
-    expect(log.data).toMatchObject({ source: "cron/ghost.js", level: "error", message: 'cron "ghost" failed: not found' });
+    const [log] = await srv.waitLogs(s);
+    expect(log).toMatchObject({ source: "cron/ghost.js", level: "error", message: 'cron "ghost" failed: not found' });
     ws.close();
   });
 
@@ -213,10 +211,9 @@ describe("errors", () => {
     const { s, ws } = await site("cron-throw");
     await srv.upload(s.name, s.deployKey, "cron/boom.js", `export default () => { throw new Error("kaboom"); };`);
     await srv.upload(s.name, s.deployKey, "singlepage.json", JSON.stringify({ cron: { boom: EVERY_SECOND } }));
-    const a = await ws.next((f) => f.type === "log", 4000);
-    expect(a.data).toMatchObject({ source: "cron/boom.js", level: "error", message: 'cron "boom" failed: kaboom' });
-    const b = await ws.next((f) => f.type === "log", 4000);
-    expect(b.data.message).toBe('cron "boom" failed: kaboom');
+    const [a, b] = await srv.waitLogs(s, 2);
+    expect(a).toMatchObject({ source: "cron/boom.js", level: "error", message: 'cron "boom" failed: kaboom' });
+    expect(b.message).toBe('cron "boom" failed: kaboom');
     ws.close();
   });
 
@@ -224,8 +221,8 @@ describe("errors", () => {
     const { s, ws } = await site("cron-console");
     await srv.upload(s.name, s.deployKey, "cron/talk.js", `export default (e) => console.log("ran", e.job);`);
     await srv.upload(s.name, s.deployKey, "singlepage.json", JSON.stringify({ cron: { talk: EVERY_SECOND } }));
-    const log = await ws.next((f) => f.type === "log", 4000);
-    expect(log.data).toMatchObject({ source: "cron/talk.js", level: "log", message: "ran talk" });
+    const [log] = await srv.waitLogs(s);
+    expect(log).toMatchObject({ source: "cron/talk.js", level: "log", message: "ran talk" });
     ws.close();
   });
 });

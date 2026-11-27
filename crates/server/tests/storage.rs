@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
 use singlepage_server::config::KvQuota;
-use singlepage_server::events::{KvChange, LogEntry, StorageEvents};
+use singlepage_server::events::{KvChange, StorageEvents};
 use singlepage_server::stats::{By, Counts, HOUR_MS, Kind, Stats, StatsRow, Tally};
 use singlepage_server::storage::{ClientWrite, KvClass, Storage, StorageError, now_ms};
 
@@ -31,12 +31,6 @@ impl StorageEvents for Recorder {
             KvChange::Delete { key } => format!("{site} delete {key}"),
         };
         self.events.lock().expect("lock").push(e);
-    }
-    fn log_appended(&self, site: &str, entry: &LogEntry) {
-        self.events.lock().expect("lock").push(format!(
-            "{site} log {} {} {}",
-            entry.source, entry.level, entry.message
-        ));
     }
 }
 
@@ -617,7 +611,8 @@ fn logs_keep_the_last_thousand() {
         st.append_log("l", "cron", "log", &format!("line {i}"))
             .expect("log");
     }
-    assert_eq!(rec.take().len(), 1005);
+    // Log lines are not storage events: pages never see them.
+    assert!(rec.take().is_empty());
     let c = Connection::open(site_db(dir.path(), "l")).expect("open");
     let (n, min, max): (i64, i64, i64) = c
         .query_row("SELECT COUNT(*), MIN(id), MAX(id) FROM logs", [], |r| {

@@ -339,6 +339,8 @@ export type ServerOptions = {
 };
 
 export type CreatedSite = { name: string; url: string; deployKey: string };
+/** One line of `GET /api/sites/<name>/logs`. */
+export type LogLine = { id: number; ts: number; source: string; level: string; message: string };
 
 type FetchInit = RequestInit & { headers?: Record<string, string>; jar?: CookieJar };
 
@@ -529,6 +531,24 @@ export class TestServer {
   /** Call a server function. */
   fn(site: string, path: string, init: FetchInit = {}): Promise<Response> {
     return this.fetch(site, `/__fn${path}`, init);
+  }
+
+  /** The site's stored log lines (live's, up to 1000), oldest first. */
+  async logs(site: CreatedSite): Promise<LogLine[]> {
+    const r = await this.api("GET", `/api/sites/${site.name}/logs?limit=1000`, { token: site.deployKey });
+    if (r.status !== 200) throw new Error(`logs(${site.name}): ${r.status} ${await r.text()}`);
+    return ((await r.json()) as { logs: LogLine[] }).logs;
+  }
+
+  /** Poll the logs until there are at least `n` lines, then return them. */
+  async waitLogs(site: CreatedSite, n = 1, timeoutMs = 4000): Promise<LogLine[]> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      const lines = await this.logs(site);
+      if (lines.length >= n) return lines;
+      if (Date.now() > deadline) throw new Error(`waitLogs(${site.name}): ${lines.length} of ${n} lines after ${timeoutMs} ms`);
+      await new Promise((r) => setTimeout(r, 50));
+    }
   }
 }
 

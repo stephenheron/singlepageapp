@@ -118,7 +118,7 @@ mod tests {
 
     use super::*;
     use crate::config::KvQuota;
-    use crate::events::{KvChange, LogEntry, StorageEvents};
+    use crate::events::{KvChange, StorageEvents};
 
     #[derive(Default)]
     struct Recorder(Mutex<Vec<String>>);
@@ -130,12 +130,6 @@ mod tests {
                 KvChange::Delete { key } => format!("{site} delete {key}"),
             };
             self.0.lock().expect("lock").push(line);
-        }
-        fn log_appended(&self, site: &str, entry: &LogEntry) {
-            self.0.lock().expect("lock").push(format!(
-                "{site} log {} {} {}",
-                entry.source, entry.level, entry.message
-            ));
         }
     }
 
@@ -195,10 +189,14 @@ mod tests {
     fn logs_env_and_site_dir() {
         let (dir, h, events) = host(quota());
         h.append_log("s", "server/x.js", "warn", "careful");
-        assert_eq!(
-            *events.0.lock().expect("lock"),
-            ["s log server/x.js warn careful"]
-        );
+        let lines = h.storage.logs("s", None, 10).expect("logs");
+        let lines: Vec<_> = lines
+            .iter()
+            .map(|l| (l.source.as_str(), l.level.as_str(), l.message.as_str()))
+            .collect();
+        assert_eq!(lines, [("server/x.js", "warn", "careful")]);
+        // Log lines are not storage events: pages never see them.
+        assert!(events.0.lock().expect("lock").is_empty());
         // A missing site loses the line without panicking.
         h.append_log("gone", "cron", "error", "x");
         assert!(h.read_env("s").is_empty());

@@ -7,7 +7,6 @@
 use rusqlite::{Connection, OptionalExtension, params};
 
 use super::{Schema, Storage, StorageError, Upgrade, now_ms};
-use crate::events::LogEntry;
 use crate::stats::{self, By, StatsRow, Tally};
 
 /// Meta key holding the last file-write time (epoch ms as a decimal string).
@@ -128,8 +127,9 @@ impl Storage {
         self.with_site_db(site, |conn| durable_meta_set(conn, key, value))
     }
 
-    /// Persist a line from server/cron code, trim the table to the
-    /// retention window, and notify subscribers.
+    /// Persist a line from server/cron code and trim the table to the
+    /// retention window. Nothing is broadcast: logs are read through the
+    /// deploy-key API only.
     pub fn append_log(
         &self,
         site: &str,
@@ -150,15 +150,6 @@ impl Storage {
             tx.prepare_cached("DELETE FROM logs WHERE id <= ?")?
                 .execute([newest - LOG_RETENTION])?;
             tx.commit()?;
-            self.inner.events.log_appended(
-                site,
-                &LogEntry {
-                    ts,
-                    source: source.to_owned(),
-                    level: level.to_owned(),
-                    message: message.to_owned(),
-                },
-            );
             Ok(())
         })
     }

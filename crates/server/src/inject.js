@@ -171,7 +171,7 @@ fn.post = (name, body, opts) => fn(name, { ...opts, method: "POST", body });
 
 // --- event stream ----------------------------------------------------------
 // One per-site WebSocket carries every frame as { type, data }: "change" (live
-// reload) and "log" go to every page; "kv" (key/value store changes) is filtered
+// reload) goes to every page; "kv" (key/value store changes) is filtered
 // server-side by this page's subscription. We send the union of our subscribers'
 // patterns as { type: "sub", patterns: [...] } and re-send it whenever it changes
 // or the socket (re)opens, so the server only pushes the keys this page wants.
@@ -212,7 +212,6 @@ function onMessage(e) {
   } else if (msg.type === "kv") {
     dispatchKv(msg.data); // { key, action, value? }
   }
-  // "log" frames are ignored on the page (used by tooling/devtools).
 }
 
 // Fan a kv change out to subscribers, matching each by its declared pattern.

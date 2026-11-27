@@ -1,4 +1,5 @@
-// Writes site logs; the page watches for them as "log" frames on /__events.
+// Writes site logs. The page checks they never reach it on /__events;
+// cli-checks.sh reads them back with `singlepage logs --live`.
 export default (req, ctx) => {
   console.log("selftest log", req.query.token);
   ctx.console.warn("selftest warn", req.query.token);
