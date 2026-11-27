@@ -22,6 +22,9 @@ https:// {
 	tls {
 		on_demand
 	}
+	# Compress text responses (HTML, CSS, JS, JSON, SVG, ...) for clients that
+	# accept it. Images, fonts and other already-compressed types pass through.
+	encode zstd gzip
 	reverse_proxy 127.0.0.1:8080
 }
 
