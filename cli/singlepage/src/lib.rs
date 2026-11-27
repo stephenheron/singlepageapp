@@ -2,6 +2,7 @@
 //! preview, promote and roll back releases, read its traffic stats, and
 //! manage its deploy key and custom domains.
 
+pub mod access;
 pub mod commands;
 pub mod docs;
 pub mod domain;
@@ -39,6 +40,10 @@ pub enum Command {
         /// when omitted).
         #[arg(long, value_name = "URL")]
         endpoint: Option<String>,
+        /// Make the site private from the start: only people with its link
+        /// can open it (sets "access": "link" in singlepage.json).
+        #[arg(long)]
+        private: bool,
     },
     /// Upload the project to the site's private preview, then keep it in
     /// sync with local changes.
@@ -95,6 +100,14 @@ pub enum Command {
     /// The site's private preview.
     #[command(subcommand)]
     Preview(PreviewCommand),
+    /// Who can open the live site, and its link when it is private.
+    ///
+    /// Set "access": "link" (private) or "public" in singlepage.json and
+    /// promote it; this shows what live is serving.
+    Access {
+        #[command(subcommand)]
+        cmd: Option<AccessCommand>,
+    },
     /// Page loads and function calls (with errors and average time).
     ///
     /// Counted by the server per hour, kept for 90 days. Page loads are
@@ -131,6 +144,16 @@ pub enum ReleasesCommand {
     Show {
         #[arg(value_parser = parse_release)]
         release: u64,
+    },
+}
+
+#[derive(Debug, Subcommand)]
+pub enum AccessCommand {
+    /// Print the private site's link. Anyone with it can open the site.
+    Link {
+        /// Issue a new link; earlier links and cookies stop working.
+        #[arg(long)]
+        rotate: bool,
     },
 }
 
@@ -203,7 +226,7 @@ pub enum DomainCommand {
 /// Run one command in the current directory.
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
-        Command::Init { endpoint } => commands::init(endpoint).await,
+        Command::Init { endpoint, private } => commands::init(endpoint, private).await,
         Command::Watch { live } => watch::watch(live).await,
         Command::Promote { message, yes } => releases::promote(message, yes).await,
         Command::Rollback { to, yes } => releases::rollback(to, yes).await,
@@ -213,6 +236,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Diff { from, to } => releases::diff_releases(from, to).await,
         Command::Release { message } => releases::release(message).await,
         Command::Preview(cmd) => releases::preview(cmd).await,
+        Command::Access { cmd } => access::access(cmd).await,
         Command::Stats { days, hourly, json } => stats::stats(days, hourly, json).await,
         Command::RotateKey => commands::rotate_key().await,
         Command::RegenDocs => commands::regen_docs(),

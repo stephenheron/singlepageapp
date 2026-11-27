@@ -45,6 +45,18 @@ directory until it is back); delete the files themselves to remove them.
 - `singlepage watch --live` syncs straight to the live site instead. Avoid it
   unless the user asks.
 
+## Private sites
+
+- `"access": "link"` in `singlepage.json` makes the live site private: only
+  people with its link (`singlepage access` prints it) can open it, and it
+  isn't listed or indexed. `"public"` (or no `access`) is the default.
+- It ships like code: promote (or roll back) to apply it. **Never change
+  `access` without asking the user**, and say so when a promote or rollback
+  changes it. Making a site public asks for confirmation even with `-y`.
+- A private site's server functions can't receive webhooks (the caller has no
+  link). Scripts can call them with `Authorization: Bearer <token>`, the token
+  being the link's `__access` value.
+
 ## Static pages and the injected client
 
 Put HTML/CSS/JS in `public/`. `/` serves `public/index.html`, `/about/` serves

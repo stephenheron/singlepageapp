@@ -355,6 +355,14 @@ impl Store {
             .map_err(|e| ReleaseError::Corrupt(format!("manifest {id}: {e}")))
     }
 
+    /// One file of a release (`None` if the release doesn't have it).
+    pub fn read_file(&self, m: &Manifest, rel: &str) -> io::Result<Option<Vec<u8>>> {
+        let Some(entry) = m.files.get(rel) else {
+            return Ok(None);
+        };
+        std::fs::read(self.object_path(&entry.sha256)).map(Some)
+    }
+
     /// The newest release: what was last installed (or snapshotted).
     pub fn current(&self) -> Result<Option<Manifest>, ReleaseError> {
         match self.ids()?.last() {

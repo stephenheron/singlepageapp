@@ -18,7 +18,8 @@ use crate::reserved::{self, Reserved};
 use crate::events::Refused;
 use crate::proxy::{self, Client};
 use crate::state::AppState;
-use crate::{apex, api, events, functions, inject, kv_route, preview, sites, static_files};
+use crate::access::{self, Mode};
+use crate::{apex, api, events, functions, inject, kv_route, link_gate, preview, sites, static_files};
 
 pub fn router(state: AppState) -> Router {
     // Body extractors added in later phases inherit the global cap (axum's own
@@ -116,23 +117,38 @@ async fn route(state: &AppState, req: Request) -> Res {
         return http::error(StatusCode::NOT_FOUND, "unknown site");
     }
 
+    // The site has a primary custom domain and this isn't it: page loads go
+    // there. Before the gates, so a link opened on the subdomain arrives at
+    // the primary domain with its token, and the cookie lands on the host the
+    // visitor stays on.
+    if let Some(redirect) = sites::canonical_redirect(state, method, &url, host, &site) {
+        return redirect;
+    }
+
     // A preview: only holders of its link get in, and nothing of it is indexed.
     let key = sites::SiteKey::parse(&site);
     if key.preview {
         if let Some(res) = preview::gate(state, key.name, &url, headers, client.https).await {
-            return preview::noindex(res);
+            return link_gate::noindex(res);
         }
-        let res = serve_site(state, &site, host, &url, client, parts, body).await;
-        return preview::noindex(res);
+        let res = serve_site(state, &site, &url, client, parts, body).await;
+        return link_gate::noindex(res);
     }
-    serve_site(state, &site, host, &url, client, parts, body).await
+    // A private site: the same, with its own link.
+    if state.access().mode(&site) == Mode::Link {
+        if let Some(res) = access::gate(state, &site, &url, headers, client.https).await {
+            return access::mark_private(res);
+        }
+        let res = serve_site(state, &site, &url, client, parts, body).await;
+        return access::mark_private(res);
+    }
+    serve_site(state, &site, &url, client, parts, body).await
 }
 
 /// Everything an existing site's host answers, once it may be served.
 async fn serve_site(
     state: &AppState,
     site: &str,
-    host: &str,
     url: &Url,
     client: Client,
     mut parts: Parts,
@@ -142,11 +158,6 @@ async fn serve_site(
     let headers = &parts.headers;
     let pathname = url.path();
     let site = site.to_owned();
-
-    // The site has a primary custom domain and this isn't it: page loads go there.
-    if let Some(redirect) = sites::canonical_redirect(state, method, url, host, &site) {
-        return redirect;
-    }
 
     // Per-site event stream; answered before identity (the socket needs no
     // cookie).

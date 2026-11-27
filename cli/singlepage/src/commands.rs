@@ -60,12 +60,21 @@ const ENV_TEMPLATE: &str = "\
 # EXAMPLE_API_KEY=your-key-here
 ";
 
-pub async fn init(endpoint: Option<String>) -> anyhow::Result<()> {
-    let config = match project::existing_config()? {
+pub async fn init(endpoint: Option<String>, private: bool) -> anyhow::Result<()> {
+    let mut config = match project::existing_config()? {
+        ExistingConfig::Project(_) if private => bail!(
+            "this project already has a site: to make it private, set \"access\": \"link\" in {CONFIG} and `singlepage promote`"
+        ),
         ExistingConfig::Project(cfg) => return refresh_project(&cfg, endpoint.as_deref()),
         ExistingConfig::Partial(map) => map,
         ExistingConfig::None => serde_json::Map::new(),
     };
+    if private {
+        config.insert("access".into(), "link".into());
+    }
+    // Sent with the creation, so the server makes the site private before
+    // anyone can open it (a hand-written "access" counts too).
+    let access = config.get("access").cloned();
     let mut creds = load_creds()?;
     let admin = require_admin(&creds, "creating a site")?;
 
@@ -88,14 +97,17 @@ pub async fn init(endpoint: Option<String>) -> anyhow::Result<()> {
         .unwrap_or_default();
 
     let api = Api::new(&endpoint, Token::Admin, admin.clone());
-    let site: CreatedSite = api
-        .call(
-            Method::POST,
-            &[],
-            Body::Json(serde_json::json!({ "name": dir_name })),
-        )
-        .await?
-        .json()?;
+    let mut body = serde_json::json!({ "name": dir_name });
+    if let Some(a) = &access {
+        body["access"] = a.clone();
+    }
+    let site: CreatedSite = api.call(Method::POST, &[], Body::Json(body)).await?.json()?;
+    let private_link = if access.as_ref().and_then(serde_json::Value::as_str) == Some("link") {
+        let deploy = Api::new(&endpoint, Token::Deploy, site.deploy_key.clone());
+        Some(crate::access::link(&deploy, &site.name, false).await?)
+    } else {
+        None
+    };
 
     project::write_config(config, &endpoint, &site.name, &site.url)?;
     creds.admin_token = Some(admin);
@@ -118,6 +130,10 @@ pub async fn init(endpoint: Option<String>) -> anyhow::Result<()> {
     })?;
 
     println!("✓ Created site \"{}\" at {}", site.name, site.url);
+    if let Some(url) = &private_link {
+        println!("  Private: only people with the link can open it.");
+        println!("  Link: {url}");
+    }
     println!();
     println!("  Config        {CONFIG}");
     println!("  Credentials   {CREDS} (gitignored; keep it secret)");

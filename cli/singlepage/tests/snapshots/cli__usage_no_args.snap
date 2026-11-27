@@ -19,6 +19,7 @@ stderr:
   |   diff        The files that differ between two releases (or one and the current)
   |   release     Record live as it is as a release (after `watch --live`)
   |   preview     The site's private preview
+  |   access      Who can open the live site, and its link when it is private
   |   stats       Page loads and function calls (with errors and average time)
   |   rotate-key  Issue a new deploy key for the site; the old one stops working
   |   regen-docs  Re-render the agent guide (SKILL.md and the AGENTS.md block)

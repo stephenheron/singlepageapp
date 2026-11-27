@@ -119,6 +119,81 @@ struct Outcome {
     release: Option<Summary>,
     target: Option<Summary>,
     changes: Changes,
+    /// Live's access mode before and after (servers without private sites
+    /// leave it out).
+    #[serde(default)]
+    access: Option<AccessChange>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+struct AccessChange {
+    before: String,
+    after: String,
+}
+
+impl AccessChange {
+    fn changes(&self) -> bool {
+        self.before != self.after
+    }
+
+    fn makes_public(&self) -> bool {
+        self.changes() && self.after == "public"
+    }
+
+    fn makes_private(&self) -> bool {
+        self.changes() && self.after == "link"
+    }
+
+    /// The summary line for a change of access, if there is one.
+    fn line(&self) -> Option<String> {
+        if !self.changes() {
+            return None;
+        }
+        let note = if self.makes_public() {
+            ": anyone with the URL can open it"
+        } else {
+            ""
+        };
+        let mut after = crate::access::label(&self.after);
+        if self.makes_public() {
+            after = after.to_uppercase();
+        }
+        Some(format!(
+            "  Access: {} → {after}{note}",
+            crate::access::label(&self.before)
+        ))
+    }
+}
+
+/// Print an access change, and whether it needs asking even with `-y`
+/// (making a site public does).
+fn show_access(change: Option<&AccessChange>) -> bool {
+    let Some(c) = change else {
+        return false;
+    };
+    if let Some(line) = c.line() {
+        println!("{line}");
+    }
+    c.makes_public()
+}
+
+/// After a change to private: the link, since a fresh browser now gets a 401.
+async fn print_link_if_private(api: &Api, cfg: &Config, change: Option<&AccessChange>) -> anyhow::Result<()> {
+    if change.is_some_and(AccessChange::makes_private) {
+        println!("  Live is now private. Link: {}", crate::access::link(api, &cfg.site, false).await?);
+    }
+    Ok(())
+}
+
+/// `-y` skips the question, except for one that makes the site public.
+fn approved(question: &str, yes: bool, makes_public: bool) -> bool {
+    if yes && !makes_public {
+        return true;
+    }
+    if yes {
+        println!("This makes the site public, so it asks even with -y.");
+    }
+    confirm(question)
 }
 
 /// `v<id>`.
@@ -236,7 +311,8 @@ pub async fn promote(message: Option<String>, yes: bool) -> anyhow::Result<()> {
     };
     println!("Promoting the preview of \"{}\" to live:", cfg.site);
     dry.changes.print("no file changes");
-    if !yes && !confirm("Promote?") {
+    let makes_public = show_access(dry.access.as_ref());
+    if !approved("Promote?", yes, makes_public) {
         bail!("not promoted");
     }
     let mut body = serde_json::json!({});
@@ -249,6 +325,7 @@ pub async fn promote(message: Option<String>, yes: bool) -> anyhow::Result<()> {
     let out: Outcome = api.call(Method::POST, &path, Body::Json(body)).await?.json()?;
     let release = out.release.map(|r| r.id).unwrap_or_default();
     println!("✓ Released {} to {}", v(release), cfg.site_url()?);
+    print_link_if_private(&api, &cfg, out.access.as_ref()).await?;
     println!("  `singlepage rollback` puts the previous release back.");
     Ok(())
 }
@@ -277,13 +354,14 @@ pub async fn rollback(to: Option<u64>, yes: bool) -> anyhow::Result<()> {
     };
     println!("Rolling \"{}\" back to {}:", cfg.site, describe(&target, now));
     dry.changes.print("no file changes");
+    let makes_public = show_access(dry.access.as_ref());
     if list(&api, &cfg).await?.live_dirty {
         println!(
             "warning: live has changes that aren't in any release (from `watch --live`); rolling back discards them. `singlepage release` records them first."
         );
     }
     println!("KV data and .env are not rolled back.");
-    if !yes && !confirm("Roll back?") {
+    if !approved("Roll back?", yes, makes_public) {
         bail!("not rolled back");
     }
     let out: Outcome = api.call(Method::POST, &path, Body::Json(body)).await?.json()?;
@@ -293,6 +371,7 @@ pub async fn rollback(to: Option<u64>, yes: bool) -> anyhow::Result<()> {
         v(release),
         v(target.id)
     );
+    print_link_if_private(&api, &cfg, out.access.as_ref()).await?;
     Ok(())
 }
 
@@ -488,6 +567,24 @@ mod tests {
             ["  + cron/j.js", "  ~ public/b", "  - server/x.js"]
         );
         assert!(diff(&a, &a).is_empty());
+    }
+
+    #[test]
+    fn access_changes() {
+        let c = |b: &str, a: &str| AccessChange { before: b.into(), after: a.into() };
+        assert_eq!(c("public", "public").line(), None);
+        assert_eq!(
+            c("public", "link").line().as_deref(),
+            Some("  Access: public → private (link only)")
+        );
+        assert_eq!(
+            c("link", "public").line().as_deref(),
+            Some("  Access: private (link only) → PUBLIC: anyone with the URL can open it")
+        );
+        assert!(c("link", "public").makes_public());
+        assert!(!c("public", "public").makes_public());
+        assert!(c("public", "link").makes_private());
+        assert!(approved("q", true, false));
     }
 
     #[test]

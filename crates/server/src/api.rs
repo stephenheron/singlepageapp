@@ -40,6 +40,7 @@ use crate::releases;
 use crate::sites;
 use crate::state::AppState;
 use crate::static_files::decode_text;
+use crate::access::{self, Mode};
 use crate::stats::{self, By};
 
 /// A matched API route. Path captures are still percent-encoded (each
@@ -69,6 +70,8 @@ pub enum ApiRoute {
     Releases { name: String, action: ReleaseAction },
     /// `GET /api/sites/<name>/stats`
     Stats { name: String },
+    /// `GET /api/sites/<name>/access`, `POST …/access/link`
+    Access { name: String, link: bool },
 }
 
 /// What a [`ApiRoute::Releases`] request does.
@@ -156,6 +159,8 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
             action: ReleaseAction::Get((*id).to_owned()),
         }),
         ["stats"] if method == Method::GET => Some(ApiRoute::Stats { name }),
+        ["access"] if method == Method::GET => Some(ApiRoute::Access { name, link: false }),
+        ["access", "link"] if method == Method::POST => Some(ApiRoute::Access { name, link: true }),
         _ => None,
     }
 }
@@ -181,6 +186,9 @@ pub async fn handle_api(
             release_route(state, headers, body, &name, action).await
         }
         Some(ApiRoute::Stats { name }) => stats_route(state, url, headers, &name).await,
+        Some(ApiRoute::Access { name, link }) => {
+            access_route(state, headers, https, body, &name, link).await
+        }
         Some(ApiRoute::Domains {
             name,
             domain,
@@ -239,7 +247,7 @@ fn storage_error(e: &StorageError) -> Res {
 
 /// The token of a single `Authorization: Bearer <token>` header (the scheme
 /// is case-insensitive, RFC 9110 §11.1); `None` otherwise.
-fn bearer(headers: &HeaderMap) -> Option<&str> {
+pub fn bearer(headers: &HeaderMap) -> Option<&str> {
     let mut values = headers.get_all(header::AUTHORIZATION).iter();
     let (value, None) = (values.next()?, values.next()) else {
         return None;
@@ -441,14 +449,29 @@ async fn create_site(state: &AppState, headers: &HeaderMap, https: bool, body: B
     if base.is_empty() {
         return error(StatusCode::BAD_REQUEST, "a valid 'name' is required");
     }
+    let mode = match parsed.get("access") {
+        None | Some(serde_json::Value::Null) => None,
+        Some(serde_json::Value::String(m)) => match Mode::parse(m) {
+            Some(m) => Some(m),
+            None => return error(StatusCode::BAD_REQUEST, access::INVALID),
+        },
+        Some(_) => return error(StatusCode::BAD_REQUEST, access::INVALID),
+    };
 
     let st = state.clone();
     let created = blocking(move || {
         let _guard = lifecycle_lock().write().unwrap_or_else(|e| e.into_inner());
         let name = unique_site_name(&st.config().sites_dir, &base);
-        let index = st.site_dir(&name).join("public").join("index.html");
-        write_atomic(&index, starter_html(&name).as_bytes())?;
+        let dir = st.site_dir(&name);
+        // A private site's config goes in first, so that no request finds
+        // the site before it is private.
+        if let Some(mode) = mode {
+            let config = format!("{}\n", serde_json::json!({ "access": mode.as_str() }));
+            write_atomic(&dir.join("singlepage.json"), config.as_bytes())?;
+        }
+        write_atomic(&dir.join("public").join("index.html"), starter_html(&name).as_bytes())?;
         st.storage().open_site(&name)?;
+        st.hook_access_reload(&name);
         let key = set_site_deploy_key(st.storage(), &name)?;
         Ok((name, key))
     })
@@ -501,6 +524,7 @@ async fn delete_site(state: &AppState, headers: &HeaderMap, raw_name: &str) -> R
         let preview = sites::preview_key(&n);
         st.hook_cron_stop(&n);
         st.hook_domains_forget_site(&n);
+        st.access().forget(&n);
         st.stats().forget_site(&n);
         forget_key(&st, &n, true);
         forget_key(&st, &preview, true);
@@ -876,6 +900,7 @@ fn after_change(state: &AppState, site: &str, rel: &str) {
     }
     if rel == "singlepage.json" {
         state.hook_cron_reschedule(site);
+        state.hook_access_reload(site);
     } else if rel.starts_with("server/") || rel.starts_with("cron/") {
         state.hook_sandbox_invalidate(site, rel);
     }
@@ -935,6 +960,12 @@ async fn files(
     } else {
         None
     };
+    if relpath == "singlepage.json"
+        && let Some(b) = &bytes
+        && let Err(msg) = access::validate(b)
+    {
+        return error(StatusCode::BAD_REQUEST, msg);
+    }
 
     let st = state.clone();
     let (n, rel) = (name.clone(), relpath.clone());
@@ -1057,7 +1088,7 @@ async fn preview_route(
                 name.clone(),
             );
             let token = match blocking(move || {
-                crate::preview::current_token(&storage, &secret, &n, rotate)
+                crate::preview::GATE.current_token(&storage, &secret, &n, rotate)
             })
             .await
             {
@@ -1072,7 +1103,7 @@ async fn preview_route(
             }
             let url = format!(
                 "{scheme}://{key}.{authority}/?{}={token}",
-                crate::preview::TOKEN_PARAM
+                crate::preview::GATE.param
             );
             respond(StatusCode::OK, &Link { url })
         }
@@ -1147,6 +1178,75 @@ async fn preview_route(
     }
 }
 
+
+// --- access ----------------------------------------------------------------------
+
+/// Who may see the live site (deploy key):
+///
+/// ```text
+/// GET  /api/sites/<name>/access                -> { mode }
+/// POST /api/sites/<name>/access/link {rotate?} -> { url }   (409 when public)
+/// ```
+///
+/// The mode is set in `singlepage.json`, not here. The link is on the
+/// site's primary custom domain when it has one (cookies are per host).
+async fn access_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    https: bool,
+    body: Body,
+    raw_name: &str,
+    link: bool,
+) -> Res {
+    let name = match deploy_auth(state, headers, raw_name).await {
+        Ok(n) => n,
+        Err(res) => return *res,
+    };
+    let mode = state.access().mode(&name);
+    if !link {
+        #[derive(Serialize)]
+        struct Access {
+            mode: Mode,
+        }
+        return respond(StatusCode::OK, &Access { mode });
+    }
+    let parsed = match optional_json(state, body).await {
+        Ok(v) => v,
+        Err(res) => return *res,
+    };
+    let rotate = match flag(&parsed, "rotate") {
+        Ok(b) => b,
+        Err(res) => return *res,
+    };
+    if mode == Mode::Public {
+        return error(
+            StatusCode::CONFLICT,
+            "the site is public: set \"access\": \"link\" in singlepage.json and deploy it first",
+        );
+    }
+    let (storage, secret, n) = (
+        state.storage().clone(),
+        state.config().auth_secret.clone(),
+        name.clone(),
+    );
+    let token = match blocking(move || access::GATE.current_token(&storage, &secret, &n, rotate)).await {
+        Ok(t) => t,
+        Err(e) => return storage_error(&e),
+    };
+    let origin = match state.domains().primary_domain(&name) {
+        Some(primary) => format!("https://{primary}"),
+        None => {
+            let (scheme, authority) = state.config().request_origin(headers, https);
+            format!("{scheme}://{name}.{authority}")
+        }
+    };
+    #[derive(Serialize)]
+    struct Link {
+        url: String,
+    }
+    let url = format!("{origin}/?{}={token}", access::GATE.param);
+    respond(StatusCode::OK, &Link { url })
+}
 
 // --- releases --------------------------------------------------------------------
 
@@ -1327,22 +1427,37 @@ async fn release_route(
                 Ok((StatusCode::CREATED, serde_json::json!({ "release": to_json(&summary) })))
             }
             ReleaseAction::Promote | ReleaseAction::Rollback => {
-                let outcome = if action == ReleaseAction::Promote {
+                let before = access::read_mode(&site_dir);
+                let (outcome, after) = if action == ReleaseAction::Promote {
                     let preview = st.site_dir(&sites::preview_key(&name));
-                    releases::promote(&store, &site_dir, &preview, note, dry_run, now)?
+                    let o = releases::promote(&store, &site_dir, &preview, note, dry_run, now)?;
+                    (o, access::read_mode(&preview))
                 } else {
-                    releases::rollback(&store, &site_dir, target, dry_run, now)?
+                    let o = releases::rollback(&store, &site_dir, target, dry_run, now)?;
+                    // After a real rollback live holds the target's files (and
+                    // pruning may have dropped the target's manifest).
+                    let after = match (&o.target, dry_run) {
+                        (Some(t), true) => {
+                            let config = store.read_file(&store.load(t.id)?, "singlepage.json")?;
+                            access::mode_of(config.as_deref())
+                        }
+                        _ => access::read_mode(&site_dir),
+                    };
+                    (o, after)
                 };
                 if !dry_run {
                     // Live's code changed wholesale: fresh contexts, the new
-                    // cron config, and a reload for open tabs.
+                    // cron config and access mode, and a reload for open tabs.
                     st.hook_sandbox_invalidate_site(&name);
                     st.hook_cron_reschedule(&name);
+                    st.hook_access_reload(&name);
                     st.hook_reload(&name, "/");
                     st.storage()
                         .meta_set(&name, storage::DEPLOYED_AT_META, &now.to_string())?;
                 }
-                Ok((StatusCode::OK, to_json(&outcome)))
+                let mut body = to_json(&outcome);
+                body["access"] = serde_json::json!({ "before": before, "after": after });
+                Ok((StatusCode::OK, body))
             }
         }
     })

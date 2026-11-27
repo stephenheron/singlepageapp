@@ -614,3 +614,70 @@ fn stats_shows_what_the_server_counted() {
     let last: Vec<&str> = lines[lines.len() - 1].split_whitespace().collect();
     assert_eq!(last[2..], ["3", "1", "0"], "{r:?}");
 }
+
+#[test]
+fn init_private_makes_a_private_site_and_going_public_always_asks() {
+    let server = Server::start();
+    let p = Project::new("private");
+    let admin = [("SINGLEPAGE_APP_TOKEN", ADMIN)];
+    let r = p.run(&["init", "--private", "--endpoint", &server.endpoint()], "", &admin);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let link_prefix = format!("http://{}.localhost:{}/?__access=", p.name, server.port);
+    assert!(r.stdout.contains("Private: only people with the link"), "{r:?}");
+    assert!(r.stdout.contains(&format!("Link: {link_prefix}")), "{r:?}");
+    let cfg: serde_json::Value = serde_json::from_str(&p.read("singlepage.json")).expect("config");
+    assert_eq!(cfg["access"], "link");
+    assert_eq!(server.get(&p.name, "/").map(|r| r.0), Some(401));
+
+    // A second --private on the same project explains how instead.
+    let r = p.run(&["init", "--private"], "", &admin);
+    assert_eq!(r.code, Some(1), "{r:?}");
+    assert!(r.stderr.contains("already has a site"), "{r:?}");
+
+    let r = p.run(&["access"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("is private (link only)"), "{r:?}");
+    assert!(r.stdout.contains(&format!("Link: {link_prefix}")), "{r:?}");
+    let r = p.run(&["access", "link", "--rotate"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.trim().starts_with(&link_prefix), "{r:?}");
+
+    // Going public through promote asks even with -y.
+    let key = p.creds()["deployKey"].as_str().expect("key").to_owned();
+    let preview_config = |access: &str| {
+        let path = format!("/api/sites/{}/files?path=singlepage.json&slot=preview", p.name);
+        let body = format!(r#"{{"access":"{access}"}}"#);
+        assert_eq!(server.api("PUT", &path, &key, body.as_bytes()).map(|r| r.0), Some(200));
+    };
+    let index = format!("/api/sites/{}/files?path=public/index.html&slot=preview", p.name);
+    assert_eq!(server.api("PUT", &index, &key, b"<p>hi</p>").map(|r| r.0), Some(200));
+    preview_config("public");
+    let r = p.run(&["promote", "-y"], "", &[]);
+    assert_eq!(r.code, Some(1), "{r:?}");
+    assert!(
+        r.stdout.contains("Access: private (link only) → PUBLIC: anyone with the URL can open it"),
+        "{r:?}"
+    );
+    assert!(r.stdout.contains("asks even with -y"), "{r:?}");
+    assert_eq!(server.get(&p.name, "/").map(|r| r.0), Some(401));
+    let r = p.run(&["promote", "-y"], "y\n", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert_eq!(server.get(&p.name, "/").map(|r| r.0), Some(200));
+    // The local file still says private.
+    let r = p.run(&["access"], "", &[]);
+    assert!(r.stdout.contains("is public"), "{r:?}");
+    assert!(r.stdout.contains("here says private (link only)"), "{r:?}");
+
+    // Going private needs no extra question, and prints the link.
+    preview_config("link");
+    let r = p.run(&["promote", "-y"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert!(r.stdout.contains("Access: public → private (link only)"), "{r:?}");
+    assert!(r.stdout.contains(&format!("Live is now private. Link: {link_prefix}")), "{r:?}");
+    assert_eq!(server.get(&p.name, "/").map(|r| r.0), Some(401));
+
+    // Rolling back to public asks too.
+    let r = p.run(&["rollback", "-y"], "", &[]);
+    assert_eq!(r.code, Some(1), "{r:?}");
+    assert!(r.stderr.contains("not rolled back"), "{r:?}");
+}

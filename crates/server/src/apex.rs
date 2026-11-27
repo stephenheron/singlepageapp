@@ -47,6 +47,8 @@ fn collect_cards(state: &AppState, scheme: &str, authority: &str) -> Vec<SiteCar
     let base = &state.config().base_domain;
     let mut cards: Vec<SiteCard> = sites::list(&state.config().sites_dir)
         .into_iter()
+        // A private site isn't advertised (not even its name or title).
+        .filter(|name| state.access().mode(name) == crate::access::Mode::Public)
         .map(|name| {
             // A site with an active primary custom domain is listed under it
             // (always https: Caddy issues custom domains a cert on demand).

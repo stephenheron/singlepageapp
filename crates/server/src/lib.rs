@@ -32,6 +32,7 @@
 //! | [`mime`]       | Extension → Content-Type for static files. |
 //! | [`preview`]    | Preview access: token links, the `sp_preview` cookie, noindex. |
 
+pub mod access;
 pub mod apex;
 pub mod api;
 pub mod app;
@@ -46,6 +47,7 @@ pub mod identity;
 pub mod inject;
 pub mod storage;
 pub mod kv_route;
+pub mod link_gate;
 pub mod memory;
 pub mod mime;
 pub mod preview;

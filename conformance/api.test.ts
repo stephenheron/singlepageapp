@@ -208,6 +208,9 @@ describe("uploads", () => {
       await expectJson(await srv.putFile(s.name, s.deployKey, path, bytes), 200, { ok: true, path });
       expect(new Uint8Array(readFileSync(srv.sitePath(s.name, path)))).toEqual(bytes);
     }
+    // Bytes that aren't a JSON object make the site private (access fails
+    // closed); the tests below fetch from it.
+    await srv.upload(s.name, s.deployKey, "singlepage.json", "{}");
   });
 
   test("an empty body writes an empty file", async () => {

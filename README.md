@@ -47,8 +47,8 @@ singlepage promote                            # puts the preview live as a relea
 `init` calls the server, creates the site (named after the directory), scaffolds
 the dirs, and writes:
 
-- **`singlepage.json`** — endpoint, site name, site URL, and the `cron` map.
-  Synced to the server; carries no secrets.
+- **`singlepage.json`** — endpoint, site name, site URL, the `cron` map, and
+  `access` when the site is private. Synced to the server; carries no secrets.
 - **`.singlepage.credentials.json`** — the admin token and this site's **deploy
   key**, gitignored (owner-only permissions) and never synced.
 - **An agent guide** — a frontend-focused guide for AI coding agents, installed as
@@ -66,6 +66,9 @@ another one or touch `singlepage.json`; it only refreshes the agent guide. A
 `singlepage.json` written by hand before the first `init` (say, with a `cron`
 map) keeps its keys; `init` adds the endpoint, site and URL.
 
+`init --private` makes a site that only people with its link can open; see
+[Private sites](#private-sites).
+
 `watch` deploys to the site's private preview and prints its link (e.g.
 `http://preview--my-site.localhost:3000/?__preview=…`). Edit files under
 `public/`, `server/`, or `cron/` and `watch` deploys them; open pages
@@ -77,16 +80,18 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 
 | Command | What it does |
 | --- | --- |
-| `singlepage init [--endpoint URL]` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). In an existing project: refresh the agent guide only. |
+| `singlepage init [--endpoint URL] [--private]` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). `--private` creates the site private (`"access": "link"`) and prints its link. In an existing project: refresh the agent guide only. |
 | `singlepage watch [--live]` | Upload the project to the site's preview (with `--live`: to the live site), print the preview link, then watch `public/ server/ cron/` + `singlepage.json` + `.env` and sync changes (deploy key). `.env` always goes to the site itself (live and preview share it). Stops before uploading if the server has no previews, since it would put the files live. `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
-| `singlepage promote [-m MSG] [-y]` | Show the files the preview would change on live, ask, then put the preview's code live as a new release (deploy key). Records the git commit (and whether the tree is dirty) when run in a git work tree. |
-| `singlepage rollback [--to ID] [-y]` | Show the target release and the files that change, warn about live changes no release holds, ask, then restore it as a new release. Default: the release before the current one. |
+| `singlepage promote [-m MSG] [-y]` | Show the files the preview would change on live (and any change of access), ask, then put the preview's code live as a new release (deploy key). Records the git commit (and whether the tree is dirty) when run in a git work tree. A promote that makes the site public asks even with `-y`; one that makes it private prints the link. |
+| `singlepage rollback [--to ID] [-y]` | Show the target release and the files that change, warn about live changes no release holds, ask, then restore it as a new release. Default: the release before the current one. Access changes are shown and asked about as for `promote`. |
 | `singlepage releases [show ID]` | List the releases, newest first (`*` = live), or one release's files. Says when live has changes no release holds. |
 | `singlepage diff A [B]` | The files added, changed and removed between two releases (default B: the current one). |
 | `singlepage release [-m MSG]` | Record live as it is as a release (for `watch --live`). |
 | `singlepage preview url [--rotate]` | Print the preview's private link; `--rotate` issues a new one, so earlier links and cookies stop working. |
 | `singlepage preview reset [--from-live]` | Empty the preview (files, KV, logs); `--from-live` makes it a copy of live's code and KV. |
 | `singlepage preview delete` | Remove the preview. |
+| `singlepage access` | Whether live is public or private, its link when private, and whether the local `singlepage.json` asks for something else. |
+| `singlepage access link [--rotate]` | Print the private site's link; `--rotate` issues a new one, so earlier links and cookies stop working. |
 | `singlepage stats [--days N] [--hourly] [--json]` | Page loads per page and calls, errors (5xx) and average time per server function, summed over the last N UTC days (default 30, at most 90; deploy key). `--hourly` prints one line per hour instead (loads, calls, errors) in the local time zone, for the last N × 24 hours (default 24). `--json` prints the server's response as it is. See [Stats](#stats). |
 | `singlepage rotate-key` | Issue a new deploy key for the site and save it to the credentials file; the old one stops working. Also how a checkout without the credentials file gets a key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
@@ -100,7 +105,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 `singlepage --help` lists the commands and `singlepage <command> --help`
 describes one. Admin commands take the admin token from the credentials file,
 else from `SINGLEPAGE_APP_TOKEN` in the environment; `watch` takes the deploy
-key (as do `promote`, `rollback`, `releases`, `preview` and `stats`) from the
+key (as do `promote`, `rollback`, `releases`, `preview`, `access` and `stats`) from the
 credentials file, else `SINGLEPAGE_DEPLOY_KEY`. Only `init` saves
 the admin token; `rotate-key` and `delete` change nothing but the deploy key.
 The CLI never reads its tokens from `.env` (that file holds the site's own
@@ -448,6 +453,39 @@ don't create releases; the release list reports them as `liveDirty`, and
 `POST /api/sites/<name>/releases` records live as it is. Implemented in
 `preview.rs` and `releases.rs`; the design is in `docs/preview-slots.md`.
 
+### Private sites
+
+`"access": "link"` in live's `singlepage.json` puts the live site behind a
+link, the way a preview is. `"public"`, or no `access`, is the default.
+
+- **The gate.** A link from `POST /api/sites/<name>/access/link` (or
+  `singlepage access`) carries `?__access=<token>`, which a redirect swaps for
+  an HttpOnly cookie (`sp_access`, `__Host-sp_access` on HTTPS).
+  `Authorization: Bearer <token>` gets in too, for scripts. Anything else gets
+  a 401: a short page for browsers that says nothing about the site, the JSON
+  error otherwise. The gate covers every path, `/__fn`, `/__kv`, `/__me` and
+  the `/__events` handshake included, so a private site can't receive
+  webhooks.
+- **Shipped with the code.** The setting is part of each release, so
+  `promote`, `rollback` and `watch --live` change it (the CLI shows the change,
+  and asks even with `-y` before making a site public). A preview's own
+  `access` never affects live. `init --private` creates the site with the
+  setting already on live, so it is never public, even briefly.
+- **Links.** The token is an HMAC of the site name and a rotation counter kept
+  in the site's meta, not in the file, so a rollback never brings back a link
+  that was rotated away. Going from public to private also rotates it. With
+  an active primary custom domain the link is on that domain; on the
+  subdomain, the canonical redirect keeps the token, so the cookie is set on
+  the host the visitor stays on.
+- **Fails closed.** Uploading an unknown `access` value is a 400. A live
+  `singlepage.json` that isn't a JSON object makes the site private.
+- **Unlisted and uncached.** Private sites are left off the apex page. Every
+  response is `X-Robots-Tag: noindex`, and its `Cache-Control` gets `private`
+  (`public` is dropped).
+
+Implemented in `access.rs` and `link_gate.rs` (the gate shared with
+previews); the design is in `docs/private-sites.md`.
+
 ### Stats
 
 The server counts, per site and per hour (UTC):
@@ -492,7 +530,7 @@ Two secret types, strictly scoped:
 
 | Method & path | Auth | Purpose |
 | --- | --- | --- |
-| `POST /api/sites` | admin token | Create a site `{ name }`; returns `{ name, url, deployKey }` (key shown once; `url` is `<scheme>://<name>.<BASE_DOMAIN>[:port]/`, with the port the request came in on). |
+| `POST /api/sites` | admin token | Create a site `{ name, access? }` (`access`: `"public"` or `"link"`, written to live's `singlepage.json` before the site is reachable); returns `{ name, url, deployKey }` (key shown once; `url` is `<scheme>://<name>.<BASE_DOMAIN>[:port]/`, with the port the request came in on). |
 | `POST /api/sites/<name>/deploy-key` | admin token | Rotate (or first-issue) the site's deploy key. |
 | `DELETE /api/sites/<name>` | admin token | Delete the site: stops cron, closes live sockets, releases its custom domains, removes all files + KV + logs. Irreversible. |
 | `GET /api/sites/<name>/domains` | admin token | List the site's custom domains. |
@@ -505,8 +543,10 @@ Two secret types, strictly scoped:
 | `POST /api/sites/<name>/preview/link` | deploy key | `{ rotate? }` → `{ url }`: the preview's private link. |
 | `POST /api/sites/<name>/preview/reset` | deploy key | `{ fromLive? }`: empty the preview, or make it a copy of live's code and KV. |
 | `DELETE /api/sites/<name>/preview` | deploy key | Remove the preview. |
-| `POST /api/sites/<name>/promote` | deploy key | `{ message?, git?: { commit, dirty }, dryRun? }` → `{ release, changes }`. 409 without a preview, 507 over the release storage cap. |
-| `POST /api/sites/<name>/rollback` | deploy key | `{ to?, dryRun? }` → `{ release, target, changes }`. 409 with no earlier release, 404 for an unknown one. |
+| `POST /api/sites/<name>/promote` | deploy key | `{ message?, git?: { commit, dirty }, dryRun? }` → `{ release, changes, access: { before, after } }`. 409 without a preview, 507 over the release storage cap. |
+| `POST /api/sites/<name>/rollback` | deploy key | `{ to?, dryRun? }` → `{ release, target, changes, access: { before, after } }`. 409 with no earlier release, 404 for an unknown one. |
+| `GET /api/sites/<name>/access` | deploy key | `{ mode }`: `public` or `link`, as live is serving it. |
+| `POST /api/sites/<name>/access/link` | deploy key | `{ rotate? }` → `{ url }`: the private site's link (on the primary custom domain if there is one). 409 when live is public. |
 | `GET /api/sites/<name>/releases` | deploy key | `{ current, liveDirty, releases }`, newest first. |
 | `POST /api/sites/<name>/releases` | deploy key | `{ message?, git? }`: record live as it is (201). |
 | `GET /api/sites/<name>/releases/<id>` | deploy key | One release's manifest (`files`: path → `{ sha256, size }`). |

@@ -14,6 +14,7 @@ use std::sync::{Arc, Weak};
 
 use singlepage_sandbox::{RunOptions, Sandbox, SandboxConfig};
 
+use crate::access::{AccessIndex, Mode};
 use crate::config::Config;
 use crate::cron::{self, BoxFuture, JobRunner, Scheduler};
 use crate::domains::{self, DomainIndex};
@@ -33,6 +34,8 @@ pub struct AppState {
 struct Inner {
     config: Config,
     domains: DomainIndex,
+    /// Each live site's access mode (from its `singlepage.json`).
+    access: AccessIndex,
     storage: Storage,
     env: EnvCache,
     events: Arc<EventHub>,
@@ -62,6 +65,8 @@ impl AppState {
         sites::purge_deleted(&config.sites_dir);
         let domains = DomainIndex::new(&config.base_domain, config.public_ips.clone(), resolver);
         domains.load(&storage, &config.sites_dir);
+        let access = AccessIndex::new(config.sites_dir.clone());
+        access.load_all();
         // Sandbox limits are SandboxConfig's defaults, except the global
         // context cap, which is sized to the host.
         let sandbox_config = SandboxConfig {
@@ -75,6 +80,7 @@ impl AppState {
             inner: Arc::new_cyclic(|me| Inner {
                 config,
                 domains,
+                access,
                 storage,
                 env,
                 events,
@@ -93,6 +99,11 @@ impl AppState {
 
     pub fn domains(&self) -> &DomainIndex {
         &self.inner.domains
+    }
+
+    /// Each live site's access mode.
+    pub fn access(&self) -> &AccessIndex {
+        &self.inner.access
     }
 
     /// The per-site databases (KV, logs, meta). Also what the identity module
@@ -187,6 +198,16 @@ impl AppState {
         self.inner
             .cron
             .reschedule(site, &config, &self.inner.cron_runner);
+    }
+
+    /// Live's `singlepage.json` changed (written, deleted, promoted or
+    /// rolled back): re-read its access mode. Previews are always gated, so
+    /// their file is ignored. Blocking.
+    pub fn hook_access_reload(&self, site: &str) -> Option<Mode> {
+        if sites::is_preview(site) {
+            return None;
+        }
+        Some(self.inner.access.reload(&self.inner.storage, site))
     }
 
     /// Stop the site's cron jobs (site deletion).
