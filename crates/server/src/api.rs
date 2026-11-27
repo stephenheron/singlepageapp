@@ -43,6 +43,7 @@ use crate::domains::{self, DomainError};
 use crate::http::{self, Res};
 use crate::kv_route::{blocking, read_body_capped};
 use crate::releases;
+use crate::routes;
 use crate::sites;
 use crate::state::AppState;
 use crate::static_files::decode_text;
@@ -1054,6 +1055,12 @@ async fn files(
         && let Err(msg) = access::validate(b)
     {
         return error(StatusCode::BAD_REQUEST, msg);
+    }
+    if relpath == "singlepage.json"
+        && let Some(b) = &bytes
+        && let Err(msg) = routes::validate(b)
+    {
+        return error(StatusCode::BAD_REQUEST, &msg);
     }
     // A migration file, as text: checked against the slot's record below.
     let migration = match (relpath.strip_prefix("migrations/"), &bytes) {

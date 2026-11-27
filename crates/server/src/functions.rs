@@ -2,6 +2,9 @@
 //! default export of `sites/<site>/server/<rest>.js` in the sandbox with a
 //! plain request object, and turns what it returns into the response.
 //!
+//! A route in the site's `singlepage.json` can put a function at one of the
+//! site's own paths as well ([`handle_route`]).
+//!
 //! Paths that normalise outside `server/` and paths containing a NUL are a
 //! 404; malformed percent-encoding is a 400 (see
 //! [`singlepage_sandbox::fn_relpath`]).
@@ -16,8 +19,10 @@ use singlepage_sandbox::{FnPathError, Reply, RunOptions, RunResult, fn_relpath};
 use url::Url;
 
 use crate::http::{self, Res};
+use crate::inject::INJECT_PATH;
 use crate::kv_route::read_body_capped;
 use crate::state::AppState;
+use crate::static_files::inject_client;
 use crate::stats::Kind;
 
 /// Wall-clock budget per request (`SERVER_DEADLINE_MS`): allows slow outbound fetches.
@@ -49,28 +54,94 @@ pub async fn handle_fn(
         }
         Err(FnPathError::OutsideServerDir) => return not_found(),
     };
+    run(state, site, &relpath, method, url, headers, body, user_id).await
+}
+
+/// Run the function a route names (`script`, e.g. `server/feed.js`) for a
+/// request to one of the site's own paths; the caller has applied the `fn`
+/// rate limit. The handler sees the request as it came (`req.path` is the
+/// path asked for). Counted like a `/__fn` call.
+///
+/// Its answer is a page of the site, so an HTML document (one with a
+/// `</body>`) gets the client tag, unless it already loads the client.
+#[allow(clippy::too_many_arguments)]
+pub async fn handle_route(
+    state: &AppState,
+    site: &str,
+    script: &str,
+    method: &Method,
+    url: &Url,
+    headers: &HeaderMap,
+    body: Body,
+    user_id: &str,
+) -> Res {
+    let res = run(state, site, script, method, url, headers, body, user_id).await;
+    with_client(res).await
+}
+
+/// Insert the client tag into an HTML document.
+async fn with_client(res: Res) -> Res {
+    let is_html = res
+        .headers()
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/html"));
+    if !is_html {
+        return res;
+    }
+    let (parts, body) = res.into_parts();
+    // The body was built from bytes in memory (`descriptor_response`).
+    let Ok(html) = axum::body::to_bytes(body, usize::MAX).await else {
+        return http::internal_error(&"reading a function's response");
+    };
+    let contains = |needle: &[u8]| {
+        html.windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+    };
+    let page = if contains(b"</body>") && !contains(INJECT_PATH.as_bytes()) {
+        Body::from(inject_client(&html))
+    } else {
+        Body::from(html)
+    };
+    Res::from_parts(parts, page)
+}
+
+/// Run `relpath` (a site-relative script) for this request and answer with
+/// what it returns.
+#[allow(clippy::too_many_arguments)]
+async fn run(
+    state: &AppState,
+    site: &str,
+    relpath: &str,
+    method: &Method,
+    url: &Url,
+    headers: &HeaderMap,
+    body: Body,
+    user_id: &str,
+) -> Res {
     let body = read_body(method, body, state.config().max_body_bytes).await;
     let request = marshal_request(method, url, headers);
 
     let opts = RunOptions {
         deadline: SERVER_DEADLINE,
-        source: Some(relpath.clone()),
+        source: Some(relpath.to_owned()),
         user: Some(user_id.to_owned()),
         body: Some(body),
     };
     let started = Instant::now();
     let result = state
         .sandbox()
-        .run_module(site, &relpath, &request, opts)
+        .run_module(site, relpath, &request, opts)
         .await;
     let elapsed = started.elapsed();
     let counted = !matches!(result, RunResult::NotFound);
-    let res = response_for(state, site, &relpath, result);
+    let res = response_for(state, site, relpath, result);
     if counted {
         let failed = res.status().is_server_error();
         state
             .stats()
-            .record(site, Kind::Fn, &relpath, elapsed, failed);
+            .record(site, Kind::Fn, relpath, elapsed, failed);
     }
     res
 }
@@ -514,6 +585,36 @@ mod tests {
         assert_eq!(header(&h, "content-type"), ["application/json"]);
         let (s, _, b) = parts(run_error(RunResult::Timeout("interrupted".into()))).await;
         assert_eq!((s, b.as_str()), (504, r#"{"error":"interrupted"}"#));
+    }
+
+    #[tokio::test]
+    async fn routed_html_documents_get_the_client() {
+        let tag = crate::static_files::INJECT_TAG;
+        let page = |json: &str| with_client(ok(json));
+        let html =
+            r#"{"headers":{"content-type":"Text/HTML; charset=utf-8"},"body":"<body>x</BODY>"}"#;
+        let (s, _, b) = parts(page(html).await).await;
+        assert_eq!((s, b), (200, format!("<body>x{tag}\n</BODY>")));
+        // A fragment, a page that already loads the client and other types
+        // are sent as they are.
+        for (json, body) in [
+            (
+                r#"{"headers":{"content-type":"text/html"},"body":"<p>x</p>"}"#,
+                "<p>x</p>",
+            ),
+            (
+                r#"{"headers":{"content-type":"text/html"},"body":"<script src='/__inject.js'></script></body>"}"#,
+                "<script src='/__inject.js'></script></body>",
+            ),
+            (r#"{"body":"<body></body>"}"#, "<body></body>"),
+            (
+                r#"{"headers":{"content-type":"text/htmlx"},"body":"</body>"}"#,
+                "</body>",
+            ),
+        ] {
+            let (_, _, b) = parts(page(json).await).await;
+            assert_eq!(b, body, "{json}");
+        }
     }
 
     #[test]

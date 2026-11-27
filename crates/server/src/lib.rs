@@ -54,6 +54,7 @@ pub mod proxy;
 pub mod ratelimit;
 pub mod releases;
 pub mod reserved;
+pub mod routes;
 pub mod sandbox_host;
 pub mod sites;
 pub mod state;

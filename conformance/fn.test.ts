@@ -477,7 +477,7 @@ describe("ctx", () => {
       `export default (req, ctx) => ({ keys: Object.keys(ctx).sort(), fetchSame: ctx.fetch === fetch, consoleSame: ctx.console === console });`,
     );
     expect(await (await call("/ctx/keys")).json()).toEqual({
-      keys: ["console", "env", "fetch", "html", "json", "kv", "sql", "text", "user"],
+      keys: ["console", "env", "fetch", "html", "json", "kv", "redirect", "sql", "text", "user"],
       fetchSame: true,
       consoleSame: true,
     });

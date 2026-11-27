@@ -102,6 +102,14 @@ globalThis.__ctx = (() => {
     return out;
   };
   const asText = (body) => (typeof body === "string" ? body : JSON.stringify(body));
+  // ctx.redirect(location, status = 302): a response with no body that sends
+  // the visitor to `location` (a path or a URL).
+  const redirect = (location, status = 302) => {
+    if (![301, 302, 303, 307, 308].includes(status)) {
+      throw new RangeError("ctx.redirect: the status must be 301, 302, 303, 307 or 308");
+    }
+    return { status, headers: [["location", String(location)]], body: null };
+  };
   // Per-user kv sugar, namespaced under user:<id>:* and always stored "private"
   // so it never broadcasts or leaks over /__kv. Built from the same host kv calls.
   // The driver assigns ctx.user per call (null for cron / no caller).
@@ -125,6 +133,7 @@ globalThis.__ctx = (() => {
     json: reply("application/json", (data) => JSON.stringify(data)),
     text: reply("text/plain; charset=utf-8", asText),
     html: reply("text/html; charset=utf-8", asText),
+    redirect,
   };
 })();
 "#;
@@ -136,7 +145,8 @@ globalThis.__ctx = (() => {
 /// (`__body`, a Uint8Array) the input also gets `body` (that body decoded as
 /// UTF-8, BOM dropped, invalid sequences replaced) and `bytes` (the body).
 ///
-/// A returned `Response`, or an object with an own `body` property, becomes a
+/// A returned `Response`, an object with an own `body` property, or an object
+/// with just `status` and `headers` (a redirect, say), becomes a
 /// `{ status?, headers, body }` descriptor whose headers are a list of
 /// `[name, value]` pairs when they came from a `Headers` (so every Set-Cookie
 /// survives) and whose `body` is never `undefined`. A binary body (a
@@ -153,12 +163,16 @@ pub(crate) const DRIVER: &str = r#"(async () => {
   globalThis.__ctx.env = Object.freeze(JSON.parse(globalThis.__env));
   let out = await globalThis.__handler(input, globalThis.__ctx);
   let bytes;
+  const own = (o, key) => Object.prototype.hasOwnProperty.call(o, key);
+  // { status, headers } and nothing else: a response without a body.
+  const bodyless = (o) =>
+    own(o, "status") && own(o, "headers") && Object.keys(o).length === 2;
   const response = globalThis.__reply.response(out);
   if (response !== undefined) {
     const { status, headers, bytes: b } = await response;
     bytes = b;
     out = { status, headers, body: null };
-  } else if (out !== null && typeof out === "object" && Object.prototype.hasOwnProperty.call(out, "body")) {
+  } else if (out !== null && typeof out === "object" && (own(out, "body") || bodyless(out))) {
     const headers = globalThis.__reply.headers(out.headers);
     let b = out.body === undefined ? null : out.body;
     if (b instanceof ArrayBuffer || b instanceof SharedArrayBuffer) {

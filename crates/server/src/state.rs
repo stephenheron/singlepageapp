@@ -21,6 +21,7 @@ use crate::domains::{self, DomainIndex};
 use crate::env::EnvCache;
 use crate::events::EventHub;
 use crate::ratelimit::RateLimiter;
+use crate::routes::RouteIndex;
 use crate::sandbox_host::ServerHost;
 use crate::sites;
 use crate::stats::Stats;
@@ -36,6 +37,8 @@ struct Inner {
     domains: DomainIndex,
     /// Each live site's access mode (from its `singlepage.json`).
     access: AccessIndex,
+    /// Each site's routes (from its `singlepage.json`).
+    routes: RouteIndex,
     storage: Storage,
     env: EnvCache,
     events: Arc<EventHub>,
@@ -86,6 +89,7 @@ impl AppState {
                 config,
                 domains,
                 access,
+                routes: RouteIndex::new(),
                 storage,
                 env,
                 events,
@@ -109,6 +113,11 @@ impl AppState {
     /// Each live site's access mode.
     pub fn access(&self) -> &AccessIndex {
         &self.inner.access
+    }
+
+    /// Each site's routes, per slot.
+    pub fn routes(&self) -> &RouteIndex {
+        &self.inner.routes
     }
 
     /// The per-site databases (KV, logs, meta). Also what the identity module

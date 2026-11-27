@@ -47,8 +47,9 @@ singlepage promote                            # puts the preview live as a relea
 `init` calls the server, creates the site (named after the directory), scaffolds
 the dirs, and writes:
 
-- **`singlepage.json`** — endpoint, site name, site URL, the `cron` map, and
-  `access` when the site is private. Synced to the server; carries no secrets.
+- **`singlepage.json`** — endpoint, site name, site URL, the `cron` map, the
+  `routes` map ([Routes](#routes)), and `access` when the site is private.
+  Synced to the server; carries no secrets.
 - **`.singlepage.credentials.json`** — the admin token and this site's **deploy
   key**, gitignored (owner-only permissions) and never synced.
 - **An agent guide** — a frontend-focused guide for AI coding agents, installed as
@@ -138,7 +139,7 @@ in front of static files:
 
 | Route | Purpose |
 | --- | --- |
-| `/__fn/<name>` | Invoke `server/<name>.js` (`server/index.js` for `/__fn`). |
+| `/__fn/<name>` | Invoke `server/<name>.js` (`server/index.js` for `/__fn`). A [route](#routes) can put a function at any other path. |
 | `/__kv`, `/__kv/<key>` | Per-site key/value store (see below). |
 | `/__events` | WebSocket: live reload + KV change stream. |
 | `/__inject.js` | Shared client, auto-injected into every served HTML page. |
@@ -163,7 +164,8 @@ beyond); a client message over 64 KiB closes the socket with 1009.
 
 Static files are served for GET and HEAD only (anything else is a 405 with
 `Allow: GET, HEAD`). `/dir/` serves `dir/index.html`, and `/dir` redirects to
-`/dir/` when that index exists. The Content-Type comes from the extension
+`/dir/` when that index exists; otherwise `/name` serves `name.html`, so
+`public/about.html` is the page at `/about`. The Content-Type comes from the extension
 (`mime_guess`, with text types labelled `; charset=utf-8`; unknown extensions
 are `application/octet-stream`); nothing is sent as an attachment. Every file
 carries a strong `ETag` and `Last-Modified` with `Cache-Control: no-cache`, so
@@ -173,6 +175,51 @@ requests (with `If-Range`) are honoured on GET. HTML pages (`.html` / `.htm`,
 any case) get the client's `<script>` tag inserted before the first `</body>`
 (matched case-insensitively) or appended; their length, ETag and ranges are
 those of the page as served.
+
+#### Routes
+
+A path that no file in `public/` answers goes to the site's `routes`, a map in
+`singlepage.json` from paths to what answers them:
+
+```json
+{
+  "routes": {
+    "/posts/*": "public/posts/index.html",
+    "/feed.xml": "server/feed.ts",
+    "/latest": { "redirect": "/posts/", "status": 302 }
+  }
+}
+```
+
+- **Paths.** `/latest` matches that path, with or without a trailing slash.
+  `/posts/*` matches `/posts` and everything below it, and `/*` every path. An
+  exact path wins over a prefix, and a longer prefix over a shorter one. `*`
+  is only allowed as a final `/*`. A file in `public/` always wins over a
+  route.
+- **`"public/<file>"`** serves that file (GET and HEAD) as if it had been asked
+  for: `"/*": "public/index.html"` makes every unknown path load the app,
+  which reads `location.pathname`. Stats count it as a load of the file.
+- **`"server/<name>"`** runs that server function for every method, with the
+  request as it came (`req.path` is `/posts/hello`, not `/__fn/...`). The name
+  may carry its source extension (`server/feed.ts`). The call is rate-limited
+  and counted like a `/__fn` call. When the function answers with an HTML
+  document (`text/html` with a `</body>`), the client's `<script>` tag is
+  inserted as for a static page, so a server-rendered page live-reloads and
+  can use the client; a fragment, or a page that already loads
+  `/__inject.js`, is sent as it is. (Through `/__fn` nothing is inserted.)
+- **`{ "redirect": "<path or http(s) URL>", "status": 301 }`** answers every
+  method with that status (301, 302, 303, 307 or 308; 302 when left out) and
+  `Location`, exactly as written.
+
+Paths the server answers itself can't be routed: `/__...`, `/api`, `/up` and
+`/internal/allow_domain` (the management API answers `/api/` on every host).
+An invalid `routes` map is refused when `singlepage.json` is uploaded, with a
+400 that says which route and why. At most 200 routes. A preview uses its own
+`singlepage.json`, so routes are tried there before `promote` puts them live.
+
+When nothing answers a GET or HEAD and the site has a `public/404.html`, that
+page is sent with status 404 (with the client's tag); otherwise the answer is
+the JSON `{"error":"not found"}`.
 
 ### Custom domains
 
@@ -309,7 +356,7 @@ so a pooled context doesn't stay busy.
   `", "`, cookies with `"; "`, values read as UTF-8), the body as text
   (`body`: UTF-8, invalid sequences replaced; empty for GET and HEAD) and the
   exact body bytes (`bytes`, a `Uint8Array`).
-- **`ctx`** — `{ kv, sql, console, fetch, json, text, html, user, env }`. `ctx.fetch`
+- **`ctx`** — `{ kv, sql, console, fetch, json, text, html, redirect, user, env }`. `ctx.fetch`
   (the same function as the global `fetch`) is guarded against SSRF
   (loopback/private/link-local hosts blocked, every redirect re-checked, 5 MB
   response cap); `console` output is captured as logs. `ctx.sql` is the
@@ -319,7 +366,10 @@ so a pooled context doesn't stay busy.
 What a handler returns becomes the response:
 
 - A `Response`, or a `{ status?, headers?, body }` object (what `ctx.json`,
-  `ctx.text` and `ctx.html` build), is sent as that response. `status` must be
+  `ctx.text`, `ctx.html` and `ctx.redirect` build), is sent as that response.
+  So is an object with `status` and `headers` and nothing else, as a response
+  without a body. `ctx.redirect(location, status = 302)` sends the visitor to
+  a path or URL (301, 302, 303, 307 or 308). `status` must be
   an integer from 200 to 599 (default 200). `headers` is an object
   (`{ "x-a": "1" }`, or `{ "set-cookie": ["a=1", "b=2"] }` for a header sent
   more than once), a list of `[name, value]` pairs, or a `Headers`; values are
@@ -330,8 +380,8 @@ What a handler returns becomes the response:
   `Response`'s body; any other value is sent as JSON (default
   `application/json`); `null` or `undefined` is an empty body. Each
   `Set-Cookie` is sent as its own header. 204, 205 and 304 never carry a body.
-- Any other value (an object without `body`, an array, a string, a number,
-  `null`) is sent as JSON with `application/json`.
+- Any other value (any other object without `body`, an array, a string, a
+  number, `null`) is sent as JSON with `application/json`.
 - An invalid status or header is a 500 whose `{"error": ...}` says what was
   wrong; the same message is written to the site's logs.
 

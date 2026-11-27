@@ -1,9 +1,10 @@
 //! Static files from `sites/<site>/public/`, with the shared client injected
 //! into HTML pages.
 //!
-//! - GET and HEAD only (405 with `Allow` otherwise).
 //! - `/dir/` serves `dir/index.html`; `/dir` redirects to `/dir/` when that
-//!   index exists.
+//!   index exists; otherwise `/name` serves `name.html`.
+//! - A path with no file is left to the site's routes ([`crate::routes`]),
+//!   then to its `404.html` ([`not_found_page`]); see [`crate::app`].
 //! - Every representation carries a strong `ETag` (files also `Last-Modified`)
 //!   and `Cache-Control: no-cache`, so browsers keep a copy but revalidate
 //!   each use; `If-None-Match` / `If-Modified-Since` answer 304.
@@ -110,60 +111,112 @@ pub fn decode_text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
 }
 
-fn not_found() -> Res {
-    http::error(StatusCode::NOT_FOUND, "not found")
-}
-
-/// Serve `url`'s path from the site's `public/` directory.
+/// Serve `url`'s path from the site's `public/` directory for a GET or HEAD;
+/// `None` when nothing there answers it.
 pub async fn serve_static(
     state: &AppState,
     site: &str,
     method: &Method,
     headers: &HeaderMap,
     url: &Url,
-) -> Res {
-    if method != Method::GET && method != Method::HEAD {
-        return http::get_or_head_only();
-    }
+) -> Option<Res> {
     let (rel, dir) = match resolve_file_path(url.path()) {
         Ok(Resolved::File { rel, dir }) => (rel, dir),
-        Ok(Resolved::Escapes) => return http::error(StatusCode::FORBIDDEN, "forbidden"),
+        Ok(Resolved::Escapes) => return Some(http::error(StatusCode::FORBIDDEN, "forbidden")),
         Err(BadPath::Encoding) => {
-            return http::error(
+            return Some(http::error(
                 StatusCode::BAD_REQUEST,
                 "malformed percent-encoding in path",
-            );
+            ));
         }
         Err(BadPath::NulByte) => {
-            return http::error(StatusCode::BAD_REQUEST, "path contains a NUL byte");
+            return Some(http::error(
+                StatusCode::BAD_REQUEST,
+                "path contains a NUL byte",
+            ));
         }
     };
-    let path = state.site_dir(site).join("public").join(&rel);
-
-    let meta = match tokio::fs::metadata(&path).await {
-        Ok(m) => m,
-        Err(_) => return not_found(),
-    };
-    if meta.is_dir() {
+    let public = state.site_dir(site).join("public");
+    let path = public.join(&rel);
+    match tokio::fs::metadata(&path).await {
+        Ok(meta) if meta.is_file() => {
+            return Some(serve_file(state, site, &rel, &path, &meta, method, headers).await);
+        }
         // `/dir` names a directory with an index: send the browser to `/dir/`
         // so relative links in the page resolve inside it.
-        let has_index = !dir
-            && tokio::fs::metadata(path.join("index.html"))
+        Ok(meta) if meta.is_dir() && !dir => {
+            let has_index = tokio::fs::metadata(path.join("index.html"))
                 .await
                 .is_ok_and(|m| m.is_file());
-        return if has_index {
-            redirect_to_dir(url)
-        } else {
-            not_found()
-        };
+            if has_index {
+                return Some(redirect_to_dir(url));
+            }
+        }
+        _ => {}
     }
-    if !meta.is_file() {
-        return not_found();
+    // `/about` serves `about.html`.
+    if !dir && rel.file_name().is_some() {
+        let mut name = rel.into_os_string();
+        name.push(".html");
+        let rel = PathBuf::from(name);
+        return serve_public_file(state, site, &rel, method, headers).await;
     }
+    None
+}
 
+/// Serve the file `rel` under the site's `public/` for a GET or HEAD (a
+/// route's target); `None` when there is no such file.
+pub async fn serve_public_file(
+    state: &AppState,
+    site: &str,
+    rel: &Path,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Option<Res> {
+    let path = state.site_dir(site).join("public").join(rel);
+    let meta = tokio::fs::metadata(&path).await.ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some(serve_file(state, site, rel, &path, &meta, method, headers).await)
+}
+
+/// The site's own not-found page, `public/404.html`, with status 404 and the
+/// client tag; `None` when the site has none. Never cached or counted as a
+/// page load.
+pub async fn not_found_page(state: &AppState, site: &str, method: &Method) -> Option<Res> {
+    let path = state.site_dir(site).join("public").join("404.html");
+    let bytes = tokio::fs::read(&path).await.ok()?;
+    let page = inject_client(&bytes);
+    let length = page.len();
+    let mut res = http::typed(
+        StatusCode::NOT_FOUND,
+        "text/html; charset=utf-8",
+        if method == Method::HEAD {
+            Body::empty()
+        } else {
+            Body::from(page)
+        },
+    );
+    let h = res.headers_mut();
+    h.insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
+    Some(res)
+}
+
+/// The response for the existing file `path` (`rel` under `public/`).
+async fn serve_file(
+    state: &AppState,
+    site: &str,
+    rel: &Path,
+    path: &Path,
+    meta: &std::fs::Metadata,
+    method: &Method,
+    headers: &HeaderMap,
+) -> Res {
     let modified = meta.modified().ok();
-    if mime::is_html(&path) {
-        return match tokio::fs::read(&path).await {
+    if mime::is_html(path) {
+        return match tokio::fs::read(path).await {
             Ok(bytes) => {
                 let page = Bytes::from(inject_client(&bytes));
                 let rep = Representation {
@@ -189,12 +242,12 @@ pub async fn serve_static(
     }
 
     let rep = Representation {
-        content_type: mime::content_type(&path),
+        content_type: mime::content_type(path),
         etag: file_etag(meta.len(), modified),
         last_modified: modified,
         cache_control: HeaderValue::from_static("no-cache"),
     };
-    match rep.respond_file(&path, meta.len(), method, headers).await {
+    match rep.respond_file(path, meta.len(), method, headers).await {
         Ok(res) => res,
         Err(e) => http::internal_error(&format!("reading {}: {e}", path.display())),
     }

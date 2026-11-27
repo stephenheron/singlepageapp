@@ -18,6 +18,7 @@ use crate::identity::{self, Identity};
 use crate::proxy::{self, Client};
 use crate::ratelimit::{self, Category};
 use crate::reserved::{self, Reserved};
+use crate::routes::Target;
 use crate::state::AppState;
 use crate::{
     apex, api, events, functions, inject, kv_route, link_gate, preview, sites, static_files,
@@ -236,7 +237,73 @@ async fn site_route(
             }
             functions::handle_fn(state, site, method, url, headers, body, &identity.id).await
         }
-        None => static_files::serve_static(state, site, method, headers, url).await,
+        None => {
+            site_path(
+                state,
+                site,
+                method,
+                url,
+                headers,
+                client,
+                body,
+                &identity.id,
+            )
+            .await
+        }
+    }
+}
+
+/// One of the site's own paths: a file in `public/` (GET and HEAD), else the
+/// site's route for the path (a file, a server function or a redirect), else
+/// its `404.html`.
+#[allow(clippy::too_many_arguments)]
+async fn site_path(
+    state: &AppState,
+    site: &str,
+    method: &Method,
+    url: &Url,
+    headers: &HeaderMap,
+    client: Client,
+    body: Body,
+    user_id: &str,
+) -> Res {
+    let reads = method == Method::GET || method == Method::HEAD;
+    if reads && let Some(res) = static_files::serve_static(state, site, method, headers, url).await
+    {
+        return res;
+    }
+    let routes = state.routes().get(site, &state.site_dir(site)).await;
+    match routes.find(url.path()) {
+        Some(Target::Redirect { location, status }) => {
+            let mut res = Res::new(Body::empty());
+            *res.status_mut() = *status;
+            res.headers_mut().insert(header::LOCATION, location.clone());
+            return res;
+        }
+        Some(Target::Function(script)) => {
+            if let Some(limited) = rate_limited(state, Category::Fn, client, site) {
+                return limited;
+            }
+            return functions::handle_route(
+                state, site, script, method, url, headers, body, user_id,
+            )
+            .await;
+        }
+        Some(Target::File(rel)) if reads => {
+            if let Some(res) =
+                static_files::serve_public_file(state, site, rel, method, headers).await
+            {
+                return res;
+            }
+        }
+        _ => {}
+    }
+    if !reads {
+        return http::get_or_head_only();
+    }
+    match static_files::not_found_page(state, site, method).await {
+        Some(page) => page,
+        None => http::error(StatusCode::NOT_FOUND, "not found"),
     }
 }
 

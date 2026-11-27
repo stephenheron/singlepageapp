@@ -81,6 +81,38 @@ async fn return_shapes_are_the_json_of_the_value() {
             r#"export default () => ({ status: 999, body: "x" });"#,
             json!({ "status": 999, "body": "x" }),
         ),
+        (
+            "redirect",
+            r#"export default (req, ctx) => ctx.redirect("/posts/");"#,
+            json!({ "status": 302, "headers": [["location", "/posts/"]], "body": null }),
+        ),
+        (
+            "redirect-status",
+            r#"export default (req, ctx) => ctx.redirect(new URL("https://example.com/a"), 308);"#,
+            json!({ "status": 308, "headers": [["location", "https://example.com/a"]], "body": null }),
+        ),
+        (
+            "redirect-bad-status",
+            r#"export default (req, ctx) => { try { ctx.redirect("/x", 200); } catch (e) { return String(e); } };"#,
+            json!("RangeError: ctx.redirect: the status must be 301, 302, 303, 307 or 308"),
+        ),
+        // { status, headers } and nothing else is a response without a body;
+        // any other object without `body` is data.
+        (
+            "bodyless",
+            r#"export default () => ({ status: 302, headers: { location: "/x" } });"#,
+            json!({ "status": 302, "headers": { "location": "/x" }, "body": null }),
+        ),
+        (
+            "status-only",
+            "export default () => ({ status: 202 });",
+            json!({ "status": 202 }),
+        ),
+        (
+            "status-headers-more",
+            r#"export default () => ({ status: 1, headers: 2, more: 3 });"#,
+            json!({ "status": 1, "headers": 2, "more": 3 }),
+        ),
     ];
     for (name, src, want) in files {
         env.write(&format!("server/ret/{name}.js"), src);
@@ -339,7 +371,7 @@ async fn ctx_exposes_the_documented_keys() {
     env.write("server/keys.js", "export default (req, ctx) => ({ keys: Object.keys(ctx).sort(), fetchSame: ctx.fetch === fetch, consoleSame: ctx.console === console });");
     assert_eq!(
         env.ok("server/keys.js", json!({})).await,
-        json!({ "keys": ["console", "env", "fetch", "html", "json", "kv", "sql", "text", "user"], "fetchSame": true, "consoleSame": true })
+        json!({ "keys": ["console", "env", "fetch", "html", "json", "kv", "redirect", "sql", "text", "user"], "fetchSame": true, "consoleSame": true })
     );
 }
 

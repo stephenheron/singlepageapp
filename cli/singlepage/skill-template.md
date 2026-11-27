@@ -20,8 +20,8 @@ never edit the host's storage directly.
 - `cron/` — scheduled jobs (sandboxed JS), scheduled from `singlepage.json`.
 - `migrations/` — SQL migrations for the site's database (`ctx.sql`), e.g.
   `migrations/0001_create_notes.sql`. Create the directory when you need it.
-- `singlepage.json` — endpoint, site name, site URL, and the `cron` schedule
-  map. Synced.
+- `singlepage.json` — endpoint, site name, site URL, the `cron` schedule map
+  and the `routes` map (see "Routes" below). Synced.
 - `.singlepage.credentials.json` — secrets (admin token + deploy key). Gitignored;
   never commit it and never reference it from site code.
 
@@ -62,14 +62,57 @@ directory until it is back); delete the files themselves to remove them.
 
 ## Static pages and the injected client
 
-Put HTML/CSS/JS in `public/`. `/` serves `public/index.html`, `/about/` serves
-`public/about/index.html`, and `/about` redirects to `/about/`. Files are
+Put HTML/CSS/JS in `public/`. `/` serves `public/index.html`, `/about` serves
+`public/about.html`, `/about/` serves `public/about/index.html` (and `/about`
+redirects there when that file exists). Files are
 served for GET and HEAD only, with the content type of their extension, and
 browsers revalidate them on every load (ETag + `Cache-Control: no-cache`), so a
-deploy shows up on the next reload without cache-busting file names. A missing
-file is a 404 with the JSON body `{"error":"not found"}`; every error from the
-platform's own routes (`/__kv`, `/__me`, `/__fn`, static files) has that
-`{"error": "..."}` shape. (There is no custom 404 page.)
+deploy shows up on the next reload without cache-busting file names.
+
+A path with no file is a 404: your `public/404.html` if you have one (sent
+with status 404), else the JSON body `{"error":"not found"}`. Every error from
+the platform's own routes (`/__kv`, `/__me`, `/__fn`) has that
+`{"error": "..."}` shape.
+
+### Routes: dynamic URLs, functions at your own paths, redirects
+
+Only files in `public/` and `/__fn/<name>` have URLs by default. For anything
+else, add a `routes` map to `singlepage.json`. A route answers a path that no
+file in `public/` does:
+
+```json
+{
+  "routes": {
+    "/posts/*": "public/posts/index.html",
+    "/feed.xml": "server/feed.ts",
+    "/latest": { "redirect": "/posts/", "status": 302 }
+  }
+}
+```
+
+- `/latest` matches that path (trailing slash or not); `/posts/*` matches
+  `/posts` and everything below it; `/*` matches every path. Exact beats
+  prefix, a longer prefix beats a shorter one, and a real file always wins.
+- `"public/<file>"` serves that file. Use it for pages whose content depends
+  on the URL: `/posts/the-useful-edge` loads `public/posts/index.html`, which
+  reads the slug from `location.pathname`. `"/*": "public/index.html"` is the
+  single-page-app fallback. Link to assets with absolute paths (`/style.css`),
+  since the page is served at many depths.
+- `"server/<name>"` runs that server function, for every method, with
+  `req.path` as the visitor asked for it (so the handler reads the slug from
+  `req.path`). Use it for feeds, webhooks, JSON APIs at your own paths, and
+  server-rendered pages: when the function returns a full HTML document
+  (`ctx.html` with a `</body>`), the client tag is added as for a static
+  page. Render pages on the server when link previews and search engines must
+  see per-page titles and `og:` tags; they don't run the page's scripts.
+- `{ "redirect": "/path or https://…", "status": 301 }` is a real HTTP
+  redirect (301, 302, 303, 307 or 308; default 302).
+- Paths starting with `/__` or `/api` belong to the platform and can't be
+  routed (use `/feed.xml`, not `/api/feed.xml`). An invalid `routes` map is
+  refused on upload; `watch` prints why.
+- Extra path after a function name is not passed through: `/__fn/posts/hello`
+  looks for `server/posts/hello.js`. Use a route (`"/posts/*": "server/posts"`)
+  or a query parameter.
 
 Every served HTML page (`.html` or `.htm`) automatically includes a small client
 module (the tag goes before `</body>`, or at the end) that you can import:
@@ -188,6 +231,8 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
   - `ctx.sql` — the site's own SQLite database (see "SQL database" below).
   - `ctx.json(data, init?)`, `ctx.text(body, init?)`, `ctx.html(body, init?)` —
     response helpers.
+  - `ctx.redirect(location, status = 302)` — send the visitor to a path or URL
+    (301, 302, 303, 307 or 308).
   - `ctx.fetch(url, init?)` — outbound HTTP; the same standard `fetch` as the
     global (returns a `Response`: `res.ok`, `res.headers.get(...)`, `res.json()`,
     `res.arrayBuffer()`, …). Loopback/private/link-local hosts are blocked (SSRF
@@ -206,8 +251,9 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
 
 What the handler returns becomes the response:
 
-- `ctx.json(...)`, `ctx.text(...)`, `ctx.html(...)`, a `Response`, or your own
-  `{ status, headers, body }` object. `status` must be an integer from 200 to
+- `ctx.json(...)`, `ctx.text(...)`, `ctx.html(...)`, `ctx.redirect(...)`, a
+  `Response`, or your own `{ status, headers, body }` object (`body` may be
+  left out when there is none). `status` must be an integer from 200 to
   599 (default 200). `headers` is an object, a list of `[name, value]` pairs or
   a `Headers`; values are strings or numbers. Header names are
   case-insensitive, so a `Content-Type` you give replaces the default. To send
