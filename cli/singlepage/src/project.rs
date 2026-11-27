@@ -274,6 +274,23 @@ pub fn admin_token(creds: &Credentials) -> Option<String> {
     resolve(creds.admin_token.as_ref(), ADMIN_TOKEN_VAR)
 }
 
+/// The admin token for `action` (e.g. "creating a site"): from the
+/// credentials file or the environment, else asked for on the terminal
+/// (not echoed), else an error saying how to provide it.
+pub fn require_admin(creds: &Credentials, action: &str) -> anyhow::Result<String> {
+    if let Some(t) = admin_token(creds) {
+        return Ok(t);
+    }
+    if let Some(t) = crate::ui::prompt_secret(&format!(
+        "{action} needs the admin token ({ADMIN_TOKEN_VAR}):"
+    )) {
+        return Ok(t);
+    }
+    anyhow::bail!(
+        "{action} needs the admin token: set {ADMIN_TOKEN_VAR} in the environment and retry"
+    )
+}
+
 pub fn deploy_key(creds: &Credentials) -> Option<String> {
     resolve(creds.deploy_key.as_ref(), DEPLOY_KEY_VAR)
 }

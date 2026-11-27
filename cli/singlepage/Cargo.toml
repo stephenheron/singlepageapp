@@ -39,6 +39,8 @@ dotenvy = "0.15.7"
 # TZ), read from the system's zoneinfo (bundled only where there is none,
 # i.e. Windows). The server already uses jiff, for UTC only.
 jiff = { version = "1.0.3", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+# Asks for the admin token without echoing it.
+rpassword = "7.5.5"
 
 [dev-dependencies]
 insta = "1.49.0"

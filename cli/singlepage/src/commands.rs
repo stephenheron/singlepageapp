@@ -7,22 +7,12 @@ use serde::Deserialize;
 use crate::docs::{self, AGENTS_FILE, SKILL_DIR, SKILL_FILE, SkillVars};
 use crate::http::{Api, Body, Token};
 use crate::project::{
-    self, ADMIN_TOKEN_VAR, CONFIG, CREDS, Config, Credentials, ENV_FILE, ExistingConfig,
-    SCAFFOLD_DIRS, ensure_gitignored, load_config, load_creds, save_creds, write_file,
+    self, CONFIG, CREDS, Config, ENV_FILE, ExistingConfig, SCAFFOLD_DIRS, ensure_gitignored,
+    load_config, load_creds, require_admin, save_creds, write_file,
 };
 use crate::ui::prompt;
 
 const DEFAULT_ENDPOINT: &str = "http://localhost:3000";
-
-/// The admin token, or an error saying how to provide one.
-fn require_admin(creds: &Credentials, action: &str) -> anyhow::Result<String> {
-    match project::admin_token(creds) {
-        Some(t) => Ok(t),
-        None => bail!(
-            "{action} needs the admin token: set {ADMIN_TOKEN_VAR} in the environment and retry"
-        ),
-    }
-}
 
 /// Write the Claude skill and upsert the AGENTS.md block for a site.
 fn write_agent_docs(vars: &SkillVars) -> anyhow::Result<()> {

@@ -829,13 +829,21 @@ fn eval_runs_code_with_the_site_ctx() {
     assert_eq!((r.code, r.stdout.trim()), (Some(0), "20"), "{r:?}");
     std::fs::write(p.dir.join("snippet.js"), "return 'from a file';").expect("write");
     let r = p.run(&["eval", "--live", "--file", "snippet.js"], "", &[]);
-    assert_eq!((r.code, r.stdout.trim()), (Some(0), "\"from a file\""), "{r:?}");
+    assert_eq!(
+        (r.code, r.stdout.trim()),
+        (Some(0), "\"from a file\""),
+        "{r:?}"
+    );
 
     // A thrown error fails the command with its message.
     let r = p.run(&["eval", "--live", "throw new Error('nope')"], "", &[]);
     assert_ne!(r.code, Some(0), "{r:?}");
     assert!(r.stderr.contains("nope"), "{r:?}");
-    let r = p.run(&["eval", "--live", "--json", "throw new Error('nope')"], "", &[]);
+    let r = p.run(
+        &["eval", "--live", "--json", "throw new Error('nope')"],
+        "",
+        &[],
+    );
     assert_ne!(r.code, Some(0), "{r:?}");
     let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("json");
     assert_eq!(v["error"], "nope", "{v}");

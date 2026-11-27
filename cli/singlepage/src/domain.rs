@@ -9,7 +9,7 @@ use serde::Deserialize;
 
 use crate::DomainCommand;
 use crate::http::{Api, Body, Token};
-use crate::project::{ADMIN_TOKEN_VAR, CONFIG, Config, admin_token, load_config, load_creds};
+use crate::project::{CONFIG, Config, load_config, load_creds, require_admin};
 
 const VERIFY_POLL: Duration = Duration::from_secs(5);
 /// About a minute of waiting for DNS after `add`.
@@ -167,11 +167,7 @@ fn print_domain(d: &Domain) {
 
 pub async fn run(cmd: DomainCommand) -> anyhow::Result<()> {
     let cfg = load_config()?;
-    let Some(admin) = admin_token(&load_creds()?) else {
-        anyhow::bail!(
-            "managing domains needs the admin token: set {ADMIN_TOKEN_VAR} in the environment and retry"
-        );
-    };
+    let admin = require_admin(&load_creds()?, "managing domains")?;
     let api = Api::new(&cfg.endpoint, Token::Admin, admin);
     let d = Domains { api, cfg };
     let site = &d.cfg.site;

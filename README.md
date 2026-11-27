@@ -108,7 +108,8 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 
 `singlepage --help` lists the commands and `singlepage <command> --help`
 describes one. Admin commands take the admin token from the credentials file,
-else from `SINGLEPAGE_APP_TOKEN` in the environment; `watch` takes the deploy
+else from `SINGLEPAGE_APP_TOKEN` in the environment, else ask for it (input
+hidden) when run in a terminal; `watch` takes the deploy
 key (as do `promote`, `rollback`, `releases`, `preview`, `access`, `migrations`, `migrate`, `stats`, `logs` and `eval`) from the
 credentials file, else `SINGLEPAGE_DEPLOY_KEY`. Only `init` saves
 the admin token; `rotate-key` and `delete` change nothing but the deploy key.
