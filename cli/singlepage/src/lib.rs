@@ -1,5 +1,5 @@
 //! The `singlepage` CLI: create a site, live-sync a project directory to its
-//! preview, promote and roll back releases, read its traffic stats, and
+//! preview, promote and roll back releases, read its traffic stats and logs, and
 //! manage its deploy key and custom domains.
 
 pub mod access;
@@ -7,6 +7,7 @@ pub mod commands;
 pub mod docs;
 pub mod domain;
 pub mod http;
+pub mod logs;
 pub mod migrations;
 pub mod project;
 pub mod releases;
@@ -122,6 +123,25 @@ pub enum Command {
         #[arg(long)]
         hourly: bool,
         /// Print the server's JSON response as it is.
+        #[arg(long)]
+        json: bool,
+    },
+    /// What the site's server and cron code logged (console.*).
+    ///
+    /// The server keeps the last 1000 lines each for the preview and live.
+    /// Shows the preview's unless --live.
+    Logs {
+        /// Live's logs instead of the preview's.
+        #[arg(long)]
+        live: bool,
+        /// How many of the newest lines to show (1 to 1000).
+        #[arg(short = 'n', long, value_name = "N", default_value_t = logs::DEFAULT_LINES,
+              value_parser = clap::value_parser!(u32).range(1..=i64::from(logs::MAX_LINES)))]
+        lines: u32,
+        /// Keep printing new lines as they are logged.
+        #[arg(short, long)]
+        follow: bool,
+        /// One JSON object per line: { id, ts, source, level, message }.
         #[arg(long)]
         json: bool,
     },
@@ -256,6 +276,12 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
         Command::Preview(cmd) => releases::preview(cmd).await,
         Command::Access { cmd } => access::access(cmd).await,
         Command::Stats { days, hourly, json } => stats::stats(days, hourly, json).await,
+        Command::Logs {
+            live,
+            lines,
+            follow,
+            json,
+        } => logs::logs(live, lines, follow, json).await,
         Command::Migrations { live } => migrations::status(live).await,
         Command::Migrate { live } => migrations::migrate(live).await,
         Command::RotateKey => commands::rotate_key().await,

@@ -197,7 +197,8 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
     that visitor's private store (`get/set/remove/keys`), the server-side twin of
     the page's `user.kv`. The id comes from the signed cookie, so it's trustworthy
     — scope per-visitor logic to it rather than to anything the page sends.
-  - `ctx.console` — `log/info/warn/error`; output is captured as site logs.
+  - `ctx.console` — `log/info/warn/error`; output is captured as site logs
+    (read them with `singlepage logs`, below).
   - `ctx.env` — the site's secrets as a read-only object of strings, e.g.
     `ctx.env.OPENAI_API_KEY`. Populated from a `.env` file at the project root
     (see "Secrets" below). Absent keys are `undefined`. Backend-only — never
@@ -423,7 +424,8 @@ Functions                 calls  errors       avg
 - Use it to answer "is anyone using this?" and, after a change goes live, to
   check that a function isn't failing or slow. An **error** is a call answered
   with a 5xx: a throw, a timeout, an invalid return value, or a 5xx the
-  handler returned itself. The error messages are in the site's logs.
+  handler returned itself. The error messages are in the site's logs
+  (`singlepage logs --live`).
 - `--days N` (1–90) changes the window. `--hourly` prints one line per hour
   for the last 24 hours (or the last `--days N`), in the local time zone.
   `--json` prints the rows
@@ -436,6 +438,29 @@ Functions                 calls  errors       avg
   404s, rate-limited requests and the preview's traffic are not, so testing in
   the preview never shows up here.
 - Counts appear within about 10 seconds and are kept for 90 days.
+
+## Logs — `singlepage logs`
+
+What server and cron code wrote with `console.*` (or `ctx.console`), plus the
+host's own messages about the site (an invalid return value, a bad cron
+expression). This is where to look when a function returns a 500 or a cron job
+seems not to run.
+
+```
+$ singlepage logs --live
+2026-11-27 14:03:12.345 log   server/checkout.js  order 1142 paid
+2026-11-27 14:03:15.020 error server/checkout.js  Error: card declined
+```
+
+- The preview's logs by default; `--live` for the live site's. They are kept
+  apart, like KV and SQL.
+- `-n N` shows the newest N lines (default 100, at most 1000: the host keeps
+  the last 1000 per slot). `-f` / `--follow` keeps printing new lines until
+  Ctrl-C: run it in the background while you reproduce a problem.
+- `--json` prints one object per line (`id`, `ts` in epoch ms, `source`,
+  `level`, `message`), which is easier to filter than the text.
+- A message is cut at 8 KB. Don't log secrets or visitors' personal data:
+  anyone with the deploy key can read the logs.
 
 ## Common patterns
 

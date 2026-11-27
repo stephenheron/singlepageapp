@@ -759,6 +759,49 @@ fn stats_shows_what_the_server_counted() {
 }
 
 #[test]
+fn logs_shows_what_server_code_logged() {
+    let server = Server::start();
+    let p = Project::new("logs");
+    p.init(&server);
+    let site = p.name.clone();
+    let key = p.creds()["deployKey"]
+        .as_str()
+        .expect("deploy key")
+        .to_owned();
+
+    let r = p.run(&["logs", "--live"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    assert_eq!(r.stdout, "", "{r:?}");
+    assert!(r.stderr.contains("No log lines from the live site yet."), "{r:?}");
+    let r = p.run(&["logs"], "", &[]);
+    assert_ne!(r.code, Some(0), "{r:?}");
+    assert!(r.stderr.contains("the site has no preview yet"), "{r:?}");
+
+    let put = server.api(
+        "PUT",
+        &format!("/api/sites/{site}/files?path=server%2Fsay.js"),
+        &key,
+        b"export default () => { console.log('one'); console.error('two\\nlines'); return 1; };",
+    );
+    assert_eq!(put.map(|r| r.0), Some(200));
+    assert_eq!(server.get(&site, "/__fn/say").map(|r| r.0), Some(200));
+
+    let r = p.run(&["logs", "--live"], "", &[("TZ", "UTC")]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let lines: Vec<&str> = r.stdout.lines().collect();
+    assert_eq!(lines.len(), 3, "{r:?}");
+    assert!(lines[0].ends_with(" log   server/say.js  one"), "{r:?}");
+    assert!(lines[1].ends_with(" error server/say.js  two"), "{r:?}");
+    assert_eq!(lines[2].trim_start(), "lines", "{r:?}");
+
+    let r = p.run(&["logs", "--live", "-n", "1", "--json"], "", &[]);
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("json");
+    assert_eq!(v["message"], "two\nlines", "{v}");
+    assert_eq!(v["level"], "error", "{v}");
+}
+
+#[test]
 fn init_private_makes_a_private_site_and_going_public_always_asks() {
     let server = Server::start();
     let p = Project::new("private");

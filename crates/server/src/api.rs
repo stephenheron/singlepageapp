@@ -104,6 +104,8 @@ pub enum ApiRoute {
     Releases { name: String, action: ReleaseAction },
     /// `GET /api/sites/<name>/stats`
     Stats { name: String },
+    /// `GET /api/sites/<name>/logs?slot=&after=&limit=`
+    Logs { name: String },
     /// `GET /api/sites/<name>/access`, `POST …/access/link`
     Access { name: String, link: bool },
     /// `GET|POST /api/sites/<name>/migrations?slot=`
@@ -195,6 +197,7 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
             action: ReleaseAction::Get((*id).to_owned()),
         }),
         ["stats"] if method == Method::GET => Some(ApiRoute::Stats { name }),
+        ["logs"] if method == Method::GET => Some(ApiRoute::Logs { name }),
         ["access"] if method == Method::GET => Some(ApiRoute::Access { name, link: false }),
         ["access", "link"] if method == Method::POST => Some(ApiRoute::Access { name, link: true }),
         ["migrations"] if method == Method::GET || method == Method::POST => {
@@ -249,6 +252,7 @@ async fn route_api(
             release_route(state, headers, body, &name, action).await
         }
         Some(ApiRoute::Stats { name }) => stats_route(state, url, headers, &name).await,
+        Some(ApiRoute::Logs { name }) => logs_route(state, url, headers, &name).await,
         Some(ApiRoute::Migrations { name }) => {
             migrations_route(state, method, url, headers, &name).await
         }
@@ -1783,6 +1787,86 @@ async fn migrations_route(
     }
 }
 
+// --- logs ------------------------------------------------------------------------
+
+/// Lines `GET …/logs` returns when `limit` is not given.
+const DEFAULT_LOG_LINES: i64 = 100;
+
+/// The lines server and cron code logged (deploy key):
+///
+/// ```text
+/// GET /api/sites/<name>/logs?slot=live|preview&after=<id>&limit=<n>
+///     -> { logs: [{ id, ts, source, level, message }] }
+/// ```
+///
+/// Oldest first. Without `after`, the newest `limit` lines (1 to the
+/// retention of [`storage::LOG_RETENTION`], default [`DEFAULT_LOG_LINES`]);
+/// with it, the first `limit` lines after that id, which is how a follower
+/// polls. An `after` past the newest line (the logs were emptied since)
+/// counts as none. The default slot is live; a site without a preview
+/// answers 409 for `slot=preview`.
+async fn logs_route(state: &AppState, url: &Url, headers: &HeaderMap, raw_name: &str) -> Res {
+    let name = match deploy_auth(state, headers, raw_name).await {
+        Ok(n) => n,
+        Err(res) => return *res,
+    };
+    let param = |name: &str| {
+        url.query_pairs()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.into_owned())
+    };
+    let preview = match param("slot").as_deref() {
+        None | Some("live") => false,
+        Some("preview") => true,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "'slot' must be live or preview"),
+    };
+    let limit = match param("limit") {
+        None => DEFAULT_LOG_LINES,
+        Some(l) => match l.parse::<i64>() {
+            Ok(n) if (1..=storage::LOG_RETENTION).contains(&n) => n,
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    &format!(
+                        "'limit' must be an integer from 1 to {}",
+                        storage::LOG_RETENTION
+                    ),
+                );
+            }
+        },
+    };
+    let after = match param("after") {
+        None => None,
+        Some(a) => match a.parse::<i64>() {
+            Ok(n) if n >= 0 => Some(n),
+            _ => return error(StatusCode::BAD_REQUEST, "'after' must be a line id"),
+        },
+    };
+
+    let st = state.clone();
+    let rows = blocking(move || {
+        let _guard = lifecycle_lock().read().unwrap_or_else(|e| e.into_inner());
+        let key = if preview {
+            sites::preview_key(&name)
+        } else {
+            name.clone()
+        };
+        if preview && !st.site_dir(&key).is_dir() {
+            return Ok(None);
+        }
+        st.storage().logs(&key, after, limit).map(Some)
+    })
+    .await;
+    match rows {
+        Ok(Some(logs)) => respond(StatusCode::OK, &serde_json::json!({ "logs": logs })),
+        Ok(None) => error(
+            StatusCode::CONFLICT,
+            "the site has no preview yet: `singlepage watch` creates it",
+        ),
+        Err(e) => storage_error(&e),
+    }
+}
+
 // --- stats -----------------------------------------------------------------------
 
 /// The longest window `GET …/stats` covers: the hourly rows' retention.
@@ -2008,6 +2092,11 @@ mod tests {
             Some(ApiRoute::Stats { name: name() })
         );
         assert_eq!(m(Method::POST, "/api/sites/demo/stats"), None);
+        assert_eq!(
+            m(Method::GET, "/api/sites/demo/logs"),
+            Some(ApiRoute::Logs { name: name() })
+        );
+        assert_eq!(m(Method::DELETE, "/api/sites/demo/logs"), None);
         assert_eq!(m(Method::GET, "/api/sites/demo/promote"), None);
         assert_eq!(m(Method::DELETE, "/api/sites/demo/releases/7"), None);
         assert_eq!(m(Method::GET, "/api/nope"), None);

@@ -44,7 +44,9 @@ use crate::events::StorageEvents;
 use crate::sites;
 
 pub use kv_db::{ClientWrite, KvClass};
-pub use site_db::{DEPLOY_KEY_META, DEPLOYED_AT_META, PREVIEW_DEPLOYED_AT_META};
+pub use site_db::{
+    DEPLOY_KEY_META, DEPLOYED_AT_META, LOG_RETENTION, PREVIEW_DEPLOYED_AT_META, StoredLog,
+};
 
 /// The directory holding a site's database files.
 pub const DATA_DIR: &str = "data";

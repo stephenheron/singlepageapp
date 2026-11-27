@@ -18,7 +18,20 @@ pub const PREVIEW_DEPLOYED_AT_META: &str = "preview_deployed_at";
 pub const DEPLOY_KEY_META: &str = "deploy_key_hash";
 
 /// Keep the most recent N log rows per site.
-const LOG_RETENTION: i64 = 1000;
+pub const LOG_RETENTION: i64 = 1000;
+
+/// One row of `logs`, as `GET …/logs` returns it.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct StoredLog {
+    /// Grows with every line; a follower asks for the lines after the last
+    /// one it has.
+    pub id: i64,
+    /// Epoch milliseconds.
+    pub ts: i64,
+    pub source: String,
+    pub level: String,
+    pub message: String,
+}
 /// Longest stored log message, in bytes. Longer messages are cut (at a char
 /// boundary) and marked, so the log window is bounded in bytes as well as
 /// rows: at most [`LOG_RETENTION`] x this per site.
@@ -150,6 +163,57 @@ impl Storage {
         })
     }
 
+    /// Up to `limit` stored log lines, oldest first: the newest ones, or with
+    /// `after` the first ones whose id is greater. An `after` past the newest
+    /// id (a cursor from before the table was emptied, e.g. by a preview
+    /// reset) counts as none, so a follower picks up the new lines instead of
+    /// waiting for the ids to catch up. A site without `site.sqlite` has no
+    /// lines; the file isn't created.
+    pub fn logs(
+        &self,
+        site: &str,
+        after: Option<i64>,
+        limit: i64,
+    ) -> Result<Vec<StoredLog>, StorageError> {
+        if !self.site_db_exists(site) {
+            return Ok(Vec::new());
+        }
+        self.with_site_db(site, |conn| {
+            let newest: i64 =
+                conn.query_row("SELECT COALESCE(MAX(id), 0) FROM logs", [], |r| r.get(0))?;
+            let row = |r: &rusqlite::Row<'_>| {
+                Ok(StoredLog {
+                    id: r.get(0)?,
+                    ts: r.get(1)?,
+                    source: r.get(2)?,
+                    level: r.get(3)?,
+                    message: r.get(4)?,
+                })
+            };
+            let rows = match after.filter(|&a| a <= newest) {
+                Some(after) => conn
+                    .prepare_cached(
+                        "SELECT id, ts, source, level, message FROM logs \
+                         WHERE id > ? ORDER BY id LIMIT ?",
+                    )?
+                    .query_map(params![after, limit], row)?
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => {
+                    let mut rows = conn
+                        .prepare_cached(
+                            "SELECT id, ts, source, level, message FROM logs \
+                             ORDER BY id DESC LIMIT ?",
+                        )?
+                        .query_map([limit], row)?
+                        .collect::<Result<Vec<_>, _>>()?;
+                    rows.reverse();
+                    rows
+                }
+            };
+            Ok(rows)
+        })
+    }
+
     /// Add flushed counters to the site's `stats` rows and delete rows past
     /// [`STATS_RETENTION_HOURS`], in one transaction. A name with no row yet
     /// in its hour goes to [`OTHER_NAME`] once that hour already has
@@ -273,7 +337,54 @@ fn durable_meta_set(conn: &Connection, key: &str, value: &str) -> Result<(), Sto
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::config::KvQuota;
+    use crate::events::NoEvents;
+
+    #[test]
+    fn logs_read_back_newest_or_after_a_cursor() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("s")).expect("site dir");
+        let st = Storage::new(
+            dir.path().to_path_buf(),
+            KvQuota::UNLIMITED,
+            u64::MAX,
+            Arc::new(NoEvents),
+        );
+        // No site.sqlite: no lines, and the file isn't created.
+        assert!(st.logs("s", None, 10).expect("logs").is_empty());
+        assert!(!dir.path().join("s/data/site.sqlite").exists());
+
+        for i in 1..=5 {
+            st.append_log("s", "server/a.js", "log", &format!("line {i}"))
+                .expect("append");
+        }
+        let messages =
+            |rows: Vec<StoredLog>| -> Vec<String> { rows.into_iter().map(|r| r.message).collect() };
+        // The newest, oldest first.
+        assert_eq!(
+            messages(st.logs("s", None, 2).expect("logs")),
+            ["line 4", "line 5"]
+        );
+        // After a cursor: the next ones, oldest first, up to the limit.
+        let all = st.logs("s", None, 10).expect("logs");
+        assert_eq!(all.len(), 5);
+        let second = all[1].id;
+        assert_eq!(
+            messages(st.logs("s", Some(second), 2).expect("logs")),
+            ["line 3", "line 4"]
+        );
+        // At the newest: nothing new. Past it (the table was emptied since):
+        // from the newest lines again.
+        let newest = all[4].id;
+        assert!(st.logs("s", Some(newest), 10).expect("logs").is_empty());
+        assert_eq!(
+            messages(st.logs("s", Some(newest + 100), 1).expect("logs")),
+            ["line 5"]
+        );
+    }
 
     #[test]
     fn long_log_messages_are_cut_at_a_char_boundary() {

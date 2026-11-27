@@ -6,7 +6,7 @@ owner. The code is `crates/server/src/storage/` (`mod.rs` opens files,
 
 | File | Tables | Owner | Reached by |
 | --- | --- | --- | --- |
-| `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` (last 1000 lines), `stats` (hourly page-load and function-call counters, 90 days) | Platform | The management API, the domain index, the apex page, log appends, the stats flush |
+| `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` (last 1000 lines), `stats` (hourly page-load and function-call counters, 90 days) | Platform | The management API (including `GET …/logs`), the domain index, the apex page, log appends, the stats flush |
 | `kv.sqlite` | `kv` (key, value, class, `updated_at`), `usage` (quota counters, one row per pool) | Site, through the platform | `/__kv`, `/__me/kv`, `ctx.kv` |
 | `app.sqlite` | Whatever the site's migrations and `ctx.sql` create, plus `_singlepage_migrations` (what has run; site SQL can only read it); created on first use | Site | `ctx.sql`, migrations (`docs/sql.md`) |
 

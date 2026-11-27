@@ -95,6 +95,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | `singlepage migrations [--live]` | Where the preview's (or live's) migrations stand: ran, pending, changed since they ran, or deleted after running. |
 | `singlepage migrate [--live]` | Run the pending migrations now. `watch` and `promote` do this themselves. |
 | `singlepage stats [--days N] [--hourly] [--json]` | Page loads per page and calls, errors (5xx) and average time per server function, summed over the last N UTC days (default 30, at most 90; deploy key). `--hourly` prints one line per hour instead (loads, calls, errors) in the local time zone, for the last N × 24 hours (default 24). `--json` prints the server's response as it is. See [Stats](#stats). |
+| `singlepage logs [--live] [-n N] [-f] [--json]` | What server and cron code logged (`console.*`) and the host's messages about the site, oldest first: the preview's, or with `--live` live's (deploy key). `-n` is how many of the newest lines (default 100, at most 1000, all the server keeps); `-f` keeps printing new lines until Ctrl-C; `--json` prints one `{ id, ts, source, level, message }` object per line. |
 | `singlepage rotate-key` | Issue a new deploy key for the site and save it to the credentials file; the old one stops working. Also how a checkout without the credentials file gets a key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
 | `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, cron schedules, and custom domains. Local files stay; the project is unlinked from the site (`site` and `url` are removed from `singlepage.json`, keeping `endpoint`, `cron` and the rest, and the deploy key from the credentials file), so `init` then creates a new site for it. A site that is already gone on the server is unlinked the same way. |
@@ -107,7 +108,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 `singlepage --help` lists the commands and `singlepage <command> --help`
 describes one. Admin commands take the admin token from the credentials file,
 else from `SINGLEPAGE_APP_TOKEN` in the environment; `watch` takes the deploy
-key (as do `promote`, `rollback`, `releases`, `preview`, `access`, `migrations`, `migrate` and `stats`) from the
+key (as do `promote`, `rollback`, `releases`, `preview`, `access`, `migrations`, `migrate`, `stats` and `logs`) from the
 credentials file, else `SINGLEPAGE_DEPLOY_KEY`. Only `init` saves
 the admin token; `rotate-key` and `delete` change nothing but the deploy key.
 The CLI never reads its tokens from `.env` (that file holds the site's own
@@ -649,6 +650,7 @@ Two secret types, strictly scoped:
 | `GET /api/sites/<name>/releases` | deploy key | `{ current, liveDirty, releases }`, newest first. |
 | `POST /api/sites/<name>/releases` | deploy key | `{ message?, git? }`: record live as it is (201). |
 | `GET /api/sites/<name>/releases/<id>` | deploy key | One release's manifest (`files`: path → `{ sha256, size }`). |
+| `GET /api/sites/<name>/logs[?slot=live\|preview&after=<id>&limit=100]` | deploy key | `{ logs: [{ id, ts, source, level, message }] }`, oldest first (`ts`: epoch ms). Without `after`, the newest `limit` lines (1–1000, default 100); with it, the first `limit` lines whose `id` is greater, for polling. An `after` past the newest line (the logs were emptied since, e.g. by a preview reset) counts as none. Default slot: live; 409 for `slot=preview` without a preview. |
 | `GET /api/sites/<name>/stats[?days=30&by=day]` | deploy key | Page loads and function calls ([Stats](#stats)) for the last `days` UTC days, today included (1–90, default 30): `{ from, to, rows }`, `from`/`to` being the window's first and last day. Each row is `{ day, kind, name, calls, errors, total_ms }` (`kind` is `page` or `fn`; pages have `errors` and `total_ms` 0), summed per UTC day; with `by=hour`, one row per hour as stored, with `hour` (`2026-11-26T14:00Z`) in place of `day`. Average time is `total_ms / calls`. |
 
 All auth is `Authorization: Bearer <token>` (the scheme is case-insensitive).
