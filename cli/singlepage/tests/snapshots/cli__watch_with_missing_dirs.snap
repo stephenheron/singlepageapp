@@ -13,7 +13,7 @@ stdout (lines sorted):
   | Live: http://ws.localhost:PORT/
   | Stopped.
   | Uploading 2 file(s) to site "ws" on http://localhost:PORT...
-  | Watching public/, server/, cron/, migrations/ and singlepage.json, .env. Press Ctrl-C to stop.
+  | Watching public/, server/, cron/, migrations/, client/ and singlepage.json, .env. Press Ctrl-C to stop.
 stderr (lines sorted):
   |   ! cron/ doesn't exist: skipping it, and leaving its files on the server
   |   ! server/ doesn't exist: skipping it, and leaving its files on the server

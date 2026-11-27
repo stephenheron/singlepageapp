@@ -14,7 +14,7 @@ use reqwest::Method;
 use crate::http::{Api, Body};
 use crate::project::ENV_FILE;
 use crate::releases::{deploy_api, preview_link};
-use crate::sync::{EXTRA_FILES, Engine, Rolldown, SYNC_DIRS, Uploader};
+use crate::sync::{EXTRA_FILES, Engine, Rolldown, Uploader, WATCH_DIRS};
 use crate::ui::Stdio;
 
 /// Collapse a burst of fs events into one reconcile.
@@ -79,8 +79,8 @@ impl Uploader for HttpUploader {
     }
 }
 
-/// File-system watches: the project root (for the site-root files and sync
-/// directories appearing) and every sync directory that exists, re-checked
+/// File-system watches: the project root (for the site-root files and
+/// watched directories appearing) and every watched directory that exists, re-checked
 /// on each pass as directories come and go.
 struct Watches {
     watcher: Option<RecommendedWatcher>,
@@ -93,7 +93,7 @@ impl Watches {
         let Some(w) = self.watcher.as_mut() else {
             return;
         };
-        for dir in SYNC_DIRS {
+        for dir in WATCH_DIRS {
             let path = self.project.join(dir);
             if path.is_dir() {
                 if !self.dirs.contains(dir) && w.watch(&path, RecursiveMode::Recursive).is_ok() {
@@ -204,7 +204,7 @@ pub async fn watch(live: bool) -> anyhow::Result<()> {
 
     println!(
         "Watching {} and {}. Press Ctrl-C to stop.",
-        SYNC_DIRS.map(|d| format!("{d}/")).join(", "),
+        WATCH_DIRS.map(|d| format!("{d}/")).join(", "),
         EXTRA_FILES.join(", ")
     );
 

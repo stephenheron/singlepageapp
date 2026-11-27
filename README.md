@@ -72,7 +72,7 @@ map) keeps its keys; `init` adds the endpoint, site and URL.
 
 `watch` deploys to the site's private preview and prints its link (e.g.
 `http://preview--my-site.localhost:3000/?__preview=…`). Edit files under
-`public/`, `server/`, or `cron/` and `watch` deploys them; open pages
+`public/`, `server/`, `cron/` or `client/` and `watch` deploys them; open pages
 live-reload (CSS hot-swaps without a full reload). `promote` copies the
 preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 [Previews and releases](#previews-and-releases).
@@ -82,7 +82,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | Command | What it does |
 | --- | --- |
 | `singlepage init [--endpoint URL] [--private]` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). `--private` creates the site private (`"access": "link"`) and prints its link. In an existing project: refresh the agent guide only. |
-| `singlepage watch [--live]` | Upload the project to the site's preview (with `--live`: to the live site), print the preview link, then watch `public/ server/ cron/ migrations/` + `singlepage.json` + `.env` and sync changes (deploy key). New migrations are run on the preview's database once they are uploaded (see [Migrations](#migrations)). `.env` always goes to the site itself (live and preview share it). Stops before uploading if the server has no previews, since it would put the files live. `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
+| `singlepage watch [--live]` | Upload the project to the site's preview (with `--live`: to the live site), print the preview link, then watch `public/ server/ cron/ migrations/ client/` + `singlepage.json` + `.env` and sync changes (deploy key). Browser code in `client/` is bundled into `public/` (see [Browser code](#browser-code-client)). New migrations are run on the preview's database once they are uploaded (see [Migrations](#migrations)). `.env` always goes to the site itself (live and preview share it). Stops before uploading if the server has no previews, since it would put the files live. `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
 | `singlepage promote [-m MSG] [-y]` | Show the files the preview would change on live, the migrations it would run on live's database, and any change of access; ask; then run those migrations and put the preview's code live as a new release (deploy key). Refused while the preview has migrations that haven't run on it. Records the git commit (and whether the tree is dirty) when run in a git work tree. A promote that makes the site public asks even with `-y`; one that makes it private prints the link. |
 | `singlepage rollback [--to ID] [-y]` | Show the target release and the files that change, warn about live changes no release holds, ask, then restore it as a new release. Default: the release before the current one. Access changes are shown and asked about as for `promote`. |
 | `singlepage releases [show ID]` | List the releases, newest first (`*` = live), or one release's files. Says when live has changes no release holds. |
@@ -547,6 +547,42 @@ in the server's own environment. Since dotenv tools usually expand `$` outside
 single quotes, the CLI refuses to sync a `.env` where that would make a
 difference; single-quote such values (`PASSWORD='pa$$word'`). A file the
 server can't parse gives the site an empty `ctx.env`.
+
+### Browser code (`client/`)
+
+A project may have a `client/` directory of browser code. `singlepage watch`
+bundles each source file directly in it (`.js`, `.mjs`, `.jsx`, `.ts`, `.mts`,
+`.tsx`) with the same embedded Rolldown and uploads the result under
+`public/`: `client/app.tsx` becomes `public/app.js`, which a page loads with
+`<script type="module" src="/app.js"></script>`. So browser code can be
+written in TypeScript and JSX, import npm packages from the project's
+`node_modules` and shared code from anywhere in the project, and the server
+still only serves static files.
+
+- **Entries.** Only the files directly in `client/` are entries; files in its
+  subdirectories (`client/parts/button.tsx`) are what the entries import.
+  Each entry is one self-contained ES module (no code splitting), so two
+  entries that import the same package each carry a copy. Nothing in
+  `client/` is uploaded as it is.
+- **JSX** follows the project's `tsconfig.json` or `jsconfig.json` (`jsx`,
+  `jsxImportSource`, `jsxFactory`), so Preact or Solid work by configuration.
+  Without one it compiles to React's automatic runtime (`react/jsx-runtime`).
+- **URL imports stay.** An import of an absolute path or an `http(s)` URL is
+  left for the browser, so `import { kv } from "/__inject.js"` works.
+- **Node built-ins.** Those with a browser polyfill (`buffer`, `path`,
+  `events`, `util`, …) work. A package importing another one gets an empty
+  module; the site's own code importing one fails the build with a reason.
+  `process.env.NODE_ENV` is `"production"`.
+- **Not done:** minification, source maps (the bundle is readable as it is),
+  stylesheet imports (a build error: keep CSS in `public/`), type checking
+  and component hot reload (a change reloads the page, like any `public/`
+  file).
+
+Builds behave as for server code: a failed build is reported by `watch` and
+the last good bundle stays on the server, and an entry is rebuilt only when a
+file it was built from changes. An entry whose bundle would land on a file
+that exists in `public/` (`client/app.ts` and `public/app.js`) is reported
+and not built. Deleting an entry deletes its bundle. `client/` is optional.
 
 ### Client (`/__inject.js`)
 

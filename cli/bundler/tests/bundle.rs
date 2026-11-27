@@ -89,6 +89,153 @@ fn is_code_entry_and_bundled_path() {
     assert_eq!(bundled_path("server/a.tsx"), "server/a.js");
     assert_eq!(bundled_path("server/a.mts"), "server/a.js");
     assert_eq!(bundled_path("server/a.js"), "server/a.js");
+    // Browser code: only the files directly in client/ are entries, and
+    // their bundles go under public/.
+    assert!(is_code_entry("client/app.tsx"));
+    assert!(is_code_entry("client/editor.js"));
+    assert!(!is_code_entry("client/parts/button.tsx"));
+    assert!(!is_code_entry("client/types.d.ts"));
+    assert!(!is_code_entry("client/style.css"));
+    assert!(!is_code_entry("clients/app.ts"));
+    assert_eq!(bundled_path("client/app.tsx"), "public/app.js");
+    assert_eq!(bundled_path("client/editor.js"), "public/editor.js");
+    assert_eq!(
+        bundled_path("client/parts/button.tsx"),
+        "client/parts/button.js"
+    );
+}
+
+/// A project with a JSX runtime and the packages a browser bundle may meet.
+fn client_project() -> Project {
+    let p = Project::new();
+    p.write("package.json", r#"{"name":"c","private":true}"#);
+    p.write(
+        "node_modules/react/package.json",
+        r#"{"name":"react","exports":{"./jsx-runtime":"./jsx-runtime.js"}}"#,
+    );
+    p.write(
+        "node_modules/react/jsx-runtime.js",
+        "export const jsx = (type, props) =>
+           typeof type === \"function\" ? type(props) : { type, props, env: process.env.NODE_ENV };
+         export const jsxs = jsx;
+         export const Fragment = \"fragment\";",
+    );
+    p.write(
+        "node_modules/optional-fs/package.json",
+        r#"{"name":"optional-fs","type":"module","main":"index.js"}"#,
+    );
+    p.write(
+        "node_modules/optional-fs/index.js",
+        r#"import * as fs from "fs"; import { createHash } from "node:crypto";
+           export const node = () => typeof fs.readFileSync + "," + typeof createHash;"#,
+    );
+    p.write(
+        "shared/format.ts",
+        r#"export const shout = (s: string): string => s.toUpperCase() + "!";"#,
+    );
+    p
+}
+
+#[tokio::test]
+async fn client_entries_are_bundled_for_the_browser() {
+    let p = client_project();
+    p.write(
+        "client/parts/title.tsx",
+        r#"import { shout } from "../../shared/format";
+           export const Title = (props: { text: string }) => <h1>{shout(props.text)}</h1>;"#,
+    );
+    // JSX compiles to React's automatic runtime with no tsconfig.
+    p.write(
+        "client/app.tsx",
+        r#"import { join } from "node:path";
+           import { node } from "optional-fs";
+           import { Title } from "./parts/title";
+           export default () => ({ page: <Title text="hi" />, path: join("a", "b"), node: node() });"#,
+    );
+    let b = bundle_entry("client/app.tsx", &p.root).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        b.code
+            .starts_with("// Bundled by singlepage from client/app.tsx\n")
+    );
+    assert!(b.inputs.contains(&p.root.join("client/parts/title.tsx")));
+    assert!(b.inputs.contains(&p.root.join("shared/format.ts")));
+    assert!(
+        !b.code.contains("__host_"),
+        "no sandbox shims in the browser"
+    );
+    // Self-contained, so it also runs in the sandbox, which stands in for
+    // the browser here.
+    let out = body(
+        &SandboxEnv::new()
+            .run(SITE, "server/app.js", &b.code, json!({}))
+            .await,
+    );
+    assert_eq!(
+        out,
+        json!({
+            "page": { "type": "h1", "props": { "children": "HI!" }, "env": "production" },
+            "path": "a/b",
+            "node": "undefined,undefined",
+        })
+    );
+}
+
+#[test]
+fn client_code_leaves_url_imports_to_the_browser() {
+    let p = client_project();
+    p.write(
+        "client/app.ts",
+        r#"import { kv } from "/__inject.js";
+           import confetti from "https://esm.example/confetti.js";
+           kv.set("a", 1); confetti();"#,
+    );
+    let b = bundle_entry("client/app.ts", &p.root).unwrap_or_else(|e| panic!("{e}"));
+    assert!(b.code.contains(r#"from "/__inject.js""#), "{}", b.code);
+    assert!(
+        b.code.contains(r#"from "https://esm.example/confetti.js""#),
+        "{}",
+        b.code
+    );
+    // Server code is still bundled whole: there the same import is an error.
+    p.write(
+        "server/a.ts",
+        r#"import { kv } from "/__inject.js"; export default () => kv;"#,
+    );
+    assert!(bundle_entry("server/a.ts", &p.root).is_err());
+}
+
+#[test]
+fn client_code_importing_node_only_modules_fails_with_a_reason() {
+    let p = client_project();
+    for (spec, file) in [("node:fs", "a"), ("crypto", "b"), ("bun:sqlite", "c")] {
+        let rel = format!("client/{file}.ts");
+        p.write(
+            &rel,
+            &format!(r#"import * as x from "{spec}"; console.log(x);"#),
+        );
+        let e = bundle_entry(&rel, &p.root).expect_err(spec).message;
+        assert_eq!(
+            e,
+            format!(r#"{rel}: "{spec}" isn't available in client code (it runs in the browser)"#)
+        );
+    }
+    p.write(
+        "client/d.ts",
+        r#"import x from "left-pad"; console.log(x);"#,
+    );
+    let e = bundle_entry("client/d.ts", &p.root)
+        .expect_err("missing")
+        .message;
+    assert!(e.contains(r#"Could not resolve: "left-pad""#), "{e}");
+    // Stylesheets aren't bundled.
+    p.write("client/app.css", "body { color: red }");
+    p.write("client/e.ts", r#"import "./app.css"; console.log(1);"#);
+    assert_eq!(
+        bundle_entry("client/e.ts", &p.root)
+            .expect_err("css")
+            .message,
+        r#"client/e.ts: "./app.css" can't be imported: stylesheets aren't bundled. Put it in public/ and link it from the page"#
+    );
 }
 
 #[tokio::test]

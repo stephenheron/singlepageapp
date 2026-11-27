@@ -740,3 +740,78 @@ async fn migrations_wait_for_a_failed_delete_too() {
         "{calls:?}"
     );
 }
+
+#[tokio::test]
+async fn client_entries_are_bundled_into_public() {
+    let t = T::new();
+    t.write("public/index.html", "<p>home</p>");
+    t.write("client/app.tsx", "import client/parts/button.tsx\nAPP;");
+    t.write("client/parts/button.tsx", "button-v1;");
+    t.write("client/style.css", "body {}");
+    t.write("client/types.d.ts", "types;");
+    t.initial().await;
+    // Only the entries are built, and nothing in client/ is uploaded as it is.
+    assert_eq!(t.bundler.take(), ["client/app.tsx"]);
+    assert_eq!(
+        t.up.take(),
+        [
+            put("public/app.js", "// client/app.tsx\nbutton-v1;APP;"),
+            put("public/index.html", "<p>home</p>"),
+        ]
+    );
+    let (out, err) = t.con.take();
+    assert_eq!(
+        out,
+        [
+            "  ↑ public/app.js (bundled from client/app.tsx)",
+            "  ↑ public/index.html"
+        ]
+    );
+    assert!(err.is_empty(), "{err:?}");
+
+    // A file the entry imports changes: the bundle is rebuilt and re-uploaded.
+    t.write("client/parts/button.tsx", "button-v2;");
+    t.reconcile().await;
+    assert_eq!(t.bundler.take(), ["client/app.tsx"]);
+    assert_eq!(
+        t.up.take(),
+        [put("public/app.js", "// client/app.tsx\nbutton-v2;APP;")]
+    );
+
+    // client/ out of sight: its bundle stays. Back without the entry: removed.
+    t.rmdir("client");
+    t.reconcile().await;
+    assert_eq!(t.up.take(), []);
+    t.write("client/parts/button.tsx", "button-v2;");
+    t.reconcile().await;
+    assert_eq!(t.up.take(), [Call::Delete("public/app.js".into())]);
+    t.reconcile().await;
+    assert_eq!(t.up.take(), []);
+}
+
+#[tokio::test]
+async fn a_client_entry_does_not_replace_a_file_of_public() {
+    let t = T::new();
+    t.write("public/app.js", "hand-written;");
+    t.write("client/app.ts", "APP;");
+    t.initial().await;
+    assert_eq!(t.bundler.take(), Vec::<String>::new());
+    assert_eq!(t.up.take(), [put("public/app.js", "hand-written;")]);
+    let (_, err) = t.con.take();
+    assert_eq!(
+        err,
+        [
+            "  ✗ build public/app.js failed; the last good version stays on the server:\n      client/app.ts and public/app.js would both upload as public/app.js; rename one"
+        ]
+    );
+
+    // The file gives way to the entry: the bundle replaces it, and the
+    // file's removal doesn't delete the bundle.
+    t.rm("public/app.js");
+    t.reconcile().await;
+    t.reconcile().await;
+    assert_eq!(
+        t.up.take(),
+        [put("public/app.js", "// client/app.ts\nAPP;")]
+    );
+}

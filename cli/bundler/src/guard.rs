@@ -1,5 +1,6 @@
 //! The Rolldown plugin that maps Node built-ins onto the sandbox: shims,
-//! polyfills, empty modules, and build errors for what can't work there.
+//! polyfills, empty modules, and build errors for what can't work there. For
+//! browser code it keeps only the polyfills and leaves URL imports alone.
 
 use std::{
     borrow::Cow,
@@ -65,10 +66,20 @@ fn read_browser_keys(dir: &Path) -> Option<Arc<HashSet<String>>> {
     Some(Arc::new(keys))
 }
 
+/// Where the bundle will run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Target {
+    /// The server's sandbox (`server/`, `cron/`).
+    Sandbox,
+    /// A visitor's browser (`client/`).
+    Browser,
+}
+
 #[derive(Debug)]
 pub(crate) struct SandboxGuard {
     pub(crate) entry: String,
     pub(crate) root: PathBuf,
+    pub(crate) target: Target,
     /// Prepend the Node-globals shim import to the entry.
     pub(crate) node_globals: bool,
     pub(crate) shared: Arc<Shared>,
@@ -99,6 +110,59 @@ impl SandboxGuard {
             Err(_) => path.into(),
         }
     }
+
+    /// Browser code: a URL or absolute-path import is the browser's to load
+    /// (`/__inject.js`, a CDN module); a Node built-in is its polyfill when
+    /// there is one, else an empty module for a package (which may only use
+    /// it on a Node-only path) and a build error for the site's own code. A
+    /// stylesheet import is a build error.
+    fn resolve_for_browser(&self, args: &HookResolveIdArgs<'_>) -> HookResolveIdReturn {
+        let spec = args.specifier;
+        let Some(importer) = args.importer else {
+            return Ok(None); // the entry itself
+        };
+        if spec.starts_with('/') || spec.starts_with("https://") || spec.starts_with("http://") {
+            return Ok(Some(HookResolveIdOutput {
+                id: spec.into(),
+                external: Some(true.into()),
+                ..Default::default()
+            }));
+        }
+        // Rolldown doesn't bundle stylesheets (its own error for one is the
+        // file's text and a link to an issue).
+        if [".css", ".scss", ".sass", ".less"]
+            .iter()
+            .any(|ext| spec.ends_with(ext))
+        {
+            anyhow::bail!(
+                "{}: \"{spec}\" can't be imported: stylesheets aren't bundled. Put it in public/ and link it from the page",
+                self.rel(importer)
+            );
+        }
+        let is_virtual = importer.starts_with('\0');
+        let from_package = is_virtual
+            || importer.contains("/node_modules/")
+            || importer.contains("\\node_modules\\");
+        let builtin = match builtin_name(spec) {
+            Some(name) => name,
+            None if spec == "bun" || spec.starts_with("bun:") => spec,
+            None => return Ok(None),
+        };
+        if from_package && !is_virtual && self.shared.browser_field_maps(importer, spec) {
+            return Ok(None);
+        }
+        let name = alias(builtin);
+        if polyfill(name).is_some() {
+            return virtual_id(format!("{POLYFILL_PREFIX}{name}"));
+        }
+        if from_package {
+            return virtual_id(format!("{EMPTY_PREFIX}{name}"));
+        }
+        anyhow::bail!(
+            "{}: \"{spec}\" isn't available in client code (it runs in the browser)",
+            self.rel(importer)
+        )
+    }
 }
 
 impl Plugin for SandboxGuard {
@@ -111,6 +175,9 @@ impl Plugin for SandboxGuard {
         _ctx: &PluginContext,
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
+        if self.target == Target::Browser {
+            return self.resolve_for_browser(args);
+        }
         let spec = args.specifier;
         // node:crypto -> host-backed shim, for packages too.
         if spec == "crypto" || spec == "node:crypto" {

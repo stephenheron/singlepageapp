@@ -631,6 +631,8 @@ fn watch_runs_migrations_on_the_preview_and_promote_runs_them_on_live() {
 
     let w = p.spawn(&["watch"], &[]);
     w.wait_for("✓ ran migrations/0002_seed.sql", 1, WAIT);
+    // Printed once the first pass is done, which may be after the migrations.
+    w.wait_for("Preview: ", 1, WAIT);
     let out = w.stdout();
     let first = out
         .find("✓ ran migrations/0001_notes.sql")

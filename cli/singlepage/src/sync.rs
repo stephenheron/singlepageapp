@@ -22,6 +22,11 @@
 //!   re-uploaded only when the bundle bytes change; a failed build is reported
 //!   once and the last good bundle stays live; a deleted entry's bundle is
 //!   removed. Passes never overlap; a request during a pass runs one more.
+//! - Browser entries (JS/TS files directly in `client/`) are code entries
+//!   whose bundle is uploaded under `public/` (`client/app.tsx` as
+//!   `public/app.js`). Nothing else in `client/` is uploaded. `client/` is
+//!   optional. An entry whose bundle would land on a file that exists in
+//!   `public/` is reported and not built.
 //!
 //! Scanning skips names starting with `.` (files and directories) and
 //! symlinks.
@@ -39,7 +44,7 @@ use tokio::sync::{Notify, Semaphore};
 use crate::project::{CONFIG, CREDS, ENV_FILE, SCAFFOLD_DIRS};
 use crate::ui::Console;
 
-pub use singlepage_bundler::{CODE_DIRS, bundled_path, is_code_entry};
+pub use singlepage_bundler::{CLIENT_DIR, CODE_DIRS, bundled_path, is_code_entry};
 
 /// The site's migrations directory.
 pub const MIGRATIONS_DIR: &str = "migrations";
@@ -49,6 +54,15 @@ pub const SYNC_DIRS: [&str; 4] = [
     SCAFFOLD_DIRS[1],
     SCAFFOLD_DIRS[2],
     MIGRATIONS_DIR,
+];
+/// The directories `watch` watches: those it syncs, and the browser code it
+/// bundles into `public/`.
+pub const WATCH_DIRS: [&str; 5] = [
+    SYNC_DIRS[0],
+    SYNC_DIRS[1],
+    SYNC_DIRS[2],
+    SYNC_DIRS[3],
+    CLIENT_DIR,
 ];
 /// Sync directories a project usually doesn't have: not reported missing.
 const OPTIONAL_DIRS: [&str; 1] = [MIGRATIONS_DIR];
@@ -223,6 +237,8 @@ struct BuiltEntry {
 struct CodeState {
     /// uploaded path -> hash of the bundle on the server
     uploaded: HashMap<String, u64>,
+    /// uploaded path -> the entry it was built from
+    source: HashMap<String, String>,
     built: HashMap<String, BuiltEntry>,
     /// entry -> last error shown (no repeats)
     reported: HashMap<String, String>,
@@ -481,6 +497,12 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
                 Ok(m) => Some(sig_of(&m)),
                 // Its directory vanished meanwhile: not a deletion.
                 Err(_) if !self.dir_present(&rel) => continue,
+                // A browser entry's bundle goes there now: the code pass
+                // uploads over it, so the file isn't deleted from under it.
+                Err(e) if e.kind() == io::ErrorKind::NotFound && self.is_bundle_output(&rel) => {
+                    lock(&self.files).snapshot.remove(&rel);
+                    continue;
+                }
                 Err(e) if e.kind() == io::ErrorKind::NotFound => None,
                 Err(e) => {
                     self.con.err(&format!("  ! stat {rel}: {e}"));
@@ -664,6 +686,14 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
         self.progress.notify_waiters();
     }
 
+    /// Whether a code entry's bundle is uploaded as `rel`.
+    fn is_bundle_output(&self, rel: &str) -> bool {
+        self.code_entries()
+            .0
+            .iter()
+            .any(|entry| bundled_path(entry) == rel)
+    }
+
     /// The code entries, sorted, and the code directories that are missing.
     fn code_entries(&self) -> (Vec<String>, Vec<&'static str>) {
         let mut entries = Vec::new();
@@ -755,7 +785,9 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
             self.upload_path(&out, Some((built.code, label))).await
         };
         if ok {
-            lock(&self.code).uploaded.insert(out, h);
+            let mut code = lock(&self.code);
+            code.source.insert(out.clone(), rel);
+            code.uploaded.insert(out, h);
         }
     }
 
@@ -775,18 +807,32 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
                         sources.join(" and ")
                     ),
                 );
+            } else if !is_code_entry(out) && self.project.join(out).is_file() {
+                // A browser entry's bundle would replace a file of public/.
+                self.report(
+                    out,
+                    &format!(
+                        "{} and {out} would both upload as {out}; rename one",
+                        sources[0]
+                    ),
+                );
             } else {
                 set.spawn(self.clone().sync_entry(sources[0].clone(), out.clone()));
             }
         }
         while set.join_next().await.is_some() {}
         // Entries deleted locally (not just out of sight): remove their bundles.
-        let mut gone: Vec<String> = lock(&self.code)
-            .uploaded
-            .keys()
-            .filter(|o| !by_out.contains_key(*o) && !under_any(o, &absent))
-            .cloned()
-            .collect();
+        let mut gone: Vec<String> = {
+            let code = lock(&self.code);
+            code.uploaded
+                .keys()
+                .filter(|o| {
+                    let source = code.source.get(*o).unwrap_or(o);
+                    !by_out.contains_key(*o) && !under_any(source, &absent)
+                })
+                .cloned()
+                .collect()
+        };
         gone.sort();
         for out in gone {
             let ok = {
@@ -794,7 +840,9 @@ impl<U: Uploader, B: Bundler, C: Console> Engine<U, B, C> {
                 self.delete_path(&out).await
             };
             if ok {
-                lock(&self.code).uploaded.remove(&out);
+                let mut code = lock(&self.code);
+                code.uploaded.remove(&out);
+                code.source.remove(&out);
             }
         }
         lock(&self.code)

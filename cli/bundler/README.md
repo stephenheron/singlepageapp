@@ -2,7 +2,9 @@
 
 Bundles a site's `server/` and `cron/` entries into one self-contained ES
 module each, with [Rolldown](https://rolldown.rs) embedded as a library, for
-the `singlepage` CLI. It also builds the sandbox runtime the server embeds
+the `singlepage` CLI. Browser entries (the files directly in `client/`) are
+bundled the same way for the browser, without the sandbox's shims, and
+uploaded under `public/`. It also builds the sandbox runtime the server embeds
 (below). Background: `docs/rolldown-findings.md`.
 
 ```rust

@@ -15,7 +15,7 @@ stdout (lines sorted):
   | Preview: http://preview--ws.localhost:3000/?__preview=tok
   | Stopped.
   | Uploading 2 file(s) to the preview of site "ws" on http://localhost:PORT...
-  | Watching public/, server/, cron/, migrations/ and singlepage.json, .env. Press Ctrl-C to stop.
+  | Watching public/, server/, cron/, migrations/, client/ and singlepage.json, .env. Press Ctrl-C to stop.
 stderr (lines sorted):
   |   ✗ upload public/index.html → 503: try again
 requests (sorted, repeats collapsed):

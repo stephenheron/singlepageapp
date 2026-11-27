@@ -16,6 +16,8 @@ never edit the host's storage directly.
 
 - `public/` — static files served at the site root. `public/index.html` is the
   home page; anything here is served publicly as-is.
+- `client/` — optional browser code in TypeScript/JSX with npm packages,
+  bundled into `public/` (see "Browser code" below). Create it when you need it.
 - `server/` — server functions (sandboxed JS), one file per endpoint.
 - `cron/` — scheduled jobs (sandboxed JS), scheduled from `singlepage.json`.
 - `migrations/` — SQL migrations for the site's database (`ctx.sql`), e.g.
@@ -126,6 +128,46 @@ module (the tag goes before `</body>`, or at the end) that you can import:
 
 It exposes the key/value store (`kv`), a way to call server functions (`fn`), and
 a per-visitor identity + private store (`user`).
+
+### Browser code — `client/` (TypeScript, JSX, npm packages)
+
+Plain `<script>` files in `public/` need no build. When a page wants
+TypeScript, JSX or npm packages (React, Preact, a charting library), put its
+code in `client/`. `watch` bundles each file directly in `client/` and uploads
+it under `public/`: `client/app.tsx` is served as `/app.js`.
+
+```tsx
+// client/app.tsx
+import { createRoot } from "react-dom/client";
+import { kv } from "/__inject.js";
+import { Counter } from "./parts/counter";   // client/parts/counter.tsx
+
+createRoot(document.getElementById("root")!).render(<Counter />);
+```
+
+```html
+<!-- public/index.html -->
+<div id="root"></div>
+<script type="module" src="/app.js"></script>
+```
+
+- Install packages in the project as usual (`npm install react react-dom`).
+- Only files directly in `client/` become scripts; put components and helpers
+  in subdirectories (`client/parts/`) or in `shared/` and import them. One
+  file per page that needs a script (`client/editor.tsx` → `/editor.js`).
+- JSX uses React's automatic runtime unless `tsconfig.json` says otherwise
+  (for Preact: `"jsx": "react-jsx", "jsxImportSource": "preact"`).
+- `import ... from "/__inject.js"` works as in a plain page script.
+- Keep CSS in `public/` and link it from the page; importing a stylesheet
+  from code fails the build. Types are not checked (run `tsc --noEmit`
+  yourself if you want that). Bundles are not minified.
+- Don't also keep a `public/app.js`: `watch` refuses to build `client/app.tsx`
+  over a file that exists in `public/`.
+- A build error is printed by `watch` and the last good bundle stays up; fix
+  the file and save.
+- A client-rendered page shows link-preview crawlers and search engines an
+  empty shell. For pages that need per-page titles and `og:` tags, render the
+  HTML in a server function behind a route (see "Routes" above).
 
 ## Key/value store — `kv`
 

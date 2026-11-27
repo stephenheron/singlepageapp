@@ -1,7 +1,7 @@
 [package]
 name = "singlepage-bundler"
 version = "0.1.0"
-description = "Bundles single-page server/ and cron/ code into sandbox-ready ES modules with Rolldown"
+description = "Bundles single-page server/, cron/ and client/ code into single ES modules with Rolldown"
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
