@@ -407,6 +407,25 @@ test("Cron", "the next run arrives live", async () => {
   ok(e.value.runs > tick.runs, `runs ${e.value.runs}`);
 });
 
+// SQL (ctx.sql, with tables from migrations/)
+test("SQL", "ctx.sql from a server function", async () => {
+  const results = await fn.get("sql", { run: RUN });
+  return Object.entries(results).map(([name, r]) => ({ name, ok: r.ok, detail: r.ok ? "" : `got ${r.got}` }));
+});
+test("SQL", "rows persist across calls", async () => {
+  eq(await fn.post("sql", { op: "count", run: RUN }), { n: 2 }, "rows of this run");
+});
+test("SQL", "the browser has no route to the database", async () => {
+  for (const path of ["/data/app.sqlite", "/migrations/0001_create_notes.sql", "/__sql"]) {
+    eq((await req(path)).status, 404, path);
+  }
+});
+test("SQL", "the cron job writes too", async () => {
+  const t = await fn.post("sql", { op: "tick" });
+  ok(t?.runs > 0, `ticks row ${j(t)}`);
+  ok(Date.now() - t.at < 30_000, `last SQL write ${Math.round((Date.now() - t.at) / 1000)} s ago`);
+});
+
 // Limits (last: it uses up this client's request budget for a moment)
 test("Limits", "bursts of function calls get 429, then recover", async () => {
   const codes = await Promise.all(Array.from({ length: 160 }, () => fetch("/__fn", { cache: "no-store" }).then((r) => r.status)));
@@ -486,6 +505,7 @@ async function runAll() {
   }
   // Clean up this run's keys.
   await serverKv({ op: "removePrefix", prefix: RUN }).catch(() => {});
+  await fn.post("sql", { op: "cleanup", run: RUN }).catch(() => {});
   for (const k of userKeys) await user.kv.remove(k).catch(() => {});
   const secs = ((performance.now() - t0) / 1000).toFixed(1);
   summary.textContent = `${state.passed} passed, ${state.failed} failed (${secs} s)`;
