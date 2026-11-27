@@ -26,7 +26,7 @@ stderr:
   |   migrations  Where the site's SQL migrations (migrations/*.sql) stand
   |   migrate     Run the pending migrations now (watch and promote do this by themselves)
   |   rotate-key  Issue a new deploy key for the site; the old one stops working
-  |   regen-docs  Re-render the agent guide (SKILL.md and the AGENTS.md block)
+  |   regen-docs  Re-render the agent guide and the type declarations
   |   delete      Permanently delete this project's site on the server
   |   domain      Manage the site's custom domains
   |   help        Print this message or the help of the given subcommand(s)

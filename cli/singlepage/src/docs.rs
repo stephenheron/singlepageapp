@@ -55,6 +55,44 @@ pub fn upsert_agents_block(existing: &str, body: &str) -> String {
     kept.join("\n\n").trim_end().to_string() + "\n"
 }
 
+/// Types for `/__inject.js`, written into the project as [`INJECT_TYPES_FILE`].
+pub const INJECT_TYPES: &str = include_str!("../types/inject.d.ts");
+pub const INJECT_TYPES_FILE: &str = "client/inject.d.ts";
+/// Types for server and cron handlers (the ambient module `singlepage`),
+/// written into the project as [`SERVER_TYPES_FILE`].
+pub const SERVER_TYPES: &str = include_str!("../types/singlepage.d.ts");
+pub const SERVER_TYPES_FILE: &str = "singlepage.d.ts";
+pub const TSCONFIG_FILE: &str = "tsconfig.json";
+
+/// The `tsconfig.json` a project without one gets. Nothing is compiled with
+/// it (`noEmit`): it is for editors and `tsc`, and the bundler reads its JSX
+/// settings. `paths` is how TypeScript finds types for `/__inject.js`, which
+/// it won't take a `declare module` for.
+pub const TSCONFIG: &str = r#"{
+  "compilerOptions": {
+    "target": "ES2022",
+    "module": "ESNext",
+    "moduleResolution": "Bundler",
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "jsx": "react-jsx",
+    "strict": true,
+    "noEmit": true,
+    "isolatedModules": true,
+    "allowImportingTsExtensions": true,
+    "skipLibCheck": true,
+    "paths": {
+      "/__inject.js": ["./client/inject.d.ts"]
+    }
+  },
+  "exclude": ["node_modules", "public"]
+}
+"#;
+
+/// Whether a `tsconfig.json` already maps `/__inject.js` to its types.
+pub fn tsconfig_maps_inject(text: &str) -> bool {
+    text.contains("\"/__inject.js\"")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -161,5 +199,42 @@ mod tests {
             upsert_agents_block(&odd, "b"),
             format!("{odd}\n\n{AGENTS_BEGIN}\nb\n{AGENTS_END}\n")
         );
+    }
+
+    /// The names a module exports as values (`export const x`, `export
+    /// function x`, `export async function x`).
+    fn value_exports(source: &str) -> Vec<&str> {
+        let mut names: Vec<&str> = source
+            .lines()
+            .filter_map(|l| l.strip_prefix("export "))
+            .filter_map(|l| {
+                let l = l.strip_prefix("async ").unwrap_or(l);
+                l.strip_prefix("const ")
+                    .or_else(|| l.strip_prefix("function "))
+            })
+            .filter_map(|l| l.split(|c: char| !(c.is_alphanumeric() || c == '_')).next())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
+    #[test]
+    fn inject_types_declare_what_the_client_exports() {
+        let client = include_str!("../../../crates/server/src/inject.js");
+        assert_eq!(value_exports(INJECT_TYPES), value_exports(client));
+        assert_eq!(value_exports(client), ["fetchJSON", "fn", "kv", "user"]);
+    }
+
+    #[test]
+    fn the_generated_tsconfig_maps_inject_to_its_types() {
+        let v: serde_json::Value = serde_json::from_str(TSCONFIG).expect("json");
+        assert_eq!(
+            v["compilerOptions"]["paths"]["/__inject.js"][0],
+            format!("./{INJECT_TYPES_FILE}")
+        );
+        assert!(tsconfig_maps_inject(TSCONFIG));
+        assert!(!tsconfig_maps_inject(
+            r#"{ "compilerOptions": { "strict": true } }"#
+        ));
     }
 }

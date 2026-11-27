@@ -25,6 +25,31 @@ fn write_agent_docs(vars: &SkillVars) -> anyhow::Result<()> {
     )
 }
 
+/// Write the type declarations (always: they belong to the CLI's version)
+/// and a `tsconfig.json` when the project has none. `Some` is what to tell
+/// the user about a `tsconfig.json` that was left alone and doesn't map
+/// `/__inject.js` to its types.
+fn write_types() -> anyhow::Result<Option<String>> {
+    if let Some(dir) = std::path::Path::new(docs::INJECT_TYPES_FILE).parent() {
+        std::fs::create_dir_all(dir)
+            .with_context(|| format!("cannot create {}/", dir.display()))?;
+    }
+    write_file(docs::INJECT_TYPES_FILE, docs::INJECT_TYPES)?;
+    write_file(docs::SERVER_TYPES_FILE, docs::SERVER_TYPES)?;
+    match project::read_text(docs::TSCONFIG_FILE)? {
+        None => {
+            write_file(docs::TSCONFIG_FILE, docs::TSCONFIG)?;
+            Ok(None)
+        }
+        Some(text) if docs::tsconfig_maps_inject(&text) => Ok(None),
+        Some(_) => Ok(Some(format!(
+            "  {} is yours, so it wasn't changed. For types on `/__inject.js` imports, add to its compilerOptions:\n      \"paths\": {{ \"/__inject.js\": [\"./{}\"] }}",
+            docs::TSCONFIG_FILE,
+            docs::INJECT_TYPES_FILE
+        ))),
+    }
+}
+
 fn write_agent_docs_for(cfg: &Config) -> anyhow::Result<()> {
     write_agent_docs(&SkillVars {
         site: &cfg.site,
@@ -121,6 +146,7 @@ pub async fn init(endpoint: Option<String>, private: bool) -> anyhow::Result<()>
         url: &site.url,
         endpoint: &endpoint,
     })?;
+    let tsconfig_note = write_types()?;
 
     println!("✓ Created site \"{}\" at {}", site.name, site.url);
     if let Some(url) = &private_link {
@@ -136,6 +162,14 @@ pub async fn init(endpoint: Option<String>, private: bool) -> anyhow::Result<()>
         SCAFFOLD_DIRS.map(|d| format!("{d}/")).join(" ")
     );
     println!("  Agent guide   {SKILL_FILE}, {AGENTS_FILE}");
+    println!(
+        "  Types         {}, {}",
+        docs::SERVER_TYPES_FILE,
+        docs::INJECT_TYPES_FILE
+    );
+    if let Some(note) = tsconfig_note {
+        println!("{note}");
+    }
     println!();
     println!("Run `singlepage watch` to deploy.");
     Ok(())
@@ -154,12 +188,17 @@ fn refresh_project(cfg: &Config, endpoint: Option<&str>) -> anyhow::Result<()> {
         );
     }
     write_agent_docs_for(cfg)?;
+    let tsconfig_note = write_types()?;
     println!(
-        "✓ Already set up for site \"{}\" on {}. Refreshed the agent guide.",
+        "✓ Already set up for site \"{}\" on {}. Refreshed the agent guide and types.",
         cfg.site,
         cfg.endpoint_str()
     );
     println!("  {SKILL_FILE}, {AGENTS_FILE}");
+    println!("  {}, {}", docs::SERVER_TYPES_FILE, docs::INJECT_TYPES_FILE);
+    if let Some(note) = tsconfig_note {
+        println!("{note}");
+    }
     if project::deploy_key(&load_creds()?).is_none() {
         println!("  No deploy key here yet: run `singlepage rotate-key` to issue one.");
     }
@@ -241,7 +280,15 @@ pub async fn delete() -> anyhow::Result<()> {
 pub fn regen_docs() -> anyhow::Result<()> {
     let cfg = load_config()?;
     write_agent_docs_for(&cfg)?;
-    println!("✓ Regenerated the agent guide for \"{}\"", cfg.site);
+    let tsconfig_note = write_types()?;
+    println!(
+        "✓ Regenerated the agent guide and types for \"{}\"",
+        cfg.site
+    );
     println!("  {SKILL_FILE}, {AGENTS_FILE}");
+    println!("  {}, {}", docs::SERVER_TYPES_FILE, docs::INJECT_TYPES_FILE);
+    if let Some(note) = tsconfig_note {
+        println!("{note}");
+    }
     Ok(())
 }

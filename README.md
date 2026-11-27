@@ -52,6 +52,15 @@ the dirs, and writes:
   Synced to the server; carries no secrets.
 - **`.singlepage.credentials.json`** — the admin token and this site's **deploy
   key**, gitignored (owner-only permissions) and never synced.
+- **Type declarations** — `singlepage.d.ts` (types for server and cron
+  handlers: `import type { Handler } from "singlepage"`) and
+  `client/inject.d.ts` (types for `import ... from "/__inject.js"`), plus a
+  `tsconfig.json` when the project has none. TypeScript won't take a
+  `declare module` for a path starting with `/`, so the `tsconfig.json` maps
+  `/__inject.js` to its types with `paths`; an existing `tsconfig.json` is
+  never changed, and `init` prints the entry to add instead. The two `.d.ts`
+  files belong to the CLI and are rewritten by `init` and `regen-docs`.
+  Nothing type-checks during `watch`: the types are for editors and `tsc`.
 - **An agent guide** — a frontend-focused guide for AI coding agents, installed as
   both a Claude skill (`.claude/skills/singlepage/SKILL.md`) and a vendor-neutral
   `AGENTS.md` block at the project root (the block is updated in place, leaving
@@ -63,7 +72,8 @@ subdomains (`<site>.<host>`), so use `http://localhost:3000` rather than
 `http://127.0.0.1:3000` for a local server.
 
 Running `init` again in a project that already has a site doesn't create
-another one or touch `singlepage.json`; it only refreshes the agent guide. A
+another one or touch `singlepage.json`; it only refreshes the agent guide and
+the type declarations. A
 `singlepage.json` written by hand before the first `init` (say, with a `cron`
 map) keeps its keys; `init` adds the endpoint, site and URL.
 
@@ -81,7 +91,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 
 | Command | What it does |
 | --- | --- |
-| `singlepage init [--endpoint URL] [--private]` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`). `--private` creates the site private (`"access": "link"`) and prints its link. In an existing project: refresh the agent guide only. |
+| `singlepage init [--endpoint URL] [--private]` | Create a site (admin token), scaffold `public/ server/ cron/` + a gitignored `.env`, save config + credentials, and install the agent guide (`SKILL.md` + `AGENTS.md`) and the type declarations (`singlepage.d.ts`, `client/inject.d.ts`, and a `tsconfig.json` if there is none). `--private` creates the site private (`"access": "link"`) and prints its link. In an existing project: refresh the agent guide and type declarations only. |
 | `singlepage watch [--live]` | Upload the project to the site's preview (with `--live`: to the live site), print the preview link, then watch `public/ server/ cron/ migrations/ client/` + `singlepage.json` + `.env` and sync changes (deploy key). Browser code in `client/` is bundled into `public/` (see [Browser code](#browser-code-client)). New migrations are run on the preview's database once they are uploaded (see [Migrations](#migrations)). `.env` always goes to the site itself (live and preview share it). Stops before uploading if the server has no previews, since it would put the files live. `server/` and `cron/` entries are bundled first (npm packages, shared code, TypeScript; see below). A failed upload or delete is retried on the next pass (every 2 s at most). A missing `public/`, `server/` or `cron/` is skipped, not treated as deleted: its files stay on the server until the directory exists again. |
 | `singlepage promote [-m MSG] [-y]` | Show the files the preview would change on live, the migrations it would run on live's database, and any change of access; ask; then run those migrations and put the preview's code live as a new release (deploy key). Refused while the preview has migrations that haven't run on it. Records the git commit (and whether the tree is dirty) when run in a git work tree. A promote that makes the site public asks even with `-y`; one that makes it private prints the link. |
 | `singlepage rollback [--to ID] [-y]` | Show the target release and the files that change, warn about live changes no release holds, ask, then restore it as a new release. Default: the release before the current one. Access changes are shown and asked about as for `promote`. |
@@ -99,7 +109,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | `singlepage logs [--live] [-n N] [-f] [--json]` | What server and cron code logged (`console.*`) and the host's messages about the site, oldest first: the preview's, or with `--live` live's (deploy key). `-n` is how many of the newest lines (default 100, at most 1000, all the server keeps); `-f` keeps printing new lines until Ctrl-C; `--json` prints one `{ id, ts, source, level, message }` object per line. |
 | `singlepage eval [CODE] [--file PATH] [--live] [--timeout SECS] [--json]` | Run JavaScript on the server with the site's `ctx` and print the value it `return`s as JSON (deploy key). The code (an argument, a file, or stdin) is the body of an async function with `ctx` in scope; `ctx.user` is `null`. Runs against the preview's data, or with `--live` live's; writes are real. Console lines go to stderr, and the site's logs get one line recording the run. A throw or timeout exits non-zero with the message; `--timeout` is 1–60 s (default 30). |
 | `singlepage rotate-key` | Issue a new deploy key for the site and save it to the credentials file; the old one stops working. Also how a checkout without the credentials file gets a key. |
-| `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config. Run after upgrading the CLI so a project scaffolded by an older binary picks up template changes. |
+| `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config, and rewrite the type declarations (`singlepage.d.ts`, `client/inject.d.ts`; a `tsconfig.json` is created only if there is none). Run after upgrading the CLI so a project scaffolded by an older binary picks up the changes. |
 | `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, cron schedules, and custom domains. Local files stay; the project is unlinked from the site (`site` and `url` are removed from `singlepage.json`, keeping `endpoint`, `cron` and the rest, and the deploy key from the credentials file), so `init` then creates a new site for it. A site that is already gone on the server is unlinked the same way. |
 | `singlepage domain add <domain>` | Attach a custom domain (admin token). Prints the DNS record to create, then waits ~1 min for it to resolve here. `--primary` / `--no-primary` override the default (the first domain becomes primary). |
 | `singlepage domain list` | Show the site's custom domains with status (`pending` / `active`) and the last DNS check. |
@@ -573,6 +583,8 @@ still only serves static files.
   `events`, `util`, …) work. A package importing another one gets an empty
   module; the site's own code importing one fails the build with a reason.
   `process.env.NODE_ENV` is `"production"`.
+- **Types.** `client/inject.d.ts` types the `/__inject.js` import, and the
+  bundler treats an import of the types-only module `singlepage` as empty.
 - **Not done:** minification, source maps (the bundle is readable as it is),
   stylesheet imports (a build error: keep CSS in `public/`), type checking
   and component hot reload (a change reloads the page, like any `public/`

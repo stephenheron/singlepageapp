@@ -24,6 +24,9 @@ never edit the host's storage directly.
   `migrations/0001_create_notes.sql`. Create the directory when you need it.
 - `singlepage.json` — endpoint, site name, site URL, the `cron` schedule map
   and the `routes` map (see "Routes" below). Synced.
+- `singlepage.d.ts`, `client/inject.d.ts`, `tsconfig.json` — TypeScript types
+  for server code and for `/__inject.js` (see "TypeScript types" below).
+  The two `.d.ts` files are generated: don't edit them.
 - `.singlepage.credentials.json` — secrets (admin token + deploy key). Gitignored;
   never commit it and never reference it from site code.
 
@@ -168,6 +171,37 @@ createRoot(document.getElementById("root")!).render(<Counter />);
 - A client-rendered page shows link-preview crawlers and search engines an
   empty shell. For pages that need per-page titles and `og:` tags, render the
   HTML in a server function behind a route (see "Routes" above).
+
+### TypeScript types
+
+The project comes with types for everything the platform provides, so don't
+write your own declarations for them:
+
+```ts
+// client code: types come from client/inject.d.ts (via "paths" in tsconfig.json)
+import { kv, fn, user } from "/__inject.js";
+const count = await kv.get<number>("count");
+const res = await fn.post<{ id: number }>("notes", { body: "hi" });
+```
+
+```ts
+// server/notes.ts
+import type { Handler } from "singlepage";
+const handler: Handler = (req, ctx) => ctx.json(ctx.sql.all("SELECT * FROM notes"));
+export default handler;
+
+// cron/cleanup.ts
+import type { CronHandler } from "singlepage";
+```
+
+`"singlepage"` is types only (`Handler`, `CronHandler`, `Req`, `Ctx`, `Reply`,
+…): import it with `import type`, and don't install a package for it. If the
+project had its own `tsconfig.json` before `singlepage init`, it was left
+alone; types for `/__inject.js` then need
+`"paths": { "/__inject.js": ["./client/inject.d.ts"] }` in its
+`compilerOptions`. `watch` doesn't type-check: run `npx tsc --noEmit` for
+that. `singlepage regen-docs` refreshes the generated types after a CLI
+upgrade.
 
 ## Key/value store — `kv`
 

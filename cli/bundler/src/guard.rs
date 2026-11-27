@@ -26,6 +26,9 @@ const SHIM_GLOBALS: &str = "\0sp-shim:node-globals";
 const POLYFILL_PREFIX: &str = "\0sp-polyfill:";
 const EMPTY_PREFIX: &str = "\0sp-empty:";
 pub(crate) const NODE_GLOBALS_SPECIFIER: &str = "singlepage:node-globals";
+/// The module the CLI's `singlepage.d.ts` declares: types only, so an import
+/// of it that survives type stripping is an empty module.
+const TYPES_SPECIFIER: &str = "singlepage";
 
 /// State shared by the (up to two) builds of one `bundle_entry` call.
 #[derive(Debug, Default)]
@@ -175,6 +178,9 @@ impl Plugin for SandboxGuard {
         _ctx: &PluginContext,
         args: &HookResolveIdArgs<'_>,
     ) -> HookResolveIdReturn {
+        if args.specifier == TYPES_SPECIFIER {
+            return virtual_id(format!("{EMPTY_PREFIX}{TYPES_SPECIFIER}"));
+        }
         if self.target == Target::Browser {
             return self.resolve_for_browser(args);
         }

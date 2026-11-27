@@ -658,6 +658,24 @@ fn regen_docs() {
     );
 }
 
+/// A project's own tsconfig.json is left as it is: the types are still
+/// written, and the output says what to add for `/__inject.js`.
+#[test]
+fn regen_docs_keeps_an_existing_tsconfig() {
+    snap!(
+        cli(&["regen-docs"])
+            .file(
+                "singlepage.json",
+                r#"{"endpoint":"https://api.example.com/","site":"typed"}"#
+            )
+            .file(
+                "tsconfig.json",
+                "{ \"compilerOptions\": { \"jsx\": \"preserve\" } } // mine\n"
+            )
+            .file("client/inject.d.ts", "stale\n")
+    );
+}
+
 /// After `delete` the config names no site; commands that need one say so.
 fn unlinked(args: &[&'static str]) -> Scenario {
     cli(args).admin().env("SINGLEPAGE_DEPLOY_KEY", "k").file(

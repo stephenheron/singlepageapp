@@ -180,6 +180,30 @@ async fn client_entries_are_bundled_for_the_browser() {
     );
 }
 
+#[tokio::test]
+async fn the_types_module_is_empty_when_an_import_of_it_survives() {
+    let p = client_project();
+    // `import type` is erased; a plain import of a type may not be.
+    p.write(
+        "server/typed.ts",
+        r#"import type { Handler } from "singlepage";
+           import { Ctx } from "singlepage";
+           import "singlepage";
+           const handler: Handler = (req, ctx: Ctx) => ctx.json({ ok: req.method });
+           export default handler;"#,
+    );
+    let b = bundle_entry("server/typed.ts", &p.root).unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(
+        run("server/typed.ts", &b.code, json!({ "method": "GET" })).await,
+        json!({ "ok": "GET" })
+    );
+    p.write(
+        "client/typed.ts",
+        r#"import "singlepage"; export default () => 1;"#,
+    );
+    bundle_entry("client/typed.ts", &p.root).unwrap_or_else(|e| panic!("{e}"));
+}
+
 #[test]
 fn client_code_leaves_url_imports_to_the_browser() {
     let p = client_project();

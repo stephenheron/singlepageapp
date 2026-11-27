@@ -192,7 +192,11 @@ pub enum Command {
     },
     /// Issue a new deploy key for the site; the old one stops working.
     RotateKey,
-    /// Re-render the agent guide (SKILL.md and the AGENTS.md block).
+    /// Re-render the agent guide and the type declarations.
+    ///
+    /// Rewrites SKILL.md, the AGENTS.md block, singlepage.d.ts and
+    /// client/inject.d.ts from this binary; creates tsconfig.json only if
+    /// the project has none.
     RegenDocs,
     /// Permanently delete this project's site on the server.
     ///
