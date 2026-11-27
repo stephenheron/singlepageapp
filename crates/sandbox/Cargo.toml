@@ -32,13 +32,32 @@ p256 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa
 p384 = { version = "0.14.0", default-features = false, features = ["std", "ecdsa", "pkcs8", "pem"] }
 x509-cert = { version = "0.3.1", default-features = false, features = ["std", "pem"] }
 uuid = { version = "1.29.3", features = ["v4"] }
+# Grapheme, word and sentence boundaries (UAX #29) for Intl.Segmenter (src/segment.rs).
+unicode-segmentation = "1.13.3"
+# The WebAssembly JS API (src/wasm/): an interpreter, with fuel metering and
+# store limits. `auto-dispatch` is required: without it wasmi always
+# dispatches by tail calls, which only an optimizing build turns into jumps
+# (a debug build overflows the stack on a long loop). No `wat` (tests use the
+# `wat` crate directly), no SIMD or memory64.
+# Pinned exactly: src/wasm/ relies on wasmi internals that its API doesn't
+# promise (`Memory::new_static` keeps only a raw pointer and never moves or
+# frees the buffer, which shared_memory.rs's safety rests on; handles' `Debug`
+# text identifies an entity; imports are listed by kind). Re-check those in
+# wasmi's source before changing the version.
+wasmi = { version = "=2.0.3", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+# Anonymous mappings for wasm linear memory (src/wasm/shared_memory.rs): zero
+# pages on demand and returned to the OS when unmapped, whatever the allocator.
+memmap2 = "0.9"
+# The version wasmi uses: reads module sections for the JS API (src/wasm/rewrite.rs).
+wasmparser = { version = "0.228.0", default-features = false, features = ["std"] }
 
 [dev-dependencies]
 tempfile = "3.27.0"
+wat = "1.263.0"
 tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "net", "io-util", "time"] }
 
 [lints.rust]
-unsafe_code = "forbid"
+unsafe_code = "deny"
 
 [lints.clippy]
 unwrap_used = "warn"

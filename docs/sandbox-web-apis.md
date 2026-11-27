@@ -21,6 +21,8 @@ runtime. Rarely used APIs are compiled the first time site code touches them.
 | `fetch`, `Headers`, `Request`, `Response` | `fetch.lazy.js`; `fetch.js` holds the lazy globals and the driver's `__reply` helper | first touch |
 | `structuredClone` | `structured-clone.lazy.js` | first call |
 | `crypto.subtle`, `CryptoKey` | `subtle.lazy.js` (unchanged) | first touch |
+| `WebAssembly` | `wasm.lazy.js` over the `__host_wasm_*` calls (`src/engine/quickjs/wasm.rs`, `src/wasm/`: the `wasmi` interpreter) | first touch |
+| `Intl.Segmenter` | `intl.lazy.js` over `__host_segment` (`src/segment.rs`: the `unicode-segmentation` crate's UAX #29 rules) | first touch of `Intl` |
 
 A lazy global is an accessor until it is first read or assigned, and then a
 plain global. The driver (`src/js.rs`) reads a returned `Response` or
@@ -82,10 +84,124 @@ Each API follows its standard. These are the changes site code can see:
   - supports `transfer` of `ArrayBuffer`s;
   - clones an error's own `cause`;
   - clones a typed-array subclass such as `Buffer` as its base type.
+- **WebAssembly** is the WebAssembly JavaScript Interface on the `wasmi`
+  interpreter (below).
+- **Intl** has only `Intl.Segmenter` (QuickJS has no `Intl`), added because
+  satori needs it to wrap text.
+  - `grapheme`, `word` and `sentence` follow the default Unicode rules
+    (UAX #29), the same for every locale. A locale is checked, canonicalised
+    and reported by `resolvedOptions()`, and changes nothing else.
+  - There is no dictionary, so unspaced scripts differ from a browser's ICU:
+    a run of Han characters comes back one character per word, and Thai as
+    one word per run.
+  - `isWordLike` is true for a segment with a letter or a digit.
+  - Nothing else is on `Intl`: `new Intl.DateTimeFormat()` and the like are a
+    `TypeError`. Code that only checks `typeof Intl` before using them now
+    reaches that error, where before it took its no-`Intl` path.
 - **Not supported**, as before: streams (`body` is `null`), `Blob`, and
   `FormData` bodies.
 - **Aborting a fetch** settles its promise at once. The host request still
   runs to completion, and its result is dropped.
+
+## WebAssembly
+
+`WebAssembly` runs modules on [wasmi](https://github.com/wasmi-labs/wasmi), an
+interpreter, so a context still never generates machine code. It covers
+`validate`, `compile`, `instantiate` (bytes or a module), `Module` (with
+`imports`, `exports`, `customSections`), `Instance`, `Memory`, `Table`,
+`Global`, `CompileError`, `LinkError` and `RuntimeError`.
+`compileStreaming` and `instantiateStreaming` take a `Response` (or a promise
+of one) with an `application/wasm` body, as in a browser. wasm-bindgen and
+emscripten output work unchanged: `@resvg/resvg-wasm` and satori's yoga and
+harfbuzz builds are checked end to end (measurements below).
+
+What site code can see:
+
+- **Values**: i64 is a BigInt both ways (a Number is a `TypeError`), f32 rounds,
+  funcref is `null` or an exported function, externref is any JS value. v128
+  can't cross to JS (`TypeError`), as in browsers.
+- **Imports** can be any JS function, and calls nest: wasm can call JS that
+  calls wasm, up to 16 imports deep (then a `RangeError`). An exception thrown
+  by an import propagates out of the wasm call as the same value. A trap is a
+  `WebAssembly.RuntimeError` with wasmi's reason (`unreachable`, `integer
+  divide by zero`, out-of-bounds access, stack overflow).
+- **Memory**: `memory.buffer` is an `ArrayBuffer` over the wasm memory's own
+  bytes, so writes either side are seen by the other. Growing detaches the old
+  buffer (length 0) and the next `buffer` read is a new one over the same
+  bytes. A memory's buffer can't be transferred (`transfer()`,
+  `transferToFixedLength()` and `transferToImmutable()` throw a `TypeError`).
+- **Not supported**: shared memories and threads, memory64, SIMD
+  (`v128` is rejected at compile time), exception handling, GC types, and the
+  JS String Builtins and ESM integration proposals. Bulk memory, reference
+  types, multi-value, tail calls, sign extension, saturating float-to-int, the
+  extended constant expressions and multi-memory are on.
+- **Each instance is in its own store.** A Memory, Table or Global made in JS
+  joins the store of the first instance that imports it, so one module's
+  imports must come from one store (`LinkError` otherwise: create them before
+  anything that uses one of them). A function of one instance used by another
+  (an import, or set into its table) is called through JS.
+
+### Limits
+
+- **Time**: wasm runs with fuel (about one unit per instruction). Every 2^20
+  units (roughly a millisecond of wasm, estimated, not measured) it stops, the host checks the call's deadline, and resumes. Past the
+  deadline the call ends as a timeout exactly like a JS loop: the context is
+  retired, nothing in it can catch it. Translating a function on its first
+  call isn't metered (it is bounded by the function's size).
+- **Memory**: all linear memories and tables in a context share one budget,
+  `SandboxConfig::wasm_memory_limit` (128 MiB by default, at most 1 GiB),
+  counted at their current size, separate from the 64 MB JS heap. `memory.grow`
+  past it returns -1 in wasm and throws a `RangeError` from
+  `WebAssembly.Memory.prototype.grow`; creating one past it is a `RangeError`.
+  It is given back when the garbage collector frees the instance. QuickJS
+  doesn't see wasm memory as pressure on its heap, so the binding runs a
+  collection itself around wasm operations once the budget's use (or the
+  number of memories) has doubled since the last one, from 16 MiB (or 8
+  memories) up. Garbage is so bounded by what is live, not by the whole
+  budget: a handler that makes a new instance on every call (hash-wasm does)
+  holds about one call's memory. A `RangeError` also runs a collection first
+  and tries again. Growth from inside running wasm can't collect, so
+  `memory.grow` there returns -1 if what is live plus that bounded garbage
+  doesn't leave room. A context also has at
+  most 32 memories, 1000 instances per store, and compiled modules count their
+  size against the same budget.
+- Each memory is an anonymous mapping (`memmap2`) of its maximum size (at
+  most the budget), so it never moves. It is mapped from the OS, not taken
+  from the allocator: pages become resident as they are written (a memory's
+  current size always is, wasmi zero-fills it) and all go back when the
+  memory is freed, whatever allocator the server runs on. An earlier version
+  allocated them zeroed from the system allocator; on macOS the allocator
+  kept freed blocks and zero-filled whole reservations on reuse, and one
+  context running argon2 reached 1.2 GB resident.
+
+### How it is built
+
+`src/wasm/mod.rs` is engine-agnostic (stores, budget, fuel loop, calls) and
+`src/engine/quickjs/wasm.rs` is the binding behind the engine seam. Every
+argument is checked on the Rust side again, after the runtime's own checks.
+
+- **JS never runs inside wasmi.** An imported JS function is a wasmi host
+  function that returns a "call JS" error; the call is resumable, so the host
+  returns to the runtime with the arguments, the runtime calls the JS function
+  and resumes the wasm call with its results. No store borrow is held while JS
+  runs, which is what makes re-entrancy safe. At most 16 wasm calls can be
+  suspended at once.
+- **Start functions** run the same way: the module is rewritten
+  (`src/wasm/rewrite.rs`) so that its start function is a hidden export the
+  runtime calls after linking, with fuel and imports. Likewise each memory the
+  module defines becomes a hidden import the host creates, so every memory has
+  the fixed backing `shared_memory.rs` needs.
+- **The `ArrayBuffer` over linear memory** is the one place engine values
+  cross the host boundary (`docs/host-calls.md`), and `src/wasm/shared_memory.rs`
+  is the crate's only `unsafe` code (`unsafe_code = "deny"`, allowed in that
+  module only). Its module docs carry the safety argument: one allocation per
+  memory that never moves, freed after the last of the store and every buffer,
+  views checked against it, no Rust reference to the bytes while JS runs, one
+  thread.
+- **Freeing**: wasmi frees nothing in a store until the store is dropped, so
+  each instance gets its own store, owned by an opaque token on its JS objects.
+  When the garbage collector frees them, the store, its memories and its
+  budget go too.
 
 ## web-platform-tests
 
@@ -189,6 +305,24 @@ contexts (`tests/bench.rs`). Before is `23101a6`.
 | `structuredClone`, lazy | `0167ccc` | 46 KB | 1.56 ms | 481 KB |
 | Fetch classes, lazy | `801790a` | 53 KB | 1.27 ms | 439 KB |
 | Minified lazy sources | `178e7e4` | 38 KB | 1.19 ms | 422 KB |
+| `WebAssembly`, lazy (uncommitted) | | 53 KB | 1.66 ms | 457 KB |
+
+The last row was measured later on a busier machine: the same binary with the
+previous runtime measured 1.46 ms and 446 KB then, so `WebAssembly` costs
+about 0.2 ms and 11 KB per context, nearly all of it the 14 KB of embedded API
+source. Serving that source from the host on first touch instead would win
+most of it back.
+
+**WebAssembly** (release, Apple silicon, one pooled context, `tests/wasm.rs`
+`e2e_bundle`): `@resvg/resvg-wasm` 2.6.2 (a 2.4 MB module, wasm-bindgen)
+renders a 1200×630 SVG with a gradient to PNG in 186 ms warm (Node 26 with
+its JIT: 40 ms); the first call adds ~140 ms to translate the functions it
+uses. satori 0.63 (emscripten yoga and harfbuzz) lays out a text card in
+~8 ms on the first call and 1 ms after, and resvg renders its SVG in 314 ms
+(Node: 21 ms and 31 ms). The PNGs are byte-identical to Node's. Process RSS
+went from 11 MB to 44 MB over the first resvg call (the module's code, its
+translated functions and 8 MiB of linear memory) and 78 MB for satori and
+resvg together.
 
 A context that compiles fetch on its first call builds in ~1.7 ms. One that
 touches `crypto.subtle` builds in ~1.4 ms.

@@ -638,3 +638,32 @@ fn pathdiff(to: &std::path::Path, from: &std::path::Path) -> Option<std::path::P
     }
     Some(out)
 }
+
+#[tokio::test]
+async fn an_imported_wasm_file_is_inlined_as_its_bytes() {
+    let p = project();
+    // (module (func (export "add") (param i32 i32) (result i32)
+    //   local.get 0 local.get 1 i32.add))
+    let add: &[u8] = &[
+        0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00, 0x01, 0x07, 0x01, 0x60, 0x02, 0x7f, 0x7f,
+        0x01, 0x7f, 0x03, 0x02, 0x01, 0x00, 0x07, 0x07, 0x01, 0x03, 0x61, 0x64, 0x64, 0x00, 0x00,
+        0x0a, 0x09, 0x01, 0x07, 0x00, 0x20, 0x00, 0x20, 0x01, 0x6a, 0x0b,
+    ];
+    let wasm = p.root.join("node_modules/wasmpkg/add.wasm");
+    std::fs::create_dir_all(wasm.parent().unwrap()).unwrap();
+    std::fs::write(&wasm, add).unwrap();
+    p.write(
+        "node_modules/wasmpkg/package.json",
+        r#"{"name":"wasmpkg","exports":{"./add.wasm":"./add.wasm"}}"#,
+    );
+    p.write(
+        "server/wasm.js",
+        r#"import bytes from "wasmpkg/add.wasm";
+           export default async () => {
+             const { instance } = await WebAssembly.instantiate(bytes);
+             return [bytes instanceof Uint8Array, bytes.length, instance.exports.add(2, 3)];
+           };"#,
+    );
+    let b = ok("server/wasm.js");
+    assert_eq!(run("server/wasm.js", &b.code, json!({})).await, json!([true, 41, 5]));
+}

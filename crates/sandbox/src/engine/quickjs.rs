@@ -42,7 +42,9 @@ use super::{
 use crate::crypto::{self, Hash};
 use crate::host::{SqlOutcome, SqlParams, SqlStatement, SqlValue};
 use crate::keys::{self, Curve, KeyKind, Scheme, SigFormat};
-use crate::{Reply, text, web_url};
+use crate::{Reply, segment, text, web_url};
+
+mod wasm;
 
 pub(crate) struct QuickJs;
 
@@ -176,6 +178,10 @@ impl Engine for QuickJs {
         rt.set_max_stack_size(limits.stack);
         let int = interrupt.clone();
         rt.set_interrupt_handler(Some(Box::new(move || int.should_interrupt())));
+        let wasm_limits = crate::wasm::Limits {
+            memory: limits.wasm_memory,
+            fuel_slice: crate::wasm::FUEL_SLICE,
+        };
         rt.set_loader(HostResolver(host.clone()), HostLoader(host.clone()));
         let context = Context::custom::<Intrinsics>(&rt).map_err(|e| e.to_string())?;
         let out = context.with(|ctx| {
@@ -185,6 +191,7 @@ impl Engine for QuickJs {
                 ops: Rc::new(RefCell::new(HashMap::new())),
                 call: None,
                 bytes: None,
+                wasm: Rc::new(wasm::WasmJs::new(wasm_limits, interrupt)),
             };
             let out = f(&mut session);
             session.teardown();
@@ -206,6 +213,8 @@ struct QjsSession<'js> {
     call: Option<Promise<'js>>,
     /// Set by `install`.
     bytes: Option<Bytes<'js>>,
+    /// WebAssembly (`wasm.rs`).
+    wasm: Rc<wasm::WasmJs<'js>>,
 }
 
 impl<'js> QjsSession<'js> {
@@ -218,6 +227,10 @@ impl<'js> QjsSession<'js> {
         if let Some(b) = self.bytes.take() {
             b.clear();
         }
+        // The memory buffers it holds, the error classes and suspended calls.
+        // (Groups and modules are owned by JS tokens and go with the runtime;
+        // their memories' bytes outlive every buffer over them either way.)
+        self.wasm.clear();
         // Free unreachable cycles (e.g. host functions that captured the map)
         // while the context is still fully alive.
         self.ctx.run_gc();
@@ -367,7 +380,9 @@ impl<'js> QjsSession<'js> {
             },
         )?;
         install_text_natives(&g, &bytes)?;
-        install_url_natives(&g)
+        install_url_natives(&g)?;
+        install_segment_native(&g)?;
+        wasm::install(&self.ctx, &g, &self.wasm, &bytes)
     }
 
     fn eval_script(&self, source: &str, filename: &str) -> rquickjs::Result<Value<'js>> {
@@ -695,6 +710,43 @@ fn install_url_natives<'js>(g: &Object<'js>) -> rquickjs::Result<()> {
                 pair.set(0, k.as_str())?;
                 pair.set(1, v.as_str())?;
                 out.set(i, pair)?;
+            }
+            Ok(out.into_value())
+        },
+    )
+}
+
+/// Text segmentation behind the runtime's `Intl.Segmenter` (see segment.rs).
+/// Internal like the URL natives; the text must be well formed.
+///
+/// - `__host_segment(text, granularity)` -> `[ends, wordLike | null]`: the
+///   UTF-16 index where each segment ends and, for "word", whether each is a
+///   word. `granularity` is "grapheme", "word" or "sentence".
+fn install_segment_native<'js>(g: &Object<'js>) -> rquickjs::Result<()> {
+    set_fn(
+        g,
+        "__host_segment",
+        |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let text = arg_str(&ctx, &args, 0, "text")?;
+            let granularity = segment::Granularity::parse(&arg_str(&ctx, &args, 1, "granularity")?)
+                .ok_or_else(|| throw_type(&ctx, "granularity must be grapheme, word or sentence"))?;
+            let segments = segment::segment(&text, granularity)
+                .ok_or_else(|| throw_error(&ctx, "text too long to segment"))?;
+            let ends = Array::new(ctx.clone())?;
+            for (i, end) in segments.ends.iter().enumerate() {
+                ends.set(i, f64::from(*end))?;
+            }
+            let out = Array::new(ctx.clone())?;
+            out.set(0, ends)?;
+            match segments.word_like {
+                Some(flags) => {
+                    let word_like = Array::new(ctx.clone())?;
+                    for (i, flag) in flags.iter().enumerate() {
+                        word_like.set(i, *flag)?;
+                    }
+                    out.set(1, word_like)?;
+                }
+                None => out.set(1, Value::new_null(ctx.clone()))?,
             }
             Ok(out.into_value())
         },

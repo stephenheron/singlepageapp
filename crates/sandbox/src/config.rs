@@ -46,6 +46,17 @@ impl DnsResolver for SystemDns {
 pub struct SandboxConfig {
     /// QuickJS heap limit per context (64 MB).
     pub memory_limit: usize,
+    /// WebAssembly memory per context (128 MiB): linear memory (its current
+    /// size, summed over every memory), table elements (8 bytes each) and
+    /// module code (each module's size once, plus once per store it is
+    /// instantiated in). It lives outside the QuickJS heap, so this is on top
+    /// of `memory_limit`. A memory maps address space up to its maximum
+    /// (at most this) but only its current size is resident, which this
+    /// bounds; a dropped instance's memory is unmapped when it is collected,
+    /// which the binding sees to as use grows. Growing past it fails cleanly (`memory.grow`
+    /// returns -1; constructors and instantiation throw a `RangeError`).
+    /// At most 1 GiB.
+    pub wasm_memory_limit: usize,
     /// QuickJS stack limit per context. quickjs-ng (release build) uses ~1 KB
     /// of C stack per JS call, so the 4 MB default allows ~4000 nested calls.
     /// Debug builds compile QuickJS at -O0 and get ~1/9 of that depth.
@@ -85,6 +96,7 @@ impl Default for SandboxConfig {
     fn default() -> Self {
         Self {
             memory_limit: 64 * 1024 * 1024,
+            wasm_memory_limit: 128 * 1024 * 1024,
             max_stack: 4 * 1024 * 1024,
             worker_stack: 8 * 1024 * 1024,
             max_contexts_per_handler: 8,

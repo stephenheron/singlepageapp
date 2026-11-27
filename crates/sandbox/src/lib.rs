@@ -23,8 +23,10 @@ mod js;
 mod keys;
 mod paths;
 mod pool;
+mod segment;
 pub mod ssrf;
 mod text;
+mod wasm;
 mod web_url;
 mod worker;
 

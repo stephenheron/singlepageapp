@@ -286,7 +286,11 @@ means server code can:
   `node_modules` (`bun add` / `npm install` as usual), resolved with browser
   conditions so packages pick their portable builds;
 - import shared code from anywhere in the project (`../shared/format.ts`);
-- be written in TypeScript.
+- be written in TypeScript;
+- import a `.wasm` file (`import wasm from "pkg/file.wasm"`): it is inlined
+  into the bundle and the import is its bytes, a `Uint8Array`, ready for
+  `WebAssembly.instantiate(wasm, imports)` or a wasm-bindgen package's
+  `initWasm(wasm)` (base64 in the bundle, so a 2.4 MB module adds 3.3 MB).
 
 Pure-JS Node built-ins with browser polyfills (`buffer`, `path`, `events`, `util`,
 `url`, …) work, and the global `Buffer` is provided when the code uses it.
@@ -321,16 +325,20 @@ written for the runtime (no npm polyfills); design and measurements are in
   parser (`url.js`, `src/web_url.rs`).
 - `Event`, `CustomEvent`, `EventTarget`, `AbortController` and `AbortSignal` are written in
   the runtime (`events.js`, `abort.js`).
-- `fetch`, `Headers`, `Request`, `Response`, `structuredClone` and
-  `crypto.subtle` are compiled the first time site code touches them
-  (`*.lazy.js`), so a context that never uses them doesn't pay for them.
+- `fetch`, `Headers`, `Request`, `Response`, `structuredClone`,
+  `crypto.subtle`, `WebAssembly` and `Intl` are compiled the first time site code
+  touches them (`*.lazy.js`), so a context that never uses them doesn't pay
+  for them.
+- `WebAssembly` runs modules on the `wasmi` interpreter (`src/wasm/`).
+- `Intl.Segmenter` uses the `unicode-segmentation` crate (`src/segment.rs`).
 - Timers, randomness, hashing, signatures, the network, UTF-8 and base64 are
   host calls (`docs/host-calls.md`). Hashing is host-backed because pure-JS
   hashing in QuickJS is ~250× slower than native (SHA-256 of 1 MB: ~500 ms vs
   2 ms; PBKDF2 at 100k iterations: ~10 s).
 
-The runtime is ~38 KB (minified). A new context builds in ~1.2 ms and idles at
-~420 KB; warm calls reuse pooled contexts.
+The runtime is ~56 KB (minified; 14 KB of it is the WebAssembly API's source,
+compiled only when used). A new context builds in ~1.7 ms and idles at
+~460 KB; warm calls reuse pooled contexts.
 
 Available, following the web standards:
 
@@ -353,6 +361,21 @@ Available, following the web standards:
   `AbortController`/`AbortSignal` (incl. `abort()`, `timeout()` and `any()`),
   `EventTarget`, `Event`, `CustomEvent`, `DOMException`, `structuredClone` (with
   `transfer`), `performance.now`, `FormData` (string fields only).
+- `Intl.Segmenter` (`grapheme`, `word`, `sentence`; the default Unicode
+  rules for every locale, no dictionary for Chinese, Japanese or Thai words).
+  Nothing else on `Intl`.
+- `WebAssembly`: `validate`, `compile`, `instantiate`, `compileStreaming` and
+  `instantiateStreaming` (from a `Response`), `Module` (`imports`, `exports`,
+  `customSections`), `Instance`, `Memory`, `Table`, `Global` and the three
+  error classes. Imported JS functions can call back into wasm; i64 is a
+  BigInt; traps are `RuntimeError`s. `memory.buffer` shares the wasm memory's
+  bytes and is detached when it grows. wasm-bindgen and emscripten output work
+  as is: `@resvg/resvg-wasm` renders a 1200×630 SVG to PNG in ~190 ms (Node:
+  ~40 ms). Wasm counts against the call's deadline like JS (an infinite wasm
+  loop is a timeout), and all memories and tables in a context share a
+  128 MiB budget, separate from the JS heap (`SandboxConfig::wasm_memory_limit`):
+  past it `memory.grow` returns -1. No threads, SIMD or memory64
+  (`docs/sandbox-web-apis.md`).
 
 Not provided: streams (`Response.body` is `null`), `Blob`/`File`, `FormData` as a
 request body, and the rest of `crypto.subtle` (ciphers, key derivation,

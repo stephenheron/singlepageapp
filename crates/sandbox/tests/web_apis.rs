@@ -751,3 +751,63 @@ async fn custom_events_carry_detail_and_errors_clone_their_cause() {
         })
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn intl_segmenter_splits_graphemes_words_and_sentences() {
+    let env = Env::new();
+    let v = run(
+        &env,
+        r#"
+    const list = (granularity, text) => [...new Intl.Segmenter("en", { granularity }).segment(text)];
+    const family = "\u{1F468}‍\u{1F469}‍\u{1F467}";
+    const words = list("word", "Hi, there 42!");
+    const segments = new Intl.Segmenter(undefined, { granularity: "word" }).segment("Hi, there");
+    const lone = list("grapheme", "a\uD83Db");
+    const thrown = (f) => { try { f(); return "no error"; } catch (e) { return e.constructor.name; } };
+    return {
+      globals: [typeof __host_segment, Object.keys(globalThis).includes("Intl"), String(Intl), String(new Intl.Segmenter())],
+      graphemes: list("grapheme", "é" + family + "a").map((s) => [s.segment.length, s.index, "isWordLike" in s]),
+      words: words.map((s) => [s.segment, s.index, s.isWordLike]),
+      input: words[0].input,
+      sentences: list("sentence", "One. Two? Three").map((s) => s.segment),
+      empty: list("word", "").length,
+      containing: [segments.containing(0).segment, segments.containing(5).segment, segments.containing(5).index, segments.containing(8.9).segment, segments.containing().segment, segments.containing(9), segments.containing(-1)].map((x) => (x === undefined ? null : x)),
+      lone: lone.map((s) => s.segment.length),
+      loneKept: lone[1].segment === "\uD83D",
+      iterator: [Object.prototype.toString.call(segments[Symbol.iterator]()), typeof segments[Symbol.iterator]().map],
+      resolved: [new Intl.Segmenter().resolvedOptions(), new Intl.Segmenter(["en-gb", "fr"], { granularity: "sentence" }).resolvedOptions(), new Intl.Segmenter("zh-hant-tw").resolvedOptions().locale],
+      supported: Intl.Segmenter.supportedLocalesOf(["EN-us", "en-US", "de"]),
+      errors: [
+        thrown(() => Intl.Segmenter()),
+        thrown(() => new Intl.Segmenter("en", { granularity: "line" })),
+        thrown(() => new Intl.Segmenter("not a locale")),
+        thrown(() => new Intl.Segmenter(null)),
+        thrown(() => new Intl.Segmenter("en", null)),
+        thrown(() => Intl.Segmenter.prototype.segment.call({}, "x")),
+      ],
+    };"#,
+    )
+    .await;
+    assert_eq!(
+        v,
+        json!({
+            "globals": ["undefined", false, "[object Intl]", "[object Intl.Segmenter]"],
+            "graphemes": [[2, 0, false], [8, 2, false], [1, 10, false]],
+            "words": [["Hi", 0, true], [",", 2, false], [" ", 3, false], ["there", 4, true], [" ", 9, false], ["42", 10, true], ["!", 12, false]],
+            "input": "Hi, there 42!",
+            "sentences": ["One. ", "Two? ", "Three"],
+            "empty": 0,
+            "containing": ["Hi", "there", 4, "there", "Hi", null, null],
+            "lone": [1, 1, 1],
+            "loneKept": true,
+            "iterator": ["[object Segmenter String Iterator]", "function"],
+            "resolved": [
+                { "locale": "en", "granularity": "grapheme" },
+                { "locale": "en-GB", "granularity": "sentence" },
+                "zh-Hant-TW",
+            ],
+            "supported": ["en-US", "de"],
+            "errors": ["TypeError", "RangeError", "RangeError", "TypeError", "TypeError", "TypeError"],
+        })
+    );
+}

@@ -14,11 +14,23 @@ and small records of these. No engine value crosses the boundary, so any
 call can be written as bytes in and bytes out. That keeps the calls portable
 to an engine behind a stronger boundary, such as QuickJS under wasmtime.
 
+**The one exception is WebAssembly** (the `__host_wasm_*` calls, below). The
+JS API requires `WebAssembly.Memory.prototype.buffer` to be an `ArrayBuffer`
+over the wasm memory's own bytes, which glue code keeps views of between
+calls; copying in and out would break it. So `__host_wasm_memory_buffer`
+returns an `ArrayBuffer` whose backing store is the linear memory, and the
+calls that create a module or a store return an opaque token (an empty
+`ArrayBuffer` that owns the Rust object, freed with it by the garbage
+collector). Both are made in `src/wasm/shared_memory.rs`, the crate's only
+`unsafe` code, whose module docs give the safety argument. Under a stronger
+boundary the wasm memory would have to live inside the engine's own address
+space (for QuickJS under wasmtime, wasmi would run in the same guest).
+
 - **Bytes** are `Uint8Array`s in both directions.
   - Into the host: the engine reads them through the intrinsic
     `Uint8Array.prototype.toBase64`, captured before site code runs. rquickjs
-    can only read typed-array memory with `unsafe`, and the crate forbids
-    `unsafe`.
+    can only read typed-array memory with `unsafe`, and the crate denies
+    `unsafe` outside `src/wasm/shared_memory.rs`.
   - Out of the host: bytes are copied into a new `Uint8Array` on the engine
     heap, so they count toward the 64 MB heap limit.
   - Anything else where bytes are expected is a `TypeError`, and so is a
@@ -75,6 +87,26 @@ them from the global object, so site code never sees them.
 
 All three URL helpers use the `url` crate (`src/web_url.rs`). See
 `docs/sandbox-web-apis.md`.
+
+- `__host_segment(text, granularity)` backs `Intl.Segmenter`
+  (`src/segment.rs`, the `unicode-segmentation` crate). `granularity` is
+  `"grapheme"`, `"word"` or `"sentence"`. It returns `[ends, wordLike]`: the
+  UTF-16 index where each segment ends and, for `"word"`, one boolean per
+  segment (`null` otherwise).
+
+- `__host_wasm_*` back `WebAssembly` (`src/engine/quickjs/wasm.rs` lists
+  them). The runtime captures them in `wasm.js` and compiles the API
+  (`wasm.lazy.js`) on first touch. Modules, stores ("groups") and their
+  functions, memories, tables and globals are numbers (ids and handles) that
+  the host checks against the context's own tables; values cross as
+  one-letter type codes and raw values (`i` i32, `I` i64 as a BigInt, `f`
+  f32, `d` f64, `r` funcref handle or `null`, `e` externref index or `null`).
+  A call into wasm returns `[results]`, or `[call, func, args]` when wasm
+  calls an imported JS function: the runtime runs it and passes its results to
+  `__host_wasm_resume(call, results)`, or `__host_wasm_abort(call)` if it threw.
+  Errors are `WebAssembly.CompileError`, `LinkError`, `RuntimeError`,
+  `RangeError` (the memory budget) and `TypeError`; running out of time is the
+  same uncatchable interrupt as a JS loop. See `docs/sandbox-web-apis.md`.
 
 `hash` is one of `SHA-1`, `SHA-256`, `SHA-384` or `SHA-512`, spelled exactly
 like that. Callers normalise case and Node's names, such as `sha256`.

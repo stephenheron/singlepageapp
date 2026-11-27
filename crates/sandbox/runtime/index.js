@@ -22,3 +22,5 @@ import "./events.js"; // Event / EventTarget
 import "./abort.js"; // AbortController / AbortSignal
 import "./formdata.js";
 import "./fetch.js"; // Headers / Request / Response + fetch -> host
+import "./wasm.js"; // WebAssembly (lazy) -> host's wasmi
+import "./intl.js"; // Intl.Segmenter (lazy) -> host's UAX #29 segmentation

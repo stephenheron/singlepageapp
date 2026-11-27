@@ -69,6 +69,8 @@ pub(crate) trait HostCalls {
 pub(crate) struct Limits {
     pub memory: usize,
     pub stack: usize,
+    /// WebAssembly memory, tables and code ([`crate::wasm::Limits::memory`]).
+    pub wasm_memory: usize,
 }
 
 /// The wall-clock limit the engine's interrupt handler enforces, shared with

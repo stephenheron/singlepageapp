@@ -151,6 +151,7 @@ fn run(spec: WorkerSpec, first: Job, tx: Sender<Msg>, rx: Receiver<Msg>) {
     let limits = Limits {
         memory: spec.cfg.memory_limit,
         stack: spec.cfg.max_stack,
+        wasm_memory: spec.cfg.wasm_memory_limit.min(1 << 30),
     };
     let host_calls: Rc<dyn HostCalls> = host.clone();
     // A panic must not escape the thread with the pool slot still held (the

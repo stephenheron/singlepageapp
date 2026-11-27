@@ -34,7 +34,7 @@ use std::{
 use rolldown::{
     BundlerOptions, CodeSplittingMode, CommentsOptions, InputItem, OutputFormat, Platform, TsConfig,
 };
-use rolldown_common::BundlerTransformOptions;
+use rolldown_common::{BundlerTransformOptions, ModuleType};
 use rolldown_plugin::Plugin;
 
 use crate::guard::{SandboxGuard, Shared, Target};
@@ -216,8 +216,15 @@ fn tsconfig_transform(project: &Path, entry: &Path) -> Option<BundlerTransformOp
     None
 }
 
-fn site_options(project: &Path, entry: &Path) -> BundlerOptions {
+fn site_options(project: &Path, entry: &Path, target: Target) -> BundlerOptions {
+    // Server code has no files to fetch a `.wasm` from, so an imported one is
+    // inlined as its bytes (a `Uint8Array`, the default export) for
+    // `WebAssembly.instantiate` / `new WebAssembly.Module`. Browser code
+    // keeps Rolldown's default.
+    let module_types = matches!(target, Target::Sandbox)
+        .then(|| [(".wasm".to_string(), ModuleType::Binary)].into_iter().collect());
     BundlerOptions {
+        module_types,
         transform: tsconfig_transform(project, entry),
         input: Some(vec![InputItem {
             name: None,
@@ -264,7 +271,7 @@ async fn build_site(
         inputs: inputs.clone(),
     };
     let code = build::build(
-        site_options(project, &entry),
+        site_options(project, &entry, target),
         vec![Plugin::new_shared(guard)],
         project,
     )
