@@ -323,6 +323,36 @@ An invalid expression doesn't stop the other jobs: it's written to the site's
 logs and that job is skipped. A run that is still going when the next tick
 comes makes that tick skip.
 
+## Stats — `singlepage stats`
+
+The host counts, for the **live** site, how often each HTML page is loaded and
+how each server function is doing. `singlepage stats` prints the last 30 days:
+
+```
+Pages                loads
+  index.html         8,412
+
+Functions                 calls  errors       avg
+  server/checkout.js      1,102  14 (1.3%)  140 ms
+```
+
+- Use it to answer "is anyone using this?" and, after a change goes live, to
+  check that a function isn't failing or slow. An **error** is a call answered
+  with a 5xx: a throw, a timeout, an invalid return value, or a 5xx the
+  handler returned itself. The error messages are in the site's logs.
+- `--days N` (1–90) changes the window. `--hourly` prints one line per hour
+  for the last 24 hours (or the last `--days N`), in the local time zone.
+  `--json` prints the rows
+  (`day` or `hour`, `kind`, `name`, `calls`, `errors`, `total_ms`) for you to
+  read or sum.
+- Page loads are **pages served, bots and crawlers included**, not visitors:
+  nothing about the visitor is recorded, so there are no unique-visitor
+  numbers. Don't present them as people.
+- Only pages and functions that exist are counted. Other files (CSS, images),
+  404s, rate-limited requests and the preview's traffic are not, so testing in
+  the preview never shows up here.
+- Counts appear within about 10 seconds and are kept for 90 days.
+
 ## Common patterns
 
 - **Page needs server-computed or secret data:** a server function reads a
