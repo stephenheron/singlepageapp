@@ -19,6 +19,12 @@
 //! - A malformed `%` escape in a path segment is a 400.
 //!
 //! Errors are `{"error":"<message>"}` ([`http::error`]).
+//!
+//! Versioning: clients send `Singlepage-Api: <n>` ([`API_VERSION_HEADER`]) and
+//! every API response carries the server's [`API_VERSION`] in the same
+//! header. A request below [`MIN_CLIENT_API_VERSION`] is refused with 400
+//! `this CLI is too old for this server`; one without the header counts as
+//! version 1 (the CLIs from before the header).
 
 use std::io;
 use std::path::Path;
@@ -42,6 +48,33 @@ use crate::state::AppState;
 use crate::static_files::decode_text;
 use crate::stats::{self, By};
 use crate::storage::{self, Storage, StorageError};
+
+/// The request and response header carrying an API version.
+pub const API_VERSION_HEADER: &str = "singlepage-api";
+
+/// The management API's contract version. Bump it (and the CLI's copy, in
+/// `cli/singlepage/src/http.rs`) when a change means a CLI built for one
+/// version misbehaves against the other: a route or body changes shape, a
+/// request changes meaning, or the sandbox host calls the CLI's bundled
+/// shims use change.
+pub const API_VERSION: u32 = 1;
+
+/// The oldest client version this server serves. Raise it to
+/// [`API_VERSION`] when older CLIs would do the wrong thing rather than
+/// merely lack a feature.
+pub const MIN_CLIENT_API_VERSION: u32 = 1;
+
+/// The client's API version from its request header: absent is 1.
+fn client_api_version(headers: &HeaderMap) -> Result<u32, ()> {
+    match headers.get(API_VERSION_HEADER) {
+        None => Ok(1),
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .ok_or(()),
+    }
+}
 
 /// A matched API route. Path captures are still percent-encoded (each
 /// handler decodes its own).
@@ -166,6 +199,30 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
 }
 
 pub async fn handle_api(
+    state: &AppState,
+    method: &Method,
+    url: &Url,
+    headers: &HeaderMap,
+    https: bool,
+    body: Body,
+) -> Res {
+    let mut res = match client_api_version(headers) {
+        Err(()) => error(
+            StatusCode::BAD_REQUEST,
+            "invalid singlepage-api header: expected a version number",
+        ),
+        Ok(v) if v < MIN_CLIENT_API_VERSION => error(
+            StatusCode::BAD_REQUEST,
+            "this CLI is too old for this server",
+        ),
+        Ok(_) => route_api(state, method, url, headers, https, body).await,
+    };
+    res.headers_mut()
+        .insert(API_VERSION_HEADER, header::HeaderValue::from(API_VERSION));
+    res
+}
+
+async fn route_api(
     state: &AppState,
     method: &Method,
     url: &Url,

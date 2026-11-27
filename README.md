@@ -112,6 +112,16 @@ The CLI never reads its tokens from `.env` (that file holds the site's own
 secrets). Errors go to stderr; the exit code is 0 on success, 1 when a command
 fails and 2 for a usage error.
 
+The CLI and server check they speak the same management API: the CLI sends
+`Singlepage-Api: <n>` on every request (a request without it counts as 1) and
+every `/api/` response carries the server's version in the same header. A
+server refuses a CLI older than it supports (400 `this CLI is too old for this
+server`); a CLI talking to an older server, e.g. after a server rollback, warns
+once that some commands may fail. Bump `API_VERSION` in
+`crates/server/src/api.rs` and `cli/singlepage/src/http.rs` together when a
+change breaks the contract, and raise `MIN_CLIENT_API_VERSION` when older CLIs
+would do the wrong thing rather than merely lack a feature.
+
 ## Architecture
 
 ### Subdomain routing

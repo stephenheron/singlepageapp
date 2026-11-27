@@ -1,12 +1,37 @@
 //! The management API client: `Authorization: Bearer <token>` requests to
 //! `<endpoint>/api/sites/...`, with server errors turned into messages.
+//!
+//! Every request says which API version this CLI speaks (`Singlepage-Api`).
+//! A server that no longer serves it refuses with `this CLI is too old for
+//! this server`; a server older than the CLI is warned about once.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context as _, anyhow};
 use reqwest::{Method, StatusCode};
 use serde::de::DeserializeOwned;
 use url::Url;
+
+/// The management API version this CLI is built for. Keep it equal to
+/// `API_VERSION` in `crates/server/src/api.rs` (a test checks).
+pub const API_VERSION: u32 = 1;
+
+const API_VERSION_HEADER: &str = "singlepage-api";
+
+/// The warning for a server whose API version (absent: 1) is older than
+/// this CLI's, else `None`.
+fn older_server_warning(server: Option<&reqwest::header::HeaderValue>) -> Option<String> {
+    let server = match server {
+        None => 1,
+        Some(v) => v.to_str().ok()?.trim().parse::<u32>().ok()?,
+    };
+    (server < API_VERSION).then(|| {
+        format!(
+            "warning: the server is older than this CLI (API {server}, CLI {API_VERSION}); some commands may fail"
+        )
+    })
+}
 
 fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
@@ -112,7 +137,10 @@ impl Api {
 
     /// Send one request. `Err` only when the server could not be reached.
     pub async fn send(&self, method: Method, url: Url, body: Body) -> anyhow::Result<Response> {
-        let mut req = client().request(method, url).bearer_auth(&self.token);
+        let mut req = client()
+            .request(method, url)
+            .bearer_auth(&self.token)
+            .header(API_VERSION_HEADER, API_VERSION);
         req = match body {
             Body::None => req,
             Body::Json(v) => req
@@ -132,6 +160,12 @@ impl Api {
             .map_err(root_cause)
             .with_context(unreachable)?;
         let status = res.status();
+        static WARNED: AtomicBool = AtomicBool::new(false);
+        if let Some(w) = older_server_warning(res.headers().get(API_VERSION_HEADER))
+            && !WARNED.swap(true, Ordering::Relaxed)
+        {
+            eprintln!("{w}");
+        }
         let body = res
             .bytes()
             .await
@@ -168,6 +202,35 @@ fn root_cause(e: reqwest::Error) -> anyhow::Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn api_version_matches_the_server() {
+        let server = include_str!("../../../crates/server/src/api.rs");
+        assert!(
+            server.contains(&format!("pub const API_VERSION: u32 = {API_VERSION};")),
+            "API_VERSION differs from crates/server/src/api.rs"
+        );
+    }
+
+    #[test]
+    fn warns_only_about_an_older_server() {
+        use reqwest::header::HeaderValue;
+        let warn = |v: Option<&str>| {
+            older_server_warning(
+                v.map(HeaderValue::from_str)
+                    .transpose()
+                    .expect("value")
+                    .as_ref(),
+            )
+        };
+        assert_eq!(warn(Some(&API_VERSION.to_string())), None);
+        assert_eq!(warn(Some(&(API_VERSION + 1).to_string())), None);
+        assert_eq!(warn(Some("junk")), None);
+        if API_VERSION > 1 {
+            assert!(warn(None).is_some());
+            assert!(warn(Some("1")).is_some());
+        }
+    }
 
     #[test]
     fn urls_encode_each_segment() {

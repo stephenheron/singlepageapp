@@ -449,3 +449,37 @@ describe("DELETE /api/sites/<name>", () => {
     expect((await srv.putFile(again.name, s.deployKey, "public/x", "x")).status).toBe(401);
   });
 });
+
+describe("singlepage-api version header", () => {
+  test("every API response carries the server's version", async () => {
+    for (const r of [
+      await srv.api("POST", "/api/sites", { json: { name: "x" } }),
+      await srv.api("GET", "/api/nowhere"),
+      await srv.api("POST", "/api/sites", { token: srv.token, json: { name: uniq("ver") }, headers: { "singlepage-api": "1" } }),
+    ]) {
+      expect(r.headers.get("singlepage-api")).toMatch(/^[1-9][0-9]*$/);
+    }
+  });
+
+  test("a request without the header counts as version 1 and is served", async () => {
+    const r = await srv.api("POST", "/api/sites", { token: srv.token, json: { name: uniq("ver") } });
+    expect(r.status).toBe(201);
+  });
+
+  test("a version below the server's minimum is refused, before auth", async () => {
+    const r = await srv.api("POST", "/api/sites", { json: { name: "x" }, headers: { "singlepage-api": "0" } });
+    await expectJson(r, 400, { error: "this CLI is too old for this server" });
+  });
+
+  test("a newer version is served", async () => {
+    const r = await srv.api("POST", "/api/sites", { token: srv.token, json: { name: uniq("ver") }, headers: { "singlepage-api": "999" } });
+    expect(r.status).toBe(201);
+  });
+
+  test("a malformed version is a 400", async () => {
+    for (const v of ["", "one", "-1", "1.5"]) {
+      const r = await srv.api("POST", "/api/sites", { json: { name: "x" }, headers: { "singlepage-api": v } });
+      await expectJson(r, 400, { error: "invalid singlepage-api header: expected a version number" });
+    }
+  });
+});
