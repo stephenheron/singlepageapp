@@ -286,7 +286,7 @@ impl Storage {
 
 /// `message`, or its first [`MAX_LOG_MESSAGE_BYTES`] (rounded down to a char
 /// boundary) followed by a note of how much was cut.
-fn truncate_log_message(message: &str) -> std::borrow::Cow<'_, str> {
+pub fn truncate_log_message(message: &str) -> std::borrow::Cow<'_, str> {
     if message.len() <= MAX_LOG_MESSAGE_BYTES {
         return message.into();
     }

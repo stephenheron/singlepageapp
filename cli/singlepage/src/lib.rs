@@ -1,11 +1,12 @@
 //! The `singlepage` CLI: create a site, live-sync a project directory to its
-//! preview, promote and roll back releases, read its traffic stats and logs, and
+//! preview, promote and roll back releases, read its traffic stats and logs, run code against its data, and
 //! manage its deploy key and custom domains.
 
 pub mod access;
 pub mod commands;
 pub mod docs;
 pub mod domain;
+pub mod eval;
 pub mod http;
 pub mod logs;
 pub mod migrations;
@@ -142,6 +143,33 @@ pub enum Command {
         #[arg(short, long)]
         follow: bool,
         /// One JSON object per line: { id, ts, source, level, message }.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Run JavaScript with the site's ctx on the server and print what it
+    /// returns.
+    ///
+    /// The code is the body of an async function with `ctx` in scope (kv,
+    /// sql, env, fetch, console; ctx.user is null): `return` a value to see
+    /// it. It runs on the preview unless --live, with a server function's
+    /// limits. Writes are real. Console lines are printed to stderr; the
+    /// site's logs get one line recording the run.
+    Eval {
+        /// The code, e.g. 'return ctx.sql.all("SELECT * FROM notes")'. Omit
+        /// it (or give -) to read stdin.
+        #[arg(conflicts_with = "file")]
+        code: Option<String>,
+        /// Read the code from a file.
+        #[arg(long, value_name = "PATH")]
+        file: Option<String>,
+        /// Run against live's data instead of the preview's.
+        #[arg(long)]
+        live: bool,
+        /// Stop the code after this many seconds (1 to 60; default 30).
+        #[arg(long, value_name = "SECS", value_parser = clap::value_parser!(u32).range(1..=i64::from(eval::MAX_TIMEOUT_SECS)))]
+        timeout: Option<u32>,
+        /// Print the server's JSON response: { result, logs, ms } or
+        /// { error, timeout, logs, ms }.
         #[arg(long)]
         json: bool,
     },
@@ -282,6 +310,13 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             follow,
             json,
         } => logs::logs(live, lines, follow, json).await,
+        Command::Eval {
+            code,
+            file,
+            live,
+            timeout,
+            json,
+        } => eval::eval(code, file, live, timeout, json).await,
         Command::Migrations { live } => migrations::status(live).await,
         Command::Migrate { live } => migrations::migrate(live).await,
         Command::RotateKey => commands::rotate_key().await,

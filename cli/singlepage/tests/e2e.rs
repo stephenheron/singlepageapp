@@ -772,7 +772,10 @@ fn logs_shows_what_server_code_logged() {
     let r = p.run(&["logs", "--live"], "", &[]);
     assert_eq!(r.code, Some(0), "{r:?}");
     assert_eq!(r.stdout, "", "{r:?}");
-    assert!(r.stderr.contains("No log lines from the live site yet."), "{r:?}");
+    assert!(
+        r.stderr.contains("No log lines from the live site yet."),
+        "{r:?}"
+    );
     let r = p.run(&["logs"], "", &[]);
     assert_ne!(r.code, Some(0), "{r:?}");
     assert!(r.stderr.contains("the site has no preview yet"), "{r:?}");
@@ -799,6 +802,48 @@ fn logs_shows_what_server_code_logged() {
     let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("json");
     assert_eq!(v["message"], "two\nlines", "{v}");
     assert_eq!(v["level"], "error", "{v}");
+}
+
+#[test]
+fn eval_runs_code_with_the_site_ctx() {
+    let server = Server::start();
+    let p = Project::new("eval");
+    p.init(&server);
+
+    let r = p.run(
+        &[
+            "eval",
+            "--live",
+            "console.log('hi'); ctx.kv.set('n', 2); return { n: ctx.kv.get('n'), user: ctx.user };",
+        ],
+        "",
+        &[],
+    );
+    assert_eq!(r.code, Some(0), "{r:?}");
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).expect("json");
+    assert_eq!(v, serde_json::json!({ "n": 2, "user": null }), "{r:?}");
+    assert!(r.stderr.contains("[log] hi"), "{r:?}");
+
+    // From stdin, and from a file.
+    let r = p.run(&["eval", "--live"], "return ctx.kv.get('n') * 10;", &[]);
+    assert_eq!((r.code, r.stdout.trim()), (Some(0), "20"), "{r:?}");
+    std::fs::write(p.dir.join("snippet.js"), "return 'from a file';").expect("write");
+    let r = p.run(&["eval", "--live", "--file", "snippet.js"], "", &[]);
+    assert_eq!((r.code, r.stdout.trim()), (Some(0), "\"from a file\""), "{r:?}");
+
+    // A thrown error fails the command with its message.
+    let r = p.run(&["eval", "--live", "throw new Error('nope')"], "", &[]);
+    assert_ne!(r.code, Some(0), "{r:?}");
+    assert!(r.stderr.contains("nope"), "{r:?}");
+    let r = p.run(&["eval", "--live", "--json", "throw new Error('nope')"], "", &[]);
+    assert_ne!(r.code, Some(0), "{r:?}");
+    let v: serde_json::Value = serde_json::from_str(r.stdout.trim()).expect("json");
+    assert_eq!(v["error"], "nope", "{v}");
+
+    // The preview is the default, and there is none yet.
+    let r = p.run(&["eval", "return 1"], "", &[]);
+    assert_ne!(r.code, Some(0), "{r:?}");
+    assert!(r.stderr.contains("the site has no preview yet"), "{r:?}");
 }
 
 #[test]

@@ -879,3 +879,88 @@ async fn a_cpu_bound_loop_is_interrupted_and_the_handler_recovers() {
         RunResult::Timeout("interrupted".into())
     );
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_source_runs_text_in_a_context_of_its_own_and_returns_its_logs() {
+    let env = Env::new();
+    env.write("server/lib.js", "export const twice = (n) => n * 2;");
+    env.write("server/kept.js", "let n = 0; export default () => ++n;");
+    let run = |src: &'static str, ms: u64| {
+        let sb = env.sb.clone();
+        async move {
+            sb.run_source(
+                SITE,
+                "server/eval.js",
+                src,
+                "{}",
+                RunOptions::new(Duration::from_millis(ms)),
+            )
+            .await
+        }
+    };
+    let (r, logs) = run(
+        r#"import { twice } from "./lib.js";
+        export default async (input, ctx) => {
+          console.log("hi", 1); console.warn("careful");
+          await ctx.kv.set("k", 2);
+          return { n: twice(ctx.kv.get("k")), user: ctx.user, input };
+        };"#,
+        2000,
+    )
+    .await;
+    assert_eq!(json(&r), json!({ "n": 4, "user": null, "input": {} }));
+    assert_eq!(
+        logs,
+        [
+            ("log".to_owned(), "hi 1".to_owned()),
+            ("warn".to_owned(), "careful".to_owned())
+        ]
+    );
+    // Captured, not written to the host's logs.
+    assert!(env.host.logs().is_empty());
+
+    // Nothing is pooled: no pool is left, and module state never carries over.
+    for _ in 0..2 {
+        let (r, _) = run("let n = 0; export default () => ++n;", 2000).await;
+        assert_eq!(r, RunResult::Ok("1".into()));
+    }
+    assert!(
+        eventually(|| env.sb.stats().pools == 0 && env.sb.stats().live == 0).await,
+        "{:?}",
+        env.sb.stats()
+    );
+
+    // Errors and timeouts, with the lines logged before them.
+    let (r, logs) = run(
+        r#"export default () => { console.log("before"); throw new Error("nope"); };"#,
+        2000,
+    )
+    .await;
+    assert_eq!(r, err("nope"));
+    assert_eq!(logs, [("log".to_owned(), "before".to_owned())]);
+    let (r, _) = run("export default () => { for (;;) {} };", 200).await;
+    assert!(r.is_timeout(), "{r:?}");
+    let (r, _) = run("syntax error here", 2000).await;
+    assert!(matches!(r, RunResult::Error(_)), "{r:?}");
+    let (r, _) = run("export default 5;", 2000).await;
+    assert!(
+        matches!(&r, RunResult::Error(m) if m.contains("export default")),
+        "{r:?}"
+    );
+
+    // A missing site has nothing to run in.
+    let (r, _) = env
+        .sb
+        .run_source(
+            "nosuch",
+            "server/eval.js",
+            "export default () => 1;",
+            "{}",
+            RunOptions::new(Duration::from_secs(1)),
+        )
+        .await;
+    assert_eq!(r, RunResult::NotFound);
+    // Real handlers are unaffected.
+    assert_eq!(env.ok("server/kept.js", json!({})).await, json!(1));
+    assert_eq!(env.ok("server/kept.js", json!({})).await, json!(2));
+}

@@ -30,10 +30,22 @@ use crate::config::SandboxConfig;
 use crate::fetch::Fetcher;
 use crate::host::SandboxHost;
 use crate::paths;
-use crate::worker::{self, Deps, Job, Msg, PoolLink, WorkerSpec};
+use crate::worker::{self, Deps, Inline, Job, Msg, PoolLink, WorkerSpec};
 use crate::{RunOptions, RunResult};
 
 type PoolKey = (String, String);
+
+/// The key of one [`Sandbox::run_source`] call's pool. NUL can't be in a
+/// file's relpath, so it never meets a real pool.
+fn one_shot_key(site: &str, id: u64) -> PoolKey {
+    (site.to_owned(), format!("\0run_source:{id}"))
+}
+
+/// Whether the pool is a [`Sandbox::run_source`] call's: forgotten as soon
+/// as its context is gone.
+fn is_one_shot(key: &PoolKey) -> bool {
+    key.1.starts_with('\0')
+}
 
 struct IdleWorker {
     id: u64,
@@ -202,6 +214,9 @@ impl State {
             pool.live -= 1;
             pool.idle.retain(|i| i.id != worker);
             wake_one(&mut pool.waiters);
+            if is_one_shot(&w.key) && pool.live == 0 {
+                self.pools.remove(&w.key);
+            }
         }
         wake_one(&mut self.global_waiters);
     }
@@ -432,19 +447,93 @@ impl Sandbox {
             }
         }
 
-        let (reply_tx, reply_rx) = oneshot::channel();
-        let mut job = Some(Job {
+        let job = Some(Job {
             input: input_json.to_owned(),
             body: opts.body,
             user: opts.user.unwrap_or_default(),
             source: opts.source.unwrap_or_else(|| "server".to_owned()),
             deadline: opts.deadline,
             rt: tokio::runtime::Handle::try_current().ok(),
-            reply: reply_tx,
+            reply: oneshot::channel().0,
         });
 
+        self.dispatch(&key, mtime, &root, &abs, site, relpath, job, None)
+            .await
+    }
+
+    /// Run `source`, a module whose default export is called like a server
+    /// function's, in a context of its own: it is loaded from `source`
+    /// (relative imports resolve from `name`, a site-relative path), never
+    /// pooled or reused, and counts against `max_contexts_total` while it
+    /// runs. Its `console` lines are returned, oldest first, as
+    /// `(level, message)` instead of going to the host's logs; work it leaves
+    /// running after the call is abandoned.
+    pub async fn run_source(
+        &self,
+        site: &str,
+        name: &str,
+        source: &str,
+        input_json: &str,
+        opts: RunOptions,
+    ) -> (RunResult, Vec<(String, String)>) {
+        let inner = &self.inner;
+        let root = paths::site_root(&inner.host.site_dir(site));
+        if !root.is_dir() {
+            return (RunResult::NotFound, Vec::new());
+        }
+        let id = inner.ids.fetch_add(1, Ordering::Relaxed);
+        let key = one_shot_key(site, id);
+        let logs = Arc::new(Mutex::new(Vec::new()));
+        let inline = Inline {
+            source: source.to_owned(),
+            logs: logs.clone(),
+        };
+        let abs = root.join(name);
+        let job = Job {
+            input: input_json.to_owned(),
+            body: opts.body,
+            user: opts.user.unwrap_or_default(),
+            source: opts.source.unwrap_or_else(|| name.to_owned()),
+            deadline: opts.deadline,
+            rt: tokio::runtime::Handle::try_current().ok(),
+            reply: oneshot::channel().0,
+        };
+        let result = self
+            .dispatch(&key, None, &root, &abs, site, name, Some(job), Some(inline))
+            .await;
+        {
+            // Normally gone with its context; also when it never started.
+            let mut st = inner.lock();
+            if st.pools.get(&key).is_some_and(|p| p.live == 0) {
+                st.pools.remove(&key);
+            }
+        }
+        let logs = std::mem::take(&mut *logs.lock().unwrap_or_else(|e| e.into_inner()));
+        (result, logs)
+    }
+
+    /// Hand `job` to a context of `key`'s pool, waiting for one if need be,
+    /// and await its reply.
+    #[allow(clippy::too_many_arguments)]
+    async fn dispatch(
+        &self,
+        key: &PoolKey,
+        mtime: Option<SystemTime>,
+        root: &std::path::Path,
+        abs: &std::path::Path,
+        site: &str,
+        relpath: &str,
+        mut job: Option<Job>,
+        mut inline: Option<Inline>,
+    ) -> RunResult {
+        let inner = &self.inner;
+        let (reply_tx, reply_rx) = oneshot::channel();
+        if let Some(j) = job.as_mut() {
+            j.reply = reply_tx;
+        }
         loop {
-            let step = self.try_acquire(&key, mtime, &root, &abs, site, relpath, &mut job);
+            let step =
+                self.try_acquire(key, mtime, root, abs, site, relpath, &mut job, &mut inline);
             match step {
                 Acquire::Dispatched => break,
                 Acquire::Spawn(spec) => {
@@ -479,6 +568,7 @@ impl Sandbox {
         site: &str,
         relpath: &str,
         job: &mut Option<Job>,
+        inline: &mut Option<Inline>,
     ) -> Acquire {
         let inner = &self.inner;
         let cfg = &inner.cfg;
@@ -545,6 +635,7 @@ impl Sandbox {
             fetcher: inner.fetcher.clone(),
             inflight,
             pool: link,
+            inline: inline.take(),
         })
     }
 

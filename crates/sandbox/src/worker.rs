@@ -69,6 +69,19 @@ pub(crate) trait PoolLink: Send + Sync {
     fn retired(&self, worker: u64);
 }
 
+/// A one-shot context's captured `console` lines, `(level, message)`.
+pub(crate) type LogSink = Arc<Mutex<Vec<(String, String)>>>;
+
+/// Where a one-shot context's source comes from and its log lines go
+/// ([`crate::Sandbox::run_source`]).
+pub(crate) struct Inline {
+    /// The module source, in place of reading `abs`.
+    pub source: String,
+    /// The call's `console` lines, `(level, message)`, in place of the
+    /// host's log storage.
+    pub logs: LogSink,
+}
+
 pub(crate) struct WorkerSpec {
     pub id: u64,
     pub site: String,
@@ -80,6 +93,9 @@ pub(crate) struct WorkerSpec {
     pub fetcher: Arc<Fetcher>,
     pub inflight: Arc<AtomicUsize>,
     pub pool: std::sync::Weak<dyn PoolLink>,
+    /// A one-shot context: source from memory, logs captured, retired after
+    /// its one call instead of offered back to the pool.
+    pub inline: Option<Inline>,
 }
 
 /// Start a worker thread whose first job is `first`. On failure the job is
@@ -189,8 +205,12 @@ impl Worker<'_> {
         self.interrupt.set_limit(Instant::now() + job.deadline);
         self.host
             .begin_call(Instant::now() + job.deadline, &job.source, job.rt.clone());
-        let source = match std::fs::read(&self.spec.abs) {
-            Ok(b) => String::from_utf8_lossy(&b).into_owned(),
+        let read = match &self.spec.inline {
+            Some(inline) => Ok(inline.source.clone()),
+            None => std::fs::read(&self.spec.abs).map(|b| String::from_utf8_lossy(&b).into_owned()),
+        };
+        let source = match read {
+            Ok(s) => s,
             Err(e) => {
                 let _ = job.reply.send(RunResult::Error(format!(
                     "could not read {}: {e}",
@@ -212,7 +232,9 @@ impl Worker<'_> {
 
         loop {
             let retire = self.run_call(job);
-            if retire || self.shutdown || !self.drain() {
+            // A one-shot context ends with its call: detached work is
+            // abandoned, as for a retired context.
+            if retire || self.spec.inline.is_some() || self.shutdown || !self.drain() {
                 return;
             }
             let Some(pool) = self.spec.pool.upgrade() else {
@@ -356,8 +378,8 @@ struct Pending {
     ready: VecDeque<(OpId, &'static str)>,
 }
 
-/// Log lines one call may write. Each line is a SQLite commit and a frame to
-/// every `/__events` socket on the site, so a logging loop is cut off here:
+/// Log lines one call may write. Each line is a SQLite commit, so a logging
+/// loop is cut off here:
 /// the call goes on, one warning says the limit was hit, and its further lines
 /// are dropped. (Message length is capped by the host's log storage.)
 const MAX_LOG_LINES_PER_CALL: usize = 500;
@@ -381,6 +403,8 @@ struct WorkerHost {
     pending: RefCell<Pending>,
     deps: Deps,
     inflight: Arc<AtomicUsize>,
+    /// Where a one-shot context's log lines go instead of the host.
+    log_sink: Option<LogSink>,
 }
 
 impl WorkerHost {
@@ -400,6 +424,7 @@ impl WorkerHost {
             pending: RefCell::new(Pending::default()),
             deps: Deps::default(),
             inflight: spec.inflight.clone(),
+            log_sink: spec.inline.as_ref().map(|i| i.logs.clone()),
         }
     }
 
@@ -527,17 +552,23 @@ impl HostCalls for WorkerHost {
             return;
         }
         self.logged.set(n + 1);
-        let source = self.source.borrow();
-        if n == MAX_LOG_LINES_PER_CALL {
-            self.host.append_log(
-                &self.site,
-                &source,
-                "warn",
-                &format!("log limit reached ({MAX_LOG_LINES_PER_CALL} lines per call); further lines from this call are dropped"),
+        let limit_note;
+        let (level, message) = if n == MAX_LOG_LINES_PER_CALL {
+            limit_note = format!(
+                "log limit reached ({MAX_LOG_LINES_PER_CALL} lines per call); further lines from this call are dropped"
             );
+            ("warn", limit_note.as_str())
         } else {
-            self.host.append_log(&self.site, &source, level, message);
+            (level, message)
+        };
+        if let Some(sink) = &self.log_sink {
+            sink.lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((level.to_owned(), message.to_owned()));
+            return;
         }
+        let source = self.source.borrow();
+        self.host.append_log(&self.site, &source, level, message);
     }
 
     fn start_fetch(&self, req: FetchRequest) -> OpId {

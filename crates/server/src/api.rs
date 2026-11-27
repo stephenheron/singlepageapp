@@ -49,6 +49,7 @@ use crate::static_files::decode_text;
 use crate::stats::{self, By};
 use crate::storage::migrations::{self, MigrateError, Migration};
 use crate::storage::{self, Storage, StorageError};
+use singlepage_sandbox::{RunOptions, RunResult};
 
 /// The request and response header carrying an API version.
 pub const API_VERSION_HEADER: &str = "singlepage-api";
@@ -106,6 +107,8 @@ pub enum ApiRoute {
     Stats { name: String },
     /// `GET /api/sites/<name>/logs?slot=&after=&limit=`
     Logs { name: String },
+    /// `POST /api/sites/<name>/eval?slot=`
+    Eval { name: String },
     /// `GET /api/sites/<name>/access`, `POST …/access/link`
     Access { name: String, link: bool },
     /// `GET|POST /api/sites/<name>/migrations?slot=`
@@ -198,6 +201,7 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
         }),
         ["stats"] if method == Method::GET => Some(ApiRoute::Stats { name }),
         ["logs"] if method == Method::GET => Some(ApiRoute::Logs { name }),
+        ["eval"] if method == Method::POST => Some(ApiRoute::Eval { name }),
         ["access"] if method == Method::GET => Some(ApiRoute::Access { name, link: false }),
         ["access", "link"] if method == Method::POST => Some(ApiRoute::Access { name, link: true }),
         ["migrations"] if method == Method::GET || method == Method::POST => {
@@ -253,6 +257,7 @@ async fn route_api(
         }
         Some(ApiRoute::Stats { name }) => stats_route(state, url, headers, &name).await,
         Some(ApiRoute::Logs { name }) => logs_route(state, url, headers, &name).await,
+        Some(ApiRoute::Eval { name }) => eval_route(state, url, headers, body, &name).await,
         Some(ApiRoute::Migrations { name }) => {
             migrations_route(state, method, url, headers, &name).await
         }
@@ -1867,6 +1872,159 @@ async fn logs_route(state: &AppState, url: &Url, headers: &HeaderMap, raw_name: 
     }
 }
 
+// --- eval ------------------------------------------------------------------------
+
+/// The longest snippet `POST …/eval` takes.
+const MAX_EVAL_CODE_BYTES: usize = 1024 * 1024;
+/// `timeoutMs` when not given, and its ceiling (a server function's budget).
+const DEFAULT_EVAL_TIMEOUT_MS: u64 = 30_000;
+const MAX_EVAL_TIMEOUT_MS: u64 = 60_000;
+/// How much of the snippet the audit line quotes.
+const EVAL_AUDIT_QUOTE_CHARS: usize = 200;
+
+/// The module a snippet runs as: an async function body with `ctx` in
+/// scope. Its value is returned inside a one-element array so that the
+/// driver never reads it as a response descriptor (a row with a `body`
+/// column, a `Response`); the route unwraps it.
+fn eval_module(code: &str) -> String {
+    format!("export default async (input, ctx) => [await (async () => {{\n{code}\n}})()];\n")
+}
+
+/// `code` on one line, cut to [`EVAL_AUDIT_QUOTE_CHARS`] characters.
+fn eval_quote(code: &str) -> String {
+    let flat = code.split_whitespace().collect::<Vec<_>>().join(" ");
+    match flat.char_indices().nth(EVAL_AUDIT_QUOTE_CHARS) {
+        Some((i, _)) => format!("{}…", &flat[..i]),
+        None => flat,
+    }
+}
+
+/// Run a snippet with the site's `ctx` (deploy key):
+///
+/// ```text
+/// POST /api/sites/<name>/eval?slot=live|preview { code, timeoutMs? }
+///     -> { result, logs: [{ level, message }], ms }
+///      | { error, timeout, logs, ms }
+/// ```
+///
+/// `code` is the body of an async function with `ctx` in scope (`kv`,
+/// `sql`, `env`, `fetch`, `console`; `user` is null, as in cron); what it
+/// returns comes back as JSON. It runs in a context of its own under the
+/// server functions' limits, for `timeoutMs` (1 to 60000, default 30000).
+/// Its console lines come back in `logs` rather than going to the site's
+/// logs, which get one audit line per run instead (source `eval`). A thrown
+/// error or a timeout is still a 200, with `error`; 4xx are for the request
+/// itself. A deploy key can already deploy and call code, so this grants
+/// nothing new. The default slot is live; 409 for `slot=preview` without a
+/// preview.
+async fn eval_route(
+    state: &AppState,
+    url: &Url,
+    headers: &HeaderMap,
+    body: Body,
+    raw_name: &str,
+) -> Res {
+    let name = match deploy_auth(state, headers, raw_name).await {
+        Ok(n) => n,
+        Err(res) => return *res,
+    };
+    let preview = match url
+        .query_pairs()
+        .find(|(k, _)| k == "slot")
+        .map(|(_, v)| v.into_owned())
+        .as_deref()
+    {
+        None | Some("live") => false,
+        Some("preview") => true,
+        Some(_) => return error(StatusCode::BAD_REQUEST, "'slot' must be live or preview"),
+    };
+    let body = match json_body(state, body).await {
+        Ok(b) => b,
+        Err(res) => return *res,
+    };
+    let code = match field(&body, "code").and_then(serde_json::Value::as_str) {
+        Some(c) if !c.trim().is_empty() => c.to_owned(),
+        _ => return error(StatusCode::BAD_REQUEST, "'code' must be a non-empty string"),
+    };
+    if code.len() > MAX_EVAL_CODE_BYTES {
+        return error(
+            StatusCode::BAD_REQUEST,
+            &format!("'code' is longer than {MAX_EVAL_CODE_BYTES} bytes"),
+        );
+    }
+    let timeout_ms = match field(&body, "timeoutMs") {
+        None | Some(serde_json::Value::Null) => DEFAULT_EVAL_TIMEOUT_MS,
+        Some(v) => match v.as_u64() {
+            Some(n) if (1..=MAX_EVAL_TIMEOUT_MS).contains(&n) => n,
+            _ => {
+                return error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("'timeoutMs' must be an integer from 1 to {MAX_EVAL_TIMEOUT_MS}"),
+                );
+            }
+        },
+    };
+    let key = if preview {
+        sites::preview_key(&name)
+    } else {
+        name.clone()
+    };
+    if preview && !state.site_dir(&key).is_dir() {
+        return error(
+            StatusCode::CONFLICT,
+            "the site has no preview yet: `singlepage watch` creates it",
+        );
+    }
+
+    let mut opts = RunOptions::new(std::time::Duration::from_millis(timeout_ms));
+    opts.source = Some("eval".to_owned());
+    let started = std::time::Instant::now();
+    let (result, lines) = state
+        .sandbox()
+        .run_source(&key, "eval.js", &eval_module(&code), "{}", opts)
+        .await;
+    let ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+    let logs: Vec<serde_json::Value> = lines
+        .iter()
+        .map(|(level, message)| {
+            serde_json::json!({ "level": level, "message": storage::truncate_log_message(message) })
+        })
+        .collect();
+
+    let (out, audit_level, outcome) = match result {
+        RunResult::Ok(reply) => {
+            // `[value]`, from `eval_module`.
+            let value = serde_json::from_str::<serde_json::Value>(&reply.json)
+                .ok()
+                .and_then(|v| v.as_array().and_then(|a| a.first().cloned()))
+                .unwrap_or(serde_json::Value::Null);
+            (
+                serde_json::json!({ "result": value, "logs": logs, "ms": ms }),
+                "log",
+                "ok".to_owned(),
+            )
+        }
+        RunResult::NotFound => return unknown_site(),
+        other => {
+            let timeout = other.is_timeout();
+            let msg = other.error_message().unwrap_or("failed").to_owned();
+            (
+                serde_json::json!({ "error": msg, "timeout": timeout, "logs": logs, "ms": ms }),
+                "error",
+                format!("failed: {msg}"),
+            )
+        }
+    };
+    let audit = format!(
+        "eval ({} bytes, {ms} ms) {outcome}: {}",
+        code.len(),
+        eval_quote(&code)
+    );
+    let st = state.clone();
+    let _ = blocking(move || st.storage().append_log(&key, "eval", audit_level, &audit)).await;
+    respond(StatusCode::OK, &out)
+}
+
 // --- stats -----------------------------------------------------------------------
 
 /// The longest window `GET …/stats` covers: the hourly rows' retention.
@@ -2097,6 +2255,11 @@ mod tests {
             Some(ApiRoute::Logs { name: name() })
         );
         assert_eq!(m(Method::DELETE, "/api/sites/demo/logs"), None);
+        assert_eq!(
+            m(Method::POST, "/api/sites/demo/eval"),
+            Some(ApiRoute::Eval { name: name() })
+        );
+        assert_eq!(m(Method::GET, "/api/sites/demo/eval"), None);
         assert_eq!(m(Method::GET, "/api/sites/demo/promote"), None);
         assert_eq!(m(Method::DELETE, "/api/sites/demo/releases/7"), None);
         assert_eq!(m(Method::GET, "/api/nope"), None);

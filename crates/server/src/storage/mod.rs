@@ -46,6 +46,7 @@ use crate::sites;
 pub use kv_db::{ClientWrite, KvClass};
 pub use site_db::{
     DEPLOY_KEY_META, DEPLOYED_AT_META, LOG_RETENTION, PREVIEW_DEPLOYED_AT_META, StoredLog,
+    truncate_log_message,
 };
 
 /// The directory holding a site's database files.

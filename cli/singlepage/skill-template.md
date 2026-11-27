@@ -462,6 +462,36 @@ $ singlepage logs --live
 - A message is cut at 8 KB. Don't log secrets or visitors' personal data:
   anyone with the deploy key can read the logs.
 
+## Running code on the server — `singlepage eval`
+
+Runs a snippet with the site's `ctx`, as a server function would, and prints
+what it returns. Use it to look at data (`ctx.sql`, `ctx.kv`), try a query
+before putting it in a handler, or fix a record by hand.
+
+```
+$ singlepage eval 'return ctx.sql.all("SELECT id, title FROM notes ORDER BY id DESC LIMIT 5")'
+[
+  { "id": 12, "title": "Groceries" },
+  ...
+]
+```
+
+- The code is the **body of an async function** with `ctx` in scope (`kv`,
+  `sql`, `env`, `fetch`, `console`; `ctx.user` is `null`, as in cron).
+  `return` a value to see it; without `return` you get `null`. `await` works.
+  No `import`: the snippet can't use npm packages or the site's modules.
+- It runs on the **preview** unless `--live`. **Writes are real**: KV changes
+  reach open pages, SQL changes stay. Read first, and try a change on the
+  preview before running it on live. Don't change the schema here; use a
+  migration.
+- Give the code as an argument, with `--file path.js`, or on stdin (handy for
+  multi-line snippets: `singlepage eval --live <<'EOF' … EOF`).
+- Console lines are printed to stderr. The site's logs get one line per run
+  (source `eval`) recording what ran.
+- A server function's limits apply; `--timeout SECS` (1–60, default 30).
+  A throw or timeout makes the command fail with the message. `--json` prints
+  `{ result, logs, ms }` or `{ error, timeout, logs, ms }`.
+
 ## Common patterns
 
 - **Page needs server-computed or secret data:** a server function reads a
