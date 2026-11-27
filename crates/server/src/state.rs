@@ -20,11 +20,11 @@ use crate::cron::{self, BoxFuture, JobRunner, Scheduler};
 use crate::domains::{self, DomainIndex};
 use crate::env::EnvCache;
 use crate::events::EventHub;
-use crate::storage::{self, Storage};
 use crate::ratelimit::RateLimiter;
 use crate::sandbox_host::ServerHost;
 use crate::sites;
 use crate::stats::Stats;
+use crate::storage::{self, Storage};
 
 #[derive(Clone)]
 pub struct AppState {
@@ -237,7 +237,8 @@ impl JobRunner for CronRunner {
         let (site, job) = (site.to_owned(), job.to_owned());
         Box::pin(async move {
             let relpath = format!("cron/{job}.js");
-            let input = serde_json::json!({ "job": job, "scheduledAt": storage::now_ms() }).to_string();
+            let input =
+                serde_json::json!({ "job": job, "scheduledAt": storage::now_ms() }).to_string();
             let opts = RunOptions {
                 deadline: cron::CRON_DEADLINE,
                 source: Some(relpath.clone()),

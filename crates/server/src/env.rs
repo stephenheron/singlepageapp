@@ -136,7 +136,11 @@ mod tests {
     use super::*;
 
     fn env(s: &str) -> Vec<(String, String)> {
-        parse(s).unwrap_or_else(|e| panic!("{s:?}: {e}")).vars.into_iter().collect()
+        parse(s)
+            .unwrap_or_else(|e| panic!("{s:?}: {e}"))
+            .vars
+            .into_iter()
+            .collect()
     }
 
     fn pairs(p: &[(&str, &str)]) -> Vec<(String, String)> {
@@ -151,7 +155,9 @@ mod tests {
     #[test]
     fn dotenv_syntax() {
         assert_eq!(
-            env("A=1\nB = 2\n#c\nexport C=3\nD=\"x\\ny\"\nE='q\\n'\nG=1 # cmt\nJ=\"multi\nline\"\n"),
+            env(
+                "A=1\nB = 2\n#c\nexport C=3\nD=\"x\\ny\"\nE='q\\n'\nG=1 # cmt\nJ=\"multi\nline\"\n"
+            ),
             pairs(&[
                 ("A", "1"),
                 ("B", "2"),
@@ -164,9 +170,15 @@ mod tests {
         );
         assert_eq!(env("\u{FEFF}A=1"), pairs(&[("A", "1")]));
         assert_eq!(env("A=1\r\nB=2\r\n"), pairs(&[("A", "1"), ("B", "2")]));
-        assert_eq!(env("A=\"a \\\"q\\\" \\\\ b\""), pairs(&[("A", "a \"q\" \\ b")]));
+        assert_eq!(
+            env("A=\"a \\\"q\\\" \\\\ b\""),
+            pairs(&[("A", "a \"q\" \\ b")])
+        );
         assert_eq!(env("A=1\nA=2"), pairs(&[("A", "2")]));
-        assert_eq!(env("A=\"\"\nB=''\nC="), pairs(&[("A", ""), ("B", ""), ("C", "")]));
+        assert_eq!(
+            env("A=\"\"\nB=''\nC="),
+            pairs(&[("A", ""), ("B", ""), ("C", "")])
+        );
         assert_eq!(env(""), pairs(&[]));
         for bad in ["A=\"unterminated", "A=v w", "A B=1", "=x", "A='x"] {
             assert!(parse(bad).is_err(), "{bad:?}");
@@ -177,7 +189,9 @@ mod tests {
     fn dollar_signs_are_literal() {
         // Never the server's environment, nor another variable.
         assert_eq!(
-            env("A=1\nB=$A\nC=${A}x\nD=\"$HOME\"\nE='$PATH'\nF=pa$$word\nG=${SINGLEPAGE_ADMIN_TOKEN}"),
+            env(
+                "A=1\nB=$A\nC=${A}x\nD=\"$HOME\"\nE='$PATH'\nF=pa$$word\nG=${SINGLEPAGE_ADMIN_TOKEN}"
+            ),
             pairs(&[
                 ("A", "1"),
                 ("B", "$A"),

@@ -11,8 +11,8 @@ use std::time::{Duration, Instant};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
-use singlepage_sandbox::{FnPathError, Reply, RunOptions, RunResult, fn_relpath};
 use serde_json::value::RawValue;
+use singlepage_sandbox::{FnPathError, Reply, RunOptions, RunResult, fn_relpath};
 use url::Url;
 
 use crate::http::{self, Res};
@@ -42,7 +42,10 @@ pub async fn handle_fn(
     let relpath = match fn_relpath(url.path()) {
         Ok(r) => r,
         Err(FnPathError::Malformed) => {
-            return http::error(StatusCode::BAD_REQUEST, "malformed percent-encoding in path");
+            return http::error(
+                StatusCode::BAD_REQUEST,
+                "malformed percent-encoding in path",
+            );
         }
         Err(FnPathError::OutsideServerDir) => return not_found(),
     };
@@ -65,7 +68,9 @@ pub async fn handle_fn(
     let res = response_for(state, site, &relpath, result);
     if counted {
         let failed = res.status().is_server_error();
-        state.stats().record(site, Kind::Fn, &relpath, elapsed, failed);
+        state
+            .stats()
+            .record(site, Kind::Fn, &relpath, elapsed, failed);
     }
     res
 }
@@ -299,8 +304,13 @@ fn header_pairs(headers: Option<&serde_json::Value>) -> Result<Vec<(String, Stri
 fn header_pair(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), String> {
     let name = HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| format!("invalid response header name {name:?}"))?;
-    let value = HeaderValue::from_bytes(value.trim_matches([' ', '\t']).as_bytes())
-        .map_err(|_| format!("invalid value for response header {:?}: {value:?}", name.as_str()))?;
+    let value =
+        HeaderValue::from_bytes(value.trim_matches([' ', '\t']).as_bytes()).map_err(|_| {
+            format!(
+                "invalid value for response header {:?}: {value:?}",
+                name.as_str()
+            )
+        })?;
     Ok((name, value))
 }
 
@@ -429,16 +439,44 @@ mod tests {
     #[test]
     fn invalid_descriptors_say_why() {
         for (json, why) in [
-            (r#"{"headers":{"bad name":"v"},"body":"x"}"#, r#"invalid response header name "bad name""#),
-            (r#"{"headers":{"":"v"},"body":"x"}"#, r#"invalid response header name """#),
-            (r#"{"headers":{"x-v":"a\nb"},"body":"x"}"#, r#"invalid value for response header "x-v": "a\nb""#),
-            (r#"{"headers":{"x-v":"a\u0000b"},"body":"x"}"#, r#"invalid value for response header "x-v": "a\0b""#),
-            (r#"{"headers":{"x-b":true},"body":"x"}"#, r#"invalid value for response header "x-b": true (must be a string or number)"#),
-            (r#"{"headers":{"x-o":{"a":1}},"body":"x"}"#, r#"invalid value for response header "x-o": {"a":1} (must be a string or number)"#),
-            (r#"{"headers":[["x"]],"body":"x"}"#, r#"invalid response header ["x"]: must be a [name, value] pair"#),
-            (r#"{"headers":"ab","body":"x"}"#, r#"invalid response headers "ab": must be an object or a list of [name, value] pairs"#),
+            (
+                r#"{"headers":{"bad name":"v"},"body":"x"}"#,
+                r#"invalid response header name "bad name""#,
+            ),
+            (
+                r#"{"headers":{"":"v"},"body":"x"}"#,
+                r#"invalid response header name """#,
+            ),
+            (
+                r#"{"headers":{"x-v":"a\nb"},"body":"x"}"#,
+                r#"invalid value for response header "x-v": "a\nb""#,
+            ),
+            (
+                r#"{"headers":{"x-v":"a\u0000b"},"body":"x"}"#,
+                r#"invalid value for response header "x-v": "a\0b""#,
+            ),
+            (
+                r#"{"headers":{"x-b":true},"body":"x"}"#,
+                r#"invalid value for response header "x-b": true (must be a string or number)"#,
+            ),
+            (
+                r#"{"headers":{"x-o":{"a":1}},"body":"x"}"#,
+                r#"invalid value for response header "x-o": {"a":1} (must be a string or number)"#,
+            ),
+            (
+                r#"{"headers":[["x"]],"body":"x"}"#,
+                r#"invalid response header ["x"]: must be a [name, value] pair"#,
+            ),
+            (
+                r#"{"headers":"ab","body":"x"}"#,
+                r#"invalid response headers "ab": must be an object or a list of [name, value] pairs"#,
+            ),
         ] {
-            assert_eq!(to_response(json.into()).err().as_deref(), Some(why), "{json}");
+            assert_eq!(
+                to_response(json.into()).err().as_deref(),
+                Some(why),
+                "{json}"
+            );
         }
     }
 
@@ -480,10 +518,9 @@ mod tests {
 
     #[test]
     fn marshalling() {
-        let url = Url::parse(
-            "http://s.localhost/__fn/sp%20ace?b=1&a=2&a=3&c&%zz=%e9&+x=a+b&empty=",
-        )
-        .expect("url");
+        let url =
+            Url::parse("http://s.localhost/__fn/sp%20ace?b=1&a=2&a=3&c&%zz=%e9&+x=a+b&empty=")
+                .expect("url");
         let mut h = HeaderMap::new();
         h.append("host", HeaderValue::from_static("s.localhost"));
         h.append("x-dup", HeaderValue::from_static("1"));
@@ -541,7 +578,9 @@ mod tests {
         let res = ok_bytes(r#"{"status":201,"headers":[],"body":null}"#, &bytes);
         assert_eq!(res.status(), 201);
         assert_eq!(
-            res.headers().get(header::CONTENT_TYPE).map(HeaderValue::as_bytes),
+            res.headers()
+                .get(header::CONTENT_TYPE)
+                .map(HeaderValue::as_bytes),
             Some(&b"application/octet-stream"[..])
         );
         let body = res.into_body().collect().await.expect("body").to_bytes();

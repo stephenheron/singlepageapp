@@ -115,7 +115,13 @@ fn not_found() -> Res {
 }
 
 /// Serve `url`'s path from the site's `public/` directory.
-pub async fn serve_static(state: &AppState, site: &str, method: &Method, headers: &HeaderMap, url: &Url) -> Res {
+pub async fn serve_static(
+    state: &AppState,
+    site: &str,
+    method: &Method,
+    headers: &HeaderMap,
+    url: &Url,
+) -> Res {
     if method != Method::GET && method != Method::HEAD {
         return http::get_or_head_only();
     }
@@ -123,9 +129,14 @@ pub async fn serve_static(state: &AppState, site: &str, method: &Method, headers
         Ok(Resolved::File { rel, dir }) => (rel, dir),
         Ok(Resolved::Escapes) => return http::error(StatusCode::FORBIDDEN, "forbidden"),
         Err(BadPath::Encoding) => {
-            return http::error(StatusCode::BAD_REQUEST, "malformed percent-encoding in path");
+            return http::error(
+                StatusCode::BAD_REQUEST,
+                "malformed percent-encoding in path",
+            );
         }
-        Err(BadPath::NulByte) => return http::error(StatusCode::BAD_REQUEST, "path contains a NUL byte"),
+        Err(BadPath::NulByte) => {
+            return http::error(StatusCode::BAD_REQUEST, "path contains a NUL byte");
+        }
     };
     let path = state.site_dir(site).join("public").join(&rel);
 
@@ -140,7 +151,11 @@ pub async fn serve_static(state: &AppState, site: &str, method: &Method, headers
             && tokio::fs::metadata(path.join("index.html"))
                 .await
                 .is_ok_and(|m| m.is_file());
-        return if has_index { redirect_to_dir(url) } else { not_found() };
+        return if has_index {
+            redirect_to_dir(url)
+        } else {
+            not_found()
+        };
     }
     if !meta.is_file() {
         return not_found();
@@ -159,9 +174,13 @@ pub async fn serve_static(state: &AppState, site: &str, method: &Method, headers
                 };
                 let res = rep.respond_bytes(page, method, headers);
                 // A page load: a GET that showed the page (a 304 still did).
-                if method == Method::GET && matches!(res.status(), StatusCode::OK | StatusCode::NOT_MODIFIED) {
+                if method == Method::GET
+                    && matches!(res.status(), StatusCode::OK | StatusCode::NOT_MODIFIED)
+                {
                     let name = rel.to_string_lossy();
-                    state.stats().record(site, Kind::Page, &name, Duration::ZERO, false);
+                    state
+                        .stats()
+                        .record(site, Kind::Page, &name, Duration::ZERO, false);
                 }
                 res
             }
@@ -309,10 +328,16 @@ impl Representation {
             }
             ByteRange::Partial { start, end } => {
                 h.insert(header::CONTENT_TYPE, self.content_type.clone());
-                h.insert(header::CONTENT_RANGE, header_value(format!("bytes {start}-{end}/{size}")));
+                h.insert(
+                    header::CONTENT_RANGE,
+                    header_value(format!("bytes {start}-{end}/{size}")),
+                );
             }
             ByteRange::Unsatisfiable => {
-                h.insert(header::CONTENT_RANGE, header_value(format!("bytes */{size}")));
+                h.insert(
+                    header::CONTENT_RANGE,
+                    header_value(format!("bytes */{size}")),
+                );
             }
         }
         h.insert(header::CONTENT_LENGTH, HeaderValue::from(length));
@@ -328,7 +353,9 @@ impl Representation {
         let body = match range {
             _ if *method == Method::HEAD => Body::empty(),
             // Bounds were checked against `size` by parse_range.
-            ByteRange::Partial { start, end } => Body::from(bytes.slice(start as usize..=end as usize)),
+            ByteRange::Partial { start, end } => {
+                Body::from(bytes.slice(start as usize..=end as usize))
+            }
             ByteRange::Full => Body::from(bytes),
             ByteRange::Unsatisfiable => Body::empty(),
         };
@@ -336,7 +363,13 @@ impl Representation {
     }
 
     /// Respond with (part of) the file at `path`, streamed.
-    async fn respond_file(&self, path: &Path, size: u64, method: &Method, headers: &HeaderMap) -> io::Result<Res> {
+    async fn respond_file(
+        &self,
+        path: &Path,
+        size: u64,
+        method: &Method,
+        headers: &HeaderMap,
+    ) -> io::Result<Res> {
         let Some(range) = self.plan(method, headers, size) else {
             return Ok(self.base(StatusCode::NOT_MODIFIED, Body::empty()));
         };
@@ -499,8 +532,16 @@ mod tests {
         assert_eq!(r("bytes=19-100"), Partial { start: 19, end: 19 });
         assert_eq!(r("bytes=-50"), Partial { start: 0, end: 19 });
         assert_eq!(r("BYTES = 1 - 2"), Partial { start: 1, end: 2 });
-        assert_eq!(r("bytes=0-18446744073709551615"), Partial { start: 0, end: 19 });
-        for unsat in ["bytes=20-", "bytes=25-30", "bytes=-0", "bytes=18446744073709551615-"] {
+        assert_eq!(
+            r("bytes=0-18446744073709551615"),
+            Partial { start: 0, end: 19 }
+        );
+        for unsat in [
+            "bytes=20-",
+            "bytes=25-30",
+            "bytes=-0",
+            "bytes=18446744073709551615-",
+        ] {
             assert_eq!(r(unsat), Unsatisfiable, "{unsat}");
         }
         for full in [
@@ -550,7 +591,10 @@ mod tests {
         assert!(rep.not_modified(&h(&[("if-modified-since", &date)])));
         assert!(!rep.not_modified(&h(&[("if-modified-since", &earlier)])));
         // If-None-Match wins over If-Modified-Since.
-        assert!(!rep.not_modified(&h(&[("if-none-match", "\"x\""), ("if-modified-since", &date)])));
+        assert!(!rep.not_modified(&h(&[
+            ("if-none-match", "\"x\""),
+            ("if-modified-since", &date)
+        ])));
         assert!(!rep.not_modified(&h(&[("if-modified-since", "yesterday")])));
 
         assert!(rep.range_allowed(&h(&[])));

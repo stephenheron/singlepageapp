@@ -60,7 +60,11 @@ pub enum Verdict {
 
 impl LinkGate {
     pub fn cookie_name(&self, https: bool) -> &'static str {
-        if https { self.secure_cookie } else { self.cookie }
+        if https {
+            self.secure_cookie
+        } else {
+            self.cookie
+        }
     }
 
     /// The token for `name` at `generation`.
@@ -123,11 +127,16 @@ impl LinkGate {
                 state.config().auth_secret.clone(),
                 name.to_owned(),
             );
-            match blocking(move || self.generation(&storage, &n).map(|g| self.token(&secret, &n, g)))
-                .await
+            match blocking(move || {
+                self.generation(&storage, &n)
+                    .map(|g| self.token(&secret, &n, g))
+            })
+            .await
             {
                 Ok(t) => t,
-                Err(e) => return Verdict::Respond(http::internal_error(&format!("{}: {e}", self.tag))),
+                Err(e) => {
+                    return Verdict::Respond(http::internal_error(&format!("{}: {e}", self.tag)));
+                }
             }
         };
         let valid = |t: &str| !t.is_empty() && secret_equals(t, &expected);

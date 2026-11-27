@@ -285,7 +285,10 @@ mod tests {
         let cut = truncate_log_message(&long);
         assert_eq!(
             cut,
-            format!("{}… [truncated 7 bytes]", "x".repeat(MAX_LOG_MESSAGE_BYTES - 1))
+            format!(
+                "{}… [truncated 7 bytes]",
+                "x".repeat(MAX_LOG_MESSAGE_BYTES - 1)
+            )
         );
     }
 }

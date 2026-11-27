@@ -23,7 +23,8 @@ pub struct TrustedProxies(Vec<IpNet>);
 
 /// The default: loopback, RFC 1918 private IPv4 and IPv6 unique-local
 /// addresses (Docker networks included).
-pub const DEFAULT_TRUSTED_PROXIES: &str = "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7";
+pub const DEFAULT_TRUSTED_PROXIES: &str =
+    "127.0.0.0/8,::1/128,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,fc00::/7";
 
 impl TrustedProxies {
     /// Comma-separated CIDRs or bare addresses; empty (or only commas and
@@ -105,7 +106,10 @@ pub fn client(headers: &HeaderMap, peer: Option<SocketAddr>, trusted: &TrustedPr
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.split(',').next())
         .is_some_and(|p| p.trim().eq_ignore_ascii_case("https"));
-    Client { ip: Some(ip), https }
+    Client {
+        ip: Some(ip),
+        https,
+    }
 }
 
 #[cfg(test)]
@@ -117,10 +121,25 @@ mod tests {
     fn default_ranges_parse() {
         let t = TrustedProxies::default_ranges();
         assert_eq!(t.0.len(), 6);
-        for ip in ["127.0.0.1", "::1", "::ffff:127.0.0.1", "10.0.0.5", "172.18.0.2", "192.168.1.1", "fd00::1"] {
+        for ip in [
+            "127.0.0.1",
+            "::1",
+            "::ffff:127.0.0.1",
+            "10.0.0.5",
+            "172.18.0.2",
+            "192.168.1.1",
+            "fd00::1",
+        ] {
             assert!(t.contains(ip.parse().expect("ip")), "{ip}");
         }
-        for ip in ["203.0.113.1", "172.32.0.1", "172.15.255.255", "::ffff:8.8.8.8", "fe80::1", "2001:db8::1"] {
+        for ip in [
+            "203.0.113.1",
+            "172.32.0.1",
+            "172.15.255.255",
+            "::ffff:8.8.8.8",
+            "fe80::1",
+            "2001:db8::1",
+        ] {
             assert!(!t.contains(ip.parse().expect("ip")), "{ip}");
         }
     }
@@ -163,21 +182,45 @@ mod tests {
         assert_eq!(ip(&[], proxy).as_deref(), Some("172.18.0.3"));
         assert_eq!(ip(&["203.0.113.5"], proxy).as_deref(), Some("203.0.113.5"));
         // A prepended (spoofed) entry is ignored: the rightmost untrusted one wins.
-        assert_eq!(ip(&["198.51.100.7, 203.0.113.5"], proxy).as_deref(), Some("203.0.113.5"));
+        assert_eq!(
+            ip(&["198.51.100.7, 203.0.113.5"], proxy).as_deref(),
+            Some("203.0.113.5")
+        );
         // Trusted hops are skipped.
-        assert_eq!(ip(&["203.0.113.5, 10.0.0.5, 127.0.0.1"], proxy).as_deref(), Some("203.0.113.5"));
+        assert_eq!(
+            ip(&["203.0.113.5, 10.0.0.5, 127.0.0.1"], proxy).as_deref(),
+            Some("203.0.113.5")
+        );
         // All trusted: the leftmost.
-        assert_eq!(ip(&["10.1.1.1, 192.168.0.9"], proxy).as_deref(), Some("10.1.1.1"));
+        assert_eq!(
+            ip(&["10.1.1.1, 192.168.0.9"], proxy).as_deref(),
+            Some("10.1.1.1")
+        );
         // Repeated headers form one list.
-        assert_eq!(ip(&["203.0.113.1", "203.0.113.2"], proxy).as_deref(), Some("203.0.113.2"));
+        assert_eq!(
+            ip(&["203.0.113.1", "203.0.113.2"], proxy).as_deref(),
+            Some("203.0.113.2")
+        );
         // Canonical forms: case, IPv4-mapped.
-        assert_eq!(ip(&[" 2001:DB8::1 "], proxy).as_deref(), Some("2001:db8::1"));
-        assert_eq!(ip(&["::ffff:203.0.113.9"], proxy).as_deref(), Some("203.0.113.9"));
+        assert_eq!(
+            ip(&[" 2001:DB8::1 "], proxy).as_deref(),
+            Some("2001:db8::1")
+        );
+        assert_eq!(
+            ip(&["::ffff:203.0.113.9"], proxy).as_deref(),
+            Some("203.0.113.9")
+        );
         // A non-address stops the walk at the hop before it.
-        assert_eq!(ip(&["203.0.113.5, junk"], proxy).as_deref(), Some("172.18.0.3"));
+        assert_eq!(
+            ip(&["203.0.113.5, junk"], proxy).as_deref(),
+            Some("172.18.0.3")
+        );
         assert_eq!(ip(&["junk, 10.0.0.9"], proxy).as_deref(), Some("10.0.0.9"));
         // An untrusted peer's headers are ignored.
-        assert_eq!(ip(&["203.0.113.5"], public).as_deref(), Some("198.51.100.20"));
+        assert_eq!(
+            ip(&["203.0.113.5"], public).as_deref(),
+            Some("198.51.100.20")
+        );
         assert_eq!(client(&HeaderMap::new(), None, &trusted).ip, None);
         // Trusting nothing ignores the headers even from loopback.
         let none = TrustedProxies::parse("").expect("parse");
@@ -193,7 +236,8 @@ mod tests {
         let trusted = TrustedProxies::default_ranges();
         let proxy: SocketAddr = "10.0.0.2:1".parse().expect("addr");
         let public: SocketAddr = "198.51.100.20:1".parse().expect("addr");
-        let https = |proto: Option<&str>, peer| client(&headers(&[], proto), Some(peer), &trusted).https;
+        let https =
+            |proto: Option<&str>, peer| client(&headers(&[], proto), Some(peer), &trusted).https;
         assert!(https(Some("https"), proxy));
         assert!(https(Some(" HTTPS , http"), proxy));
         assert!(!https(Some("http, https"), proxy));

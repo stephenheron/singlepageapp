@@ -11,8 +11,8 @@ use std::path::PathBuf;
 use singlepage_sandbox::{HostError, SandboxHost};
 
 use crate::env::EnvCache;
-use crate::storage::{KvClass, StorageError, Storage};
 use crate::sites;
+use crate::storage::{KvClass, Storage, StorageError};
 
 pub struct ServerHost {
     sites_dir: PathBuf,

@@ -209,7 +209,9 @@ impl Config {
         let env = Env(&lookup);
 
         let port = env.parse("PORT", 3000u16, "an integer port in 0..=65535", |_| true)?;
-        let base_domain = env.get("BASE_DOMAIN")?.unwrap_or_else(|| "localhost".to_owned());
+        let base_domain = env
+            .get("BASE_DOMAIN")?
+            .unwrap_or_else(|| "localhost".to_owned());
 
         let app_token = env.get("SINGLEPAGE_APP_TOKEN")?.unwrap_or_default();
         if app_token.is_empty() {
@@ -302,7 +304,8 @@ impl Config {
         )?);
 
         let unsafe_test_fetch_hosts = singlepage_sandbox::SandboxConfig::parse_test_fetch_hosts(
-            &env.get("SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS")?.unwrap_or_default(),
+            &env.get("SINGLEPAGE_UNSAFE_TEST_FETCH_HOSTS")?
+                .unwrap_or_default(),
         );
 
         let max_contexts = match env.get("SINGLEPAGE_MAX_CONTEXTS")? {
@@ -395,9 +398,12 @@ impl<F: Fn(&str) -> Option<OsString>> Env<'_, F> {
     }
 
     fn rate(&self, var: &'static str, default: f64) -> Result<f64, ConfigError> {
-        self.parse(var, default, "a positive number of requests per second", |r: &f64| {
-            r.is_finite() && *r > 0.0
-        })
+        self.parse(
+            var,
+            default,
+            "a positive number of requests per second",
+            |r: &f64| r.is_finite() && *r > 0.0,
+        )
     }
 
     fn burst(&self, var: &'static str, default: u32) -> Result<u32, ConfigError> {
@@ -508,13 +514,7 @@ mod tests {
                 user_bytes: 13,
             }
         );
-        assert_eq!(
-            c.rate_limits.r#fn,
-            RateLimit {
-                rps: 0.5,
-                burst: 1
-            }
-        );
+        assert_eq!(c.rate_limits.r#fn, RateLimit { rps: 0.5, burst: 1 });
     }
 
     #[test]
@@ -522,8 +522,11 @@ mod tests {
         let c =
             cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_SITES_DIR", "")]).expect("config");
         assert_eq!(c.sites_dir, PathBuf::from("/work/sites"));
-        let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_SITES_DIR", "/srv/x")])
-            .expect("config");
+        let c = cfg(&[
+            ("SINGLEPAGE_APP_TOKEN", "t"),
+            ("SINGLEPAGE_SITES_DIR", "/srv/x"),
+        ])
+        .expect("config");
         assert_eq!(c.sites_dir, PathBuf::from("/srv/x"));
     }
 
@@ -554,7 +557,10 @@ mod tests {
             let err = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), (var, bad)])
                 .expect_err(&format!("{var}={bad:?}"));
             let msg = err.to_string();
-            assert!(msg.starts_with(&format!("{var}={bad:?} is invalid: expected ")), "{msg}");
+            assert!(
+                msg.starts_with(&format!("{var}={bad:?} is invalid: expected ")),
+                "{msg}"
+            );
         }
     }
 
@@ -591,8 +597,11 @@ mod tests {
         .expect("config");
         let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
         assert_eq!(c.public_ips, vec![ip("203.0.113.10"), ip("2001:db8::1")]);
-        let mapped = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_PUBLIC_IPS", "::ffff:203.0.113.10")])
-            .expect("config");
+        let mapped = cfg(&[
+            ("SINGLEPAGE_APP_TOKEN", "t"),
+            ("SINGLEPAGE_PUBLIC_IPS", "::ffff:203.0.113.10"),
+        ])
+        .expect("config");
         assert_eq!(mapped.public_ips, vec![ip("203.0.113.10")]);
         assert_eq!(
             c.unsafe_test_dns.get("a.example"),
@@ -672,28 +681,49 @@ mod tests {
         };
         // BASE_DOMAIN (localhost here), with the port the client used.
         assert_eq!(origin(None, false), ("http".into(), "localhost".into()));
-        assert_eq!(origin(Some("localhost:3000"), false), ("http".into(), "localhost:3000".into()));
-        assert_eq!(origin(Some("127.0.0.1:8080"), true), ("https".into(), "localhost:8080".into()));
-        assert_eq!(origin(Some("[::1]:9"), false), ("http".into(), "localhost:9".into()));
-        assert_eq!(origin(Some("other.example"), true), ("https".into(), "localhost".into()));
+        assert_eq!(
+            origin(Some("localhost:3000"), false),
+            ("http".into(), "localhost:3000".into())
+        );
+        assert_eq!(
+            origin(Some("127.0.0.1:8080"), true),
+            ("https".into(), "localhost:8080".into())
+        );
+        assert_eq!(
+            origin(Some("[::1]:9"), false),
+            ("http".into(), "localhost:9".into())
+        );
+        assert_eq!(
+            origin(Some("other.example"), true),
+            ("https".into(), "localhost".into())
+        );
     }
 
     #[test]
     fn trusted_proxies() {
         let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t")]).expect("config");
         assert_eq!(c.trusted_proxies, TrustedProxies::default_ranges());
-        let c = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_TRUSTED_PROXIES", "")])
-            .expect("config");
+        let c = cfg(&[
+            ("SINGLEPAGE_APP_TOKEN", "t"),
+            ("SINGLEPAGE_TRUSTED_PROXIES", ""),
+        ])
+        .expect("config");
         assert!(!c.trusted_proxies.contains("127.0.0.1".parse().expect("ip")));
         let c = cfg(&[
             ("SINGLEPAGE_APP_TOKEN", "t"),
             ("SINGLEPAGE_TRUSTED_PROXIES", "203.0.113.0/24, 2001:db8::1"),
         ])
         .expect("config");
-        assert!(c.trusted_proxies.contains("203.0.113.7".parse().expect("ip")));
+        assert!(
+            c.trusted_proxies
+                .contains("203.0.113.7".parse().expect("ip"))
+        );
         assert!(!c.trusted_proxies.contains("10.0.0.1".parse().expect("ip")));
-        let err = cfg(&[("SINGLEPAGE_APP_TOKEN", "t"), ("SINGLEPAGE_TRUSTED_PROXIES", "10.0.0.0/40")])
-            .expect_err("bad cidr");
+        let err = cfg(&[
+            ("SINGLEPAGE_APP_TOKEN", "t"),
+            ("SINGLEPAGE_TRUSTED_PROXIES", "10.0.0.0/40"),
+        ])
+        .expect_err("bad cidr");
         assert_eq!(
             err.to_string(),
             r#"SINGLEPAGE_TRUSTED_PROXIES="10.0.0.0/40" is invalid: expected comma-separated IP addresses or CIDR ranges"#

@@ -11,15 +11,17 @@ use axum::http::request::Parts;
 use axum::http::{HeaderMap, Method, StatusCode, Version, header};
 use url::Url;
 
+use crate::access::{self, Mode};
+use crate::events::Refused;
 use crate::http::{self, Res};
 use crate::identity::{self, Identity};
+use crate::proxy::{self, Client};
 use crate::ratelimit::{self, Category};
 use crate::reserved::{self, Reserved};
-use crate::events::Refused;
-use crate::proxy::{self, Client};
 use crate::state::AppState;
-use crate::access::{self, Mode};
-use crate::{apex, api, events, functions, inject, kv_route, link_gate, preview, sites, static_files};
+use crate::{
+    apex, api, events, functions, inject, kv_route, link_gate, preview, sites, static_files,
+};
 
 pub fn router(state: AppState) -> Router {
     // Body extractors added in later phases inherit the global cap (axum's own
@@ -185,7 +187,9 @@ fn rate_limited(state: &AppState, category: Category, client: Client, site: &str
         Category::Fn => limits.r#fn,
         Category::Write => limits.write,
     };
-    let ip = client.ip.map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
+    let ip = client
+        .ip
+        .map_or_else(|| "unknown".to_owned(), |ip| ip.to_string());
     let key = format!("{}:{ip}:{site}", category.as_str());
     (!state.rate_limiter().allow(&key, limit)).then(ratelimit::limited_response)
 }
@@ -217,9 +221,7 @@ async fn site_route(
             identity::handle_me(state, site, &identity.id, method, headers, body, pathname).await
         }
         Some(Reserved::Kv) => {
-            if is_write
-                && let Some(limited) = rate_limited(state, Category::Write, client, site)
-            {
+            if is_write && let Some(limited) = rate_limited(state, Category::Write, client, site) {
                 return limited;
             }
             let raw_key = pathname.strip_prefix("/__kv/");
@@ -244,8 +246,10 @@ async fn site_route(
 async fn events_upgrade(state: &AppState, site: &str, client: Client, parts: &mut Parts) -> Res {
     let Ok(ws) = WebSocketUpgrade::from_request_parts(parts, &()).await else {
         let mut res = http::error(StatusCode::UPGRADE_REQUIRED, "expected a WebSocket upgrade");
-        res.headers_mut()
-            .insert(header::UPGRADE, axum::http::HeaderValue::from_static("websocket"));
+        res.headers_mut().insert(
+            header::UPGRADE,
+            axum::http::HeaderValue::from_static("websocket"),
+        );
         return res;
     };
     if !origin_allowed(state, site, &parts.headers) {
@@ -257,10 +261,16 @@ async fn events_upgrade(state: &AppState, site: &str, client: Client, parts: &mu
     let registration = match state.events().register(site, client.ip) {
         Ok(r) => r,
         Err(Refused::TooManyFromAddress) => {
-            return http::error(StatusCode::TOO_MANY_REQUESTS, "too many event connections from this address");
+            return http::error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "too many event connections from this address",
+            );
         }
         Err(Refused::SiteFull) => {
-            return http::error(StatusCode::SERVICE_UNAVAILABLE, "too many event connections for this site");
+            return http::error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "too many event connections for this site",
+            );
         }
     };
     ws.max_message_size(events::MAX_TRANSPORT_MESSAGE_BYTES)
@@ -301,7 +311,9 @@ fn content_length(headers: &HeaderMap) -> Option<u64> {
 /// The Host header if it is a non-empty `host[:port]` authority with no
 /// userinfo (the URL parser then checks the host and port range).
 fn valid_host(raw: &[u8]) -> Option<&str> {
-    let host = std::str::from_utf8(raw).ok().filter(|h| !h.is_empty() && !h.contains('@'))?;
+    let host = std::str::from_utf8(raw)
+        .ok()
+        .filter(|h| !h.is_empty() && !h.contains('@'))?;
     host.parse::<axum::http::uri::Authority>().ok()?;
     Some(host)
 }

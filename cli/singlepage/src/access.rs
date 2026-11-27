@@ -28,7 +28,9 @@ pub async fn live_mode(api: &Api, cfg: &Config) -> anyhow::Result<String> {
     struct Access {
         mode: String,
     }
-    let res = api.call(Method::GET, &[&cfg.site, "access"], Body::None).await?;
+    let res = api
+        .call(Method::GET, &[&cfg.site, "access"], Body::None)
+        .await?;
     if res.status == StatusCode::NOT_FOUND {
         bail!("the server doesn't support private sites yet");
     }

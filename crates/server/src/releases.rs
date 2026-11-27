@@ -173,7 +173,9 @@ impl fmt::Display for ReleaseError {
         match self {
             ReleaseError::NoPreview => f.write_str("this site has no preview to promote"),
             ReleaseError::NotFound(id) => write!(f, "release {id} not found"),
-            ReleaseError::NothingBefore => f.write_str("there is no earlier release to roll back to"),
+            ReleaseError::NothingBefore => {
+                f.write_str("there is no earlier release to roll back to")
+            }
             ReleaseError::OverCap(cap) => write!(f, "release storage limit exceeded ({cap} bytes)"),
             ReleaseError::Corrupt(what) => write!(f, "release archive damaged: {what}"),
             ReleaseError::Io(e) => write!(f, "{e}"),
@@ -199,7 +201,11 @@ fn hash_file(path: &Path) -> io::Result<String> {
         }
         hasher.update(&buf[..n]);
     }
-    Ok(hasher.finalize().iter().map(|b| format!("{b:02x}")).collect())
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
 }
 
 /// A file left by an upload in progress (see [`crate::api::write_atomic`]).
@@ -348,7 +354,9 @@ impl Store {
         let path = self.manifests().join(format!("{id}.json"));
         let bytes = match std::fs::read(&path) {
             Ok(b) => b,
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Err(ReleaseError::NotFound(id)),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                return Err(ReleaseError::NotFound(id));
+            }
             Err(e) => return Err(e.into()),
         };
         serde_json::from_slice(&bytes)
@@ -654,7 +662,12 @@ pub fn rollback(
 }
 
 /// Record live as it is as a new release.
-pub fn snapshot(store: &Store, site_dir: &Path, note: Note, now_ms: i64) -> Result<Summary, ReleaseError> {
+pub fn snapshot(
+    store: &Store,
+    site_dir: &Path,
+    note: Note,
+    now_ms: i64,
+) -> Result<Summary, ReleaseError> {
     let files = store.store_slot(site_dir)?;
     let m = store.record(Source::Snapshot, None, note, files, now_ms)?;
     store.prune()?;
@@ -730,13 +743,19 @@ mod tests {
         assert!(dry.release.is_none());
         assert_eq!(dry.changes.added, ["server/fn.js"]);
         assert_eq!(dry.changes.changed, ["public/index.html"]);
-        assert!(s.store.ids().expect("ids").is_empty(), "a dry run stores nothing");
+        assert!(
+            s.store.ids().expect("ids").is_empty(),
+            "a dry run stores nothing"
+        );
 
         let out = promote_now(&s, "first");
         assert_eq!(out.release.as_ref().map(|r| r.id), Some(2));
         assert_eq!(s.store.load(1).expect("baseline").source, Source::Baseline);
         let m = s.store.load(2).expect("v2");
-        assert_eq!((m.source, m.message.as_deref()), (Source::Promote, Some("first")));
+        assert_eq!(
+            (m.source, m.message.as_deref()),
+            (Source::Promote, Some("first"))
+        );
         assert_eq!(read(&s.live, "public/index.html"), "v1");
         assert_eq!(read(&s.live, "server/fn.js"), "f");
         // Live's data and secrets are untouched; the preview's data stays put.
@@ -844,7 +863,9 @@ mod tests {
         assert_eq!(ids.last(), Some(&(RETENTION as u64 + 4)));
         let mut objects = 0;
         for d in std::fs::read_dir(s.store.objects()).expect("objects") {
-            objects += std::fs::read_dir(d.expect("dir").path()).expect("ls").count();
+            objects += std::fs::read_dir(d.expect("dir").path())
+                .expect("ls")
+                .count();
         }
         // One index.html per kept release; nothing else is left.
         assert_eq!(objects, RETENTION);

@@ -44,9 +44,9 @@ use subtle::ConstantTimeEq;
 
 use crate::config::MAX_KV_VALUE_BYTES;
 use crate::http::{self, Res};
-use crate::storage::{KvClass, StorageError};
 use crate::kv_route::{blocking, read_limited_body};
 use crate::state::AppState;
+use crate::storage::{KvClass, StorageError};
 
 /// The cookie's name over plain HTTP.
 pub const COOKIE_NAME: &str = "sp_uid";
@@ -55,7 +55,11 @@ pub const SECURE_COOKIE_NAME: &str = "__Host-sp_uid";
 
 /// The cookie name for a client on HTTPS or not.
 pub fn cookie_name(https: bool) -> &'static str {
-    if https { SECURE_COOKIE_NAME } else { COOKIE_NAME }
+    if https {
+        SECURE_COOKIE_NAME
+    } else {
+        COOKIE_NAME
+    }
 }
 /// Browsers clamp cookie lifetime to 400 days (RFC 6265bis), so that is the
 /// practical maximum.
@@ -96,10 +100,7 @@ pub fn verify(secret: &str, site: &str, cookie_value: &str) -> Option<String> {
 /// every `Cookie` header). `None` for no such cookie or more than one: a
 /// duplicate means another site planted one (see the module docs). Pairs the
 /// `cookie` crate can't parse (no `=`, an empty name) are skipped.
-pub fn read_cookie<'a>(
-    headers: impl IntoIterator<Item = &'a str>,
-    name: &str,
-) -> Option<&'a str> {
+pub fn read_cookie<'a>(headers: impl IntoIterator<Item = &'a str>, name: &str) -> Option<&'a str> {
     let mut values = headers
         .into_iter()
         .flat_map(Cookie::split_parse)
@@ -168,7 +169,8 @@ pub fn resolve_identity(
     site: &str,
     https: bool,
 ) -> Result<Identity, getrandom::Error> {
-    if let Some(raw) = read_cookie(cookie_headers(headers), cookie_name(https)).filter(|v| !v.is_empty())
+    if let Some(raw) =
+        read_cookie(cookie_headers(headers), cookie_name(https)).filter(|v| !v.is_empty())
         && let Some(id) = verify(secret, site, raw)
     {
         return Ok(Identity {
@@ -222,7 +224,6 @@ pub async fn handle_me(
     body: Body,
     pathname: &str,
 ) -> Res {
-
     if pathname == "/__me" || pathname == "/__me/" {
         if method != Method::GET {
             return method_not_allowed();
@@ -300,7 +301,9 @@ pub async fn handle_me(
                     StatusCode::INSUFFICIENT_STORAGE,
                     r#"{"error":"storage quota exceeded"}"#.to_owned(),
                 ),
-                Err(StorageError::NotJson) => http::error(StatusCode::BAD_REQUEST, "value must be JSON"),
+                Err(StorageError::NotJson) => {
+                    http::error(StatusCode::BAD_REQUEST, "value must be JSON")
+                }
                 Err(e) => storage_error(&e),
             }
         }
@@ -464,9 +467,15 @@ mod tests {
 
         // HTTPS reads only the `__Host-` cookie, which no other site can set.
         let h = cookies(&format!("sp_uid={planted}; __Host-sp_uid={valid}"));
-        assert_eq!(resolve_identity(&secret, &h, "demo", true).expect("rng").id, "victim");
+        assert_eq!(
+            resolve_identity(&secret, &h, "demo", true).expect("rng").id,
+            "victim"
+        );
         let h = cookies(&format!("sp_uid={planted}"));
-        assert_ne!(resolve_identity(&secret, &h, "demo", true).expect("rng").id, "attacker");
+        assert_ne!(
+            resolve_identity(&secret, &h, "demo", true).expect("rng").id,
+            "attacker"
+        );
 
         // A duplicate (a domain-wide cookie beside the site's own) is ignored:
         // the visitor gets a fresh id, never the planted one.

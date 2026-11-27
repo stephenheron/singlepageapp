@@ -10,8 +10,7 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 
-const FIX: &str =
-    "run `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate -- --runtime`";
+const FIX: &str = "run `cargo run --manifest-path cli/Cargo.toml -p singlepage-bundler --example regenerate -- --runtime`";
 
 /// Must stay identical to `runtime_inputs_digest` in cli/bundler/src/regen.rs:
 /// SHA-256 over the files directly in `dir`, in name order, each as

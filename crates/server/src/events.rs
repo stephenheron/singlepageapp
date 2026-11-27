@@ -43,7 +43,6 @@ use axum::extract::ws::{CloseFrame, Message, Utf8Bytes, WebSocket};
 use serde::Serialize;
 use tokio::sync::{mpsc, oneshot};
 
-
 /// A committed KV write that clients may see.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KvChange<'a> {
@@ -311,7 +310,11 @@ impl EventHub {
     /// Register a socket for `site` from client address `ip`, unless that
     /// would exceed a cap. Done before the 101 goes out, so no frame sent
     /// after the client sees the socket open can be missed.
-    pub fn register(self: &Arc<Self>, site: &str, ip: Option<IpAddr>) -> Result<Registration, Refused> {
+    pub fn register(
+        self: &Arc<Self>,
+        site: &str,
+        ip: Option<IpAddr>,
+    ) -> Result<Registration, Refused> {
         let mut sockets = self.lock();
         if sockets.sites.get(site).map_or(0, HashMap::len) >= self.limits.per_site {
             return Err(Refused::SiteFull);
@@ -491,7 +494,10 @@ async fn close_with(socket: &mut WebSocket, (code, why): (u16, &'static str)) {
         code,
         reason: Utf8Bytes::from(why),
     }));
-    if matches!(tokio::time::timeout(SEND_TIMEOUT, socket.send(close)).await, Ok(Ok(()))) {
+    if matches!(
+        tokio::time::timeout(SEND_TIMEOUT, socket.send(close)).await,
+        Ok(Ok(()))
+    ) {
         let _ = tokio::time::timeout(Duration::from_secs(1), async {
             while let Some(Ok(m)) = socket.recv().await {
                 if matches!(m, Message::Close(_)) {
@@ -619,7 +625,10 @@ mod tests {
         let b: IpAddr = "203.0.113.2".parse().expect("ip");
         let a1 = hub.register("s", Some(a)).expect("a1");
         let _a2 = hub.register("t", Some(a)).expect("a2"); // per-address counts span sites
-        assert_eq!(hub.register("s", Some(a)).err(), Some(Refused::TooManyFromAddress));
+        assert_eq!(
+            hub.register("s", Some(a)).err(),
+            Some(Refused::TooManyFromAddress)
+        );
         let _b1 = hub.register("s", Some(b)).expect("b1");
         let _n = hub.register("s", None).expect("no address");
         assert_eq!(hub.register("s", Some(b)).err(), Some(Refused::SiteFull));

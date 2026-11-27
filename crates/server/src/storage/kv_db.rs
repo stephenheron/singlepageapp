@@ -345,7 +345,12 @@ fn keys(conn: &Connection, sql: &str) -> Result<Vec<String>, StorageError> {
 /// (the site's own keys, or all visitors' `user:*` keys) now exceeds its
 /// caps. The key cap only stops new keys, so a pool already over a lowered
 /// cap can still overwrite.
-fn check_totals(conn: &Connection, q: &KvQuota, key: &str, is_new: bool) -> Result<(), StorageError> {
+fn check_totals(
+    conn: &Connection,
+    q: &KvQuota,
+    key: &str,
+    is_new: bool,
+) -> Result<(), StorageError> {
     let user = key.starts_with(USER_PREFIX);
     let (pool, max_bytes, max_keys) = if user {
         ("user", q.user_pool_bytes, q.user_pool_rows)

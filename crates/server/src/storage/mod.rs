@@ -295,7 +295,10 @@ fn open_file(dir: &Path, schema: &Schema) -> Result<Connection, StorageError> {
             )));
         }
         if version != schema.version && !schema.also_reads.contains(&version) {
-            match schema.upgrade_path(version).filter(|_| version < schema.version) {
+            match schema
+                .upgrade_path(version)
+                .filter(|_| version < schema.version)
+            {
                 Some(steps) => upgrades = steps,
                 None => {
                     return Err(refuse(format!(
@@ -369,7 +372,8 @@ mod tests {
         c.execute_batch(sql).expect("seed");
         c.pragma_update(None, "application_id", TEST.application_id)
             .expect("id");
-        c.pragma_update(None, "user_version", version).expect("version");
+        c.pragma_update(None, "user_version", version)
+            .expect("version");
         path
     }
 
@@ -401,7 +405,11 @@ mod tests {
     #[test]
     fn earlier_versions_are_upgraded_step_by_step() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let path = seed(dir.path(), 1, "CREATE TABLE a (x); INSERT INTO a VALUES (7);");
+        let path = seed(
+            dir.path(),
+            1,
+            "CREATE TABLE a (x); INSERT INTO a VALUES (7);",
+        );
         open_file(dir.path(), &TEST).expect("open");
         assert_eq!(state(&path), (3, vec!["a".into(), "b".into(), "c".into()]));
         let kept: i64 = Connection::open(&path)
@@ -422,7 +430,10 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         // `c` already exists, so the 2 -> 3 step fails after 1 -> 2 committed.
         let path = seed(dir.path(), 1, "CREATE TABLE a (x); CREATE TABLE c (x);");
-        assert!(matches!(open_file(dir.path(), &TEST), Err(StorageError::Db(_))));
+        assert!(matches!(
+            open_file(dir.path(), &TEST),
+            Err(StorageError::Db(_))
+        ));
         assert_eq!(state(&path), (2, vec!["a".into(), "b".into(), "c".into()]));
     }
 

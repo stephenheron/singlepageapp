@@ -85,9 +85,11 @@ fn pragma(db: &Path, name: &str) -> i64 {
 /// A `usage` pool's row (`site` or `user`): (bytes, keys).
 fn usage(db: &Path, pool: &str) -> (i64, i64) {
     let c = Connection::open(db).expect("open");
-    c.query_row("SELECT bytes, keys FROM usage WHERE pool = ?", [pool], |r| {
-        Ok((r.get(0)?, r.get(1)?))
-    })
+    c.query_row(
+        "SELECT bytes, keys FROM usage WHERE pool = ?",
+        [pool],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )
     .expect("usage")
 }
 
@@ -335,12 +337,17 @@ fn upgrades_a_version_1_site_db_in_place() {
 
     let (st, _) = storage(dir.path(), DEFAULT_QUOTA);
     assert_eq!(
-        st.meta_get("old", "deploy_key_hash").expect("meta").as_deref(),
+        st.meta_get("old", "deploy_key_hash")
+            .expect("meta")
+            .as_deref(),
         Some("abc")
     );
     st.append_log("old", "cron", "log", "new").expect("log");
-    st.add_stats("old", &[tally(now_ms() / HOUR_MS, Kind::Page, "index.html", 1)])
-        .expect("stats");
+    st.add_stats(
+        "old",
+        &[tally(now_ms() / HOUR_MS, Kind::Page, "index.html", 1)],
+    )
+    .expect("stats");
     assert_eq!(pragma(&db, "user_version"), 2);
     assert_eq!(pragma(&db, "application_id"), 0x5350_7374);
     let c = Connection::open(&db).expect("open");
@@ -389,7 +396,10 @@ fn refuses_site_dbs_it_has_no_steps_for_and_leaves_them_untouched() {
         ),
     ] {
         let _ = std::fs::remove_file(&db);
-        Connection::open(&db).expect("open").execute_batch(seed).expect("seed");
+        Connection::open(&db)
+            .expect("open")
+            .execute_batch(seed)
+            .expect("seed");
         st.close_site("v");
         match st.meta_get("v", "k") {
             Err(StorageError::Schema { problem: p, .. }) => assert_eq!(p, problem),
@@ -541,26 +551,58 @@ fn client_writes_respect_the_class_at_write_time() {
     let (st, rec) = storage(dir.path(), DEFAULT_QUOTA);
 
     // Absent and readwrite keys: written, removed and announced.
-    assert_eq!(st.kv_client_set("c", "open", "1").expect("set"), ClientWrite::Done);
-    assert_eq!(st.kv_client_remove("c", "open").expect("rm"), ClientWrite::Done);
-    assert_eq!(st.kv_client_remove("c", "gone").expect("rm"), ClientWrite::Done);
+    assert_eq!(
+        st.kv_client_set("c", "open", "1").expect("set"),
+        ClientWrite::Done
+    );
+    assert_eq!(
+        st.kv_client_remove("c", "open").expect("rm"),
+        ClientWrite::Done
+    );
+    assert_eq!(
+        st.kv_client_remove("c", "gone").expect("rm"),
+        ClientWrite::Done
+    );
     assert_eq!(rec.take(), ["c set open=1", "c delete open"]);
 
     // A key the backend classified after the client's check (e.g. while the
     // request body was arriving) is refused and left unchanged.
-    st.kv_set("c", "ro", "\"backend\"", Some(KvClass::Readonly)).expect("set");
-    st.kv_set("c", "pv", "\"secret\"", Some(KvClass::Private)).expect("set");
+    st.kv_set("c", "ro", "\"backend\"", Some(KvClass::Readonly))
+        .expect("set");
+    st.kv_set("c", "pv", "\"secret\"", Some(KvClass::Private))
+        .expect("set");
     rec.take();
-    assert_eq!(st.kv_client_set("c", "ro", "2").expect("set"), ClientWrite::ReadOnly);
-    assert_eq!(st.kv_client_set("c", "pv", "2").expect("set"), ClientWrite::Private);
-    assert_eq!(st.kv_client_remove("c", "ro").expect("rm"), ClientWrite::ReadOnly);
-    assert_eq!(st.kv_client_remove("c", "pv").expect("rm"), ClientWrite::Private);
-    assert_eq!(st.kv_get("c", "ro").expect("get").as_deref(), Some("\"backend\""));
-    assert_eq!(st.kv_get("c", "pv").expect("get").as_deref(), Some("\"secret\""));
+    assert_eq!(
+        st.kv_client_set("c", "ro", "2").expect("set"),
+        ClientWrite::ReadOnly
+    );
+    assert_eq!(
+        st.kv_client_set("c", "pv", "2").expect("set"),
+        ClientWrite::Private
+    );
+    assert_eq!(
+        st.kv_client_remove("c", "ro").expect("rm"),
+        ClientWrite::ReadOnly
+    );
+    assert_eq!(
+        st.kv_client_remove("c", "pv").expect("rm"),
+        ClientWrite::Private
+    );
+    assert_eq!(
+        st.kv_get("c", "ro").expect("get").as_deref(),
+        Some("\"backend\"")
+    );
+    assert_eq!(
+        st.kv_get("c", "pv").expect("get").as_deref(),
+        Some("\"secret\"")
+    );
     assert!(rec.take().is_empty());
 
     // Validation and quotas still apply to client writes.
-    assert!(matches!(st.kv_client_set("c", "k", "not json"), Err(StorageError::NotJson)));
+    assert!(matches!(
+        st.kv_client_set("c", "k", "not json"),
+        Err(StorageError::NotJson)
+    ));
 }
 
 #[test]
@@ -734,13 +776,25 @@ fn tally(hour: i64, kind: Kind, name: &str, calls: i64) -> Tally {
 }
 
 /// `(period, kind, name, calls, errors, total_ms)` of each row.
-fn stat_rows(st: &Storage, site: &str, from_hour: i64, by: By) -> Vec<(String, String, String, i64, i64, i64)> {
+fn stat_rows(
+    st: &Storage,
+    site: &str,
+    from_hour: i64,
+    by: By,
+) -> Vec<(String, String, String, i64, i64, i64)> {
     st.stats(site, from_hour, by)
         .expect("stats")
         .into_iter()
-        .map(|StatsRow { period, kind, name, calls, errors, total_ms }| {
-            (period, kind, name, calls, errors, total_ms)
-        })
+        .map(
+            |StatsRow {
+                 period,
+                 kind,
+                 name,
+                 calls,
+                 errors,
+                 total_ms,
+             }| { (period, kind, name, calls, errors, total_ms) },
+        )
         .collect()
 }
 
@@ -756,10 +810,17 @@ fn stats_add_up_per_hour_and_sum_per_day() {
         hour,
         kind: Kind::Fn,
         name: "server/api/x.js".into(),
-        counts: Counts { calls, errors, total_ms },
+        counts: Counts {
+            calls,
+            errors,
+            total_ms,
+        },
     };
-    st.add_stats("s", &[tally(h, Kind::Page, "index.html", 3), fn_call(h, 2, 1, 50)])
-        .expect("add");
+    st.add_stats(
+        "s",
+        &[tally(h, Kind::Page, "index.html", 3), fn_call(h, 2, 1, 50)],
+    )
+    .expect("add");
     st.add_stats(
         "s",
         &[
@@ -774,8 +835,12 @@ fn stats_add_up_per_hour_and_sum_per_day() {
 
     let date = |d: i64| {
         let c = Connection::open_in_memory().expect("mem");
-        c.query_row("SELECT strftime('%Y-%m-%d', ? * 86400, 'unixepoch')", [d], |r| r.get::<_, String>(0))
-            .expect("date")
+        c.query_row(
+            "SELECT strftime('%Y-%m-%d', ? * 86400, 'unixepoch')",
+            [d],
+            |r| r.get::<_, String>(0),
+        )
+        .expect("date")
     };
     let (d0, d1) = (date(day), date(day + 1));
     let hourly = stat_rows(&st, "s", h, By::Hour);
@@ -803,9 +868,13 @@ fn stats_add_up_per_hour_and_sum_per_day() {
     assert_eq!(stat_rows(&st, "s", h + 2, By::Hour).len(), 2);
     // Day sums equal the hourly rows.
     let total = |rows: Vec<(String, String, String, i64, i64, i64)>| {
-        rows.iter().fold((0, 0, 0), |(c, e, t), r| (c + r.3, e + r.4, t + r.5))
+        rows.iter()
+            .fold((0, 0, 0), |(c, e, t), r| (c + r.3, e + r.4, t + r.5))
     };
-    assert_eq!(total(stat_rows(&st, "s", 0, By::Day)), total(stat_rows(&st, "s", 0, By::Hour)));
+    assert_eq!(
+        total(stat_rows(&st, "s", 0, By::Day)),
+        total(stat_rows(&st, "s", 0, By::Hour))
+    );
 }
 
 #[test]
@@ -834,10 +903,17 @@ fn stats_cap_names_per_hour_and_drop_old_rows() {
     let rows = stat_rows(&st, "s", 0, By::Hour);
     let find = |hour: i64, kind: &str, name: &str| {
         rows.iter()
-            .find(|r| r.0.ends_with(&format!("T{:02}:00Z", hour % 24)) && r.1 == kind && r.2 == name)
+            .find(|r| {
+                r.0.ends_with(&format!("T{:02}:00Z", hour % 24)) && r.1 == kind && r.2 == name
+            })
             .map(|r| r.3)
     };
-    assert_eq!(rows.iter().filter(|r| r.1 == "page" && r.0.ends_with(&format!("T{:02}:00Z", now % 24))).count(), 501);
+    assert_eq!(
+        rows.iter()
+            .filter(|r| r.1 == "page" && r.0.ends_with(&format!("T{:02}:00Z", now % 24)))
+            .count(),
+        501
+    );
     assert_eq!(find(now, "page", "(other)"), Some(5));
     assert_eq!(find(now, "page", "late.html"), None);
     assert_eq!(find(now, "page", "p7.html"), Some(2));
@@ -854,7 +930,8 @@ fn stats_cap_names_per_hour_and_drop_old_rows() {
             [old, old + 2],
         )
         .expect("seed");
-    st.add_stats("s", &[tally(now, Kind::Page, "index.html", 1)]).expect("add");
+    st.add_stats("s", &[tally(now, Kind::Page, "index.html", 1)])
+        .expect("add");
     let c = Connection::open(&db).expect("open");
     let names: Vec<String> = c
         .prepare("SELECT name FROM stats WHERE hour < ? ORDER BY hour")

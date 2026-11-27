@@ -25,7 +25,12 @@ pub fn content_type(path: &Path) -> HeaderValue {
         .iter()
         .find(|(e, _)| e.eq_ignore_ascii_case(ext))
         .map_or_else(
-            || mime_guess::from_ext(ext).first_or_octet_stream().essence_str().to_owned(),
+            || {
+                mime_guess::from_ext(ext)
+                    .first_or_octet_stream()
+                    .essence_str()
+                    .to_owned()
+            },
             |(_, t)| (*t).to_owned(),
         );
     let value = if essence.starts_with("text/") {

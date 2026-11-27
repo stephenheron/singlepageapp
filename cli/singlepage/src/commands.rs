@@ -101,7 +101,10 @@ pub async fn init(endpoint: Option<String>, private: bool) -> anyhow::Result<()>
     if let Some(a) = &access {
         body["access"] = a.clone();
     }
-    let site: CreatedSite = api.call(Method::POST, &[], Body::Json(body)).await?.json()?;
+    let site: CreatedSite = api
+        .call(Method::POST, &[], Body::Json(body))
+        .await?
+        .json()?;
     let private_link = if access.as_ref().and_then(serde_json::Value::as_str) == Some("link") {
         let deploy = Api::new(&endpoint, Token::Deploy, site.deploy_key.clone());
         Some(crate::access::link(&deploy, &site.name, false).await?)

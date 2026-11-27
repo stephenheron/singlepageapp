@@ -29,8 +29,8 @@ use std::sync::{Mutex, MutexGuard, OnceLock, RwLock};
 use axum::http::StatusCode;
 use serde::{Deserialize, Serialize};
 
-use crate::storage::{self, StorageError, Storage};
 use crate::state::AppState;
+use crate::storage::{self, Storage, StorageError};
 
 const META_KEY: &str = "custom_domains";
 
@@ -103,7 +103,6 @@ fn not_attached(domain: &str) -> DomainError {
 }
 
 // --- normalisation -------------------------------------------------------------
-
 
 /// `/^(?!-)[a-z0-9-]{1,63}(?<!-)$/`
 fn is_label(l: &str) -> bool {
@@ -320,7 +319,11 @@ pub fn parse_records(site: &str, raw: &str) -> Vec<DomainRecord> {
         .collect()
 }
 
-fn write_records(storage: &Storage, site: &str, records: &[DomainRecord]) -> Result<(), StorageError> {
+fn write_records(
+    storage: &Storage,
+    site: &str,
+    records: &[DomainRecord],
+) -> Result<(), StorageError> {
     let json = serde_json::to_string(records)
         .map_err(|e| StorageError::Io(std::io::Error::other(e.to_string())))?;
     storage.meta_set(site, META_KEY, &json)
@@ -441,7 +444,12 @@ impl DomainIndex {
     }
 
     /// False if the site didn't have it.
-    pub fn remove(&self, storage: &Storage, site: &str, domain: &str) -> Result<bool, StorageError> {
+    pub fn remove(
+        &self,
+        storage: &Storage,
+        site: &str,
+        domain: &str,
+    ) -> Result<bool, StorageError> {
         let mut owners = self.owners();
         let records = read_records(storage, site)?;
         let next: Vec<DomainRecord> = records
@@ -531,7 +539,12 @@ impl DomainIndex {
         if ips.is_empty() {
             return fail(&ips, &expected, "no A/AAAA records yet".into());
         }
-        let stray = text(&ips.iter().copied().filter(|ip| !expected.contains(ip)).collect::<Vec<_>>());
+        let stray = text(
+            &ips.iter()
+                .copied()
+                .filter(|ip| !expected.contains(ip))
+                .collect::<Vec<_>>(),
+        );
         if !stray.is_empty() {
             let error = format!("points at {}, not this server", stray.join(", "));
             return fail(&ips, &expected, error);
@@ -599,7 +612,9 @@ async fn blocking<T: Send + 'static>(
     let st = state.clone();
     match tokio::task::spawn_blocking(move || f(st.domains(), st.storage())).await {
         Ok(r) => r,
-        Err(e) => Err(DomainError::Storage(StorageError::Io(std::io::Error::other(e)))),
+        Err(e) => Err(DomainError::Storage(StorageError::Io(
+            std::io::Error::other(e),
+        ))),
     }
 }
 

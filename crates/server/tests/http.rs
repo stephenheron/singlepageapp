@@ -274,18 +274,36 @@ async fn static_files_and_injection() {
 
     // Revalidation: the same ETag or a date at/after Last-Modified is a 304.
     let r = s
-        .req("GET", "demo.localhost", "/style.css", &[("If-None-Match", &etag)])
+        .req(
+            "GET",
+            "demo.localhost",
+            "/style.css",
+            &[("If-None-Match", &etag)],
+        )
         .await;
     assert_eq!((r.status, r.body.len()), (304, 0));
     assert_eq!(r.header("etag"), Some(etag.as_str()));
     let lm = s.get("demo.localhost", "/style.css").await;
-    let lm = lm.header("last-modified").expect("last-modified").to_owned();
+    let lm = lm
+        .header("last-modified")
+        .expect("last-modified")
+        .to_owned();
     let r = s
-        .req("GET", "demo.localhost", "/style.css", &[("If-Modified-Since", &lm)])
+        .req(
+            "GET",
+            "demo.localhost",
+            "/style.css",
+            &[("If-Modified-Since", &lm)],
+        )
         .await;
     assert_eq!(r.status, 304);
     let r = s
-        .req("GET", "demo.localhost", "/style.css", &[("If-None-Match", "\"other\"")])
+        .req(
+            "GET",
+            "demo.localhost",
+            "/style.css",
+            &[("If-None-Match", "\"other\"")],
+        )
         .await;
     assert_eq!(r.status, 200);
 
@@ -302,15 +320,25 @@ async fn static_files_and_injection() {
     // An injected page's ETag and length describe the page as served.
     let page = s.get("demo.localhost", "/").await;
     let etag = page.header("etag").expect("etag").to_owned();
-    assert_eq!(page.header("content-length"), Some(page.body.len().to_string().as_str()));
+    assert_eq!(
+        page.header("content-length"),
+        Some(page.body.len().to_string().as_str())
+    );
     let r = s
-        .req("GET", "demo.localhost", "/index.html", &[("If-None-Match", &etag)])
+        .req(
+            "GET",
+            "demo.localhost",
+            "/index.html",
+            &[("If-None-Match", &etag)],
+        )
         .await;
     assert_eq!(r.status, 304);
 
     // Only GET and HEAD.
     for method in ["POST", "PUT", "DELETE", "PATCH"] {
-        let r = s.send(method, "demo.localhost", "/style.css", &[], b"x").await;
+        let r = s
+            .send(method, "demo.localhost", "/style.css", &[], b"x")
+            .await;
         assert_eq!(r.status, 405, "{method}");
         assert_eq!(r.header("allow"), Some("GET, HEAD"));
         assert_eq!(r.text(), r#"{"error":"method not allowed"}"#);
@@ -328,23 +356,40 @@ async fn not_found_forbidden_and_errors() {
     let forbidden = r#"{"error":"forbidden"}"#;
     for (target, status, body) in [
         ("/nope.txt", 404, not_found),
-        ("/../.env", 404, not_found),     // dot segments resolve in the URL first
+        ("/../.env", 404, not_found), // dot segments resolve in the URL first
         ("/%2e%2e/.env", 404, not_found), // ...encoded ones too
-        ("/..%2F.env", 403, forbidden),   // but %2F only after decoding
+        ("/..%2F.env", 403, forbidden), // but %2F only after decoding
         ("/sub%2F..%2F..%2F.env", 403, forbidden),
-        ("/%zz", 400, r#"{"error":"malformed percent-encoding in path"}"#),
+        (
+            "/%zz",
+            400,
+            r#"{"error":"malformed percent-encoding in path"}"#,
+        ),
         ("/a%00b", 400, r#"{"error":"path contains a NUL byte"}"#),
     ] {
         let r = s.get("demo.localhost", target).await;
         assert_eq!((r.status, r.text().as_str()), (status, body), "{target}");
-        assert_eq!(r.header("content-type"), Some("application/json"), "{target}");
+        assert_eq!(
+            r.header("content-type"),
+            Some("application/json"),
+            "{target}"
+        );
     }
     let r = s.get("missing.localhost", "/").await;
-    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown site"}"#));
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (404, r#"{"error":"unknown site"}"#)
+    );
     let r = s.get("example.com", "/").await;
-    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown host"}"#));
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (404, r#"{"error":"unknown host"}"#)
+    );
     let r = s.get("LOCALHOST", "/").await; // the apex check is case-sensitive
-    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown host"}"#));
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (404, r#"{"error":"unknown host"}"#)
+    );
 }
 
 #[tokio::test]
@@ -423,7 +468,14 @@ async fn ranges() {
 async fn host_validation() {
     let s = Server::start(demo_site, &[]).await;
     // Every route needs a usable `host[:port]`.
-    for host in ["", "a b", "localhost:99999", "user@demo.localhost", "[::1", "a/b"] {
+    for host in [
+        "",
+        "a b",
+        "localhost:99999",
+        "user@demo.localhost",
+        "[::1",
+        "a/b",
+    ] {
         let r = s.get(host, "/up").await;
         assert_eq!(
             (r.status, r.text().as_str()),
@@ -491,7 +543,10 @@ async fn reserved_routes() {
     assert_eq!((r.status, r.header("set-cookie")), (404, None));
 
     let r = s.get("demo.localhost", "/__events").await;
-    assert_eq!((r.status, r.text().as_str()), (426, r#"{"error":"expected a WebSocket upgrade"}"#));
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (426, r#"{"error":"expected a WebSocket upgrade"}"#)
+    );
     // An incomplete handshake is not an upgrade either.
     let r = s
         .req(
@@ -501,11 +556,18 @@ async fn reserved_routes() {
             &[("Upgrade", "websocket")],
         )
         .await;
-    assert_eq!((r.status, r.text().as_str()), (426, r#"{"error":"expected a WebSocket upgrade"}"#));
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (426, r#"{"error":"expected a WebSocket upgrade"}"#)
+    );
     assert_eq!(r.header("set-cookie"), None);
     for path in ["/__fn", "/__fn/hello"] {
         let r = s.get("demo.localhost", path).await;
-        assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"not found"}"#), "{path}");
+        assert_eq!(
+            (r.status, r.text().as_str()),
+            (404, r#"{"error":"not found"}"#),
+            "{path}"
+        );
         assert!(
             r.header("set-cookie")
                 .is_some_and(|c| c.starts_with("sp_uid="))
@@ -513,7 +575,11 @@ async fn reserved_routes() {
     }
     for path in ["/", "/__fn/hello", "/__kv", "/__me", "/__events"] {
         let r = s.get("missing.localhost", path).await;
-        assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown site"}"#), "{path}");
+        assert_eq!(
+            (r.status, r.text().as_str()),
+            (404, r#"{"error":"unknown site"}"#),
+            "{path}"
+        );
         assert_eq!(r.header("set-cookie"), None, "{path}");
     }
     // Look-alikes are plain static paths.
@@ -541,7 +607,10 @@ async fn api_is_host_agnostic() {
         assert_eq!(r.status, 401);
     }
     // `/api` without the slash is not the API.
-    assert_eq!(s.get("demo.localhost", "/api").await.text(), r#"{"error":"not found"}"#);
+    assert_eq!(
+        s.get("demo.localhost", "/api").await.text(),
+        r#"{"error":"not found"}"#
+    );
 }
 
 #[tokio::test]
@@ -723,7 +792,10 @@ async fn site_lifecycle() {
         .collect();
     left.sort();
     assert_eq!(left, ["bom", "my-cool-site-1", "other"]);
-    assert_eq!(s.get(host, "/__kv/k").await.text(), r#"{"error":"unknown site"}"#);
+    assert_eq!(
+        s.get(host, "/__kv/k").await.text(),
+        r#"{"error":"unknown site"}"#
+    );
     assert_eq!(s.get(host, "/hello.txt").await.status, 404);
     let r = s.put_file(&name, &new_key, "public/x", b"x").await;
     assert_eq!(
@@ -813,7 +885,10 @@ async fn an_upload_finishing_after_its_site_is_deleted_does_not_recreate_it() {
         .expect("response within 5s")
         .expect("read");
     let r = Response::parse(&buf);
-    assert_eq!((r.status, r.text().as_str()), (404, r#"{"error":"unknown site"}"#));
+    assert_eq!(
+        (r.status, r.text().as_str()),
+        (404, r#"{"error":"unknown site"}"#)
+    );
     assert!(!sites.join(&name).exists());
 }
 
@@ -1192,7 +1267,10 @@ async fn stats_count_page_loads_and_function_calls() {
     // Six function requests fit the bucket; the seventh is a 429.
     let s = Server::start(
         |_| {},
-        &[("SINGLEPAGE_RL_FN_RPS", "0.001"), ("SINGLEPAGE_RL_FN_BURST", "6")],
+        &[
+            ("SINGLEPAGE_RL_FN_RPS", "0.001"),
+            ("SINGLEPAGE_RL_FN_BURST", "6"),
+        ],
     )
     .await;
     let (site, key) = s.create_site("counted").await;
@@ -1202,18 +1280,36 @@ async fn stats_count_page_loads_and_function_calls() {
         ("public/about/index.html", "<p>about</p>"),
         ("public/style.css", "p{}"),
         ("server/ok.js", "export default () => 'ok';"),
-        ("server/boom.js", "export default () => { throw new Error('boom'); };"),
-        ("server/busy.js", "export default (req, ctx) => ctx.json({}, { status: 503 });"),
-        ("server/gone.js", "export default (req, ctx) => ctx.json({}, { status: 404 });"),
+        (
+            "server/boom.js",
+            "export default () => { throw new Error('boom'); };",
+        ),
+        (
+            "server/busy.js",
+            "export default (req, ctx) => ctx.json({}, { status: 503 });",
+        ),
+        (
+            "server/gone.js",
+            "export default (req, ctx) => ctx.json({}, { status: 404 });",
+        ),
     ] {
-        assert_eq!(s.put_file(&site, &key, path, body.as_bytes()).await.status, 200, "{path}");
+        assert_eq!(
+            s.put_file(&site, &key, path, body.as_bytes()).await.status,
+            200,
+            "{path}"
+        );
     }
 
     // Page loads: GET 200 and 304, by resolved file.
     let first = s.get(&host, "/").await;
     assert_eq!(first.status, 200);
     let etag = first.header("etag").expect("etag").to_owned();
-    assert_eq!(s.req("GET", &host, "/", &[("If-None-Match", &etag)]).await.status, 304);
+    assert_eq!(
+        s.req("GET", &host, "/", &[("If-None-Match", &etag)])
+            .await
+            .status,
+        304
+    );
     assert_eq!(s.get(&host, "/index.html").await.status, 200);
     assert_eq!(s.get(&host, "/about/").await.status, 200);
     // Not page loads: HEAD, a redirect, an asset, a missing page.
@@ -1241,9 +1337,17 @@ async fn stats_count_page_loads_and_function_calls() {
         let s = &s;
         async move {
             let r = s
-                .req("GET", "localhost", &format!("/api/sites/{site}/stats{query}"), &[("Authorization", &auth)])
+                .req(
+                    "GET",
+                    "localhost",
+                    &format!("/api/sites/{site}/stats{query}"),
+                    &[("Authorization", &auth)],
+                )
                 .await;
-            (r.status, serde_json::from_slice::<serde_json::Value>(&r.body).unwrap_or_default())
+            (
+                r.status,
+                serde_json::from_slice::<serde_json::Value>(&r.body).unwrap_or_default(),
+            )
         }
     };
     // Read straight away: the route flushes what is pending first.
@@ -1254,7 +1358,10 @@ async fn stats_count_page_loads_and_function_calls() {
         .expect("rows")
         .iter()
         .map(|r| {
-            assert!(r["hour"].as_str().is_some_and(|h| h.ends_with(":00Z")), "{r}");
+            assert!(
+                r["hour"].as_str().is_some_and(|h| h.ends_with(":00Z")),
+                "{r}"
+            );
             assert!(r.get("day").is_none(), "{r}");
             (
                 r["kind"].as_str().expect("kind").to_owned(),
@@ -1297,11 +1404,21 @@ async fn stats_count_page_loads_and_function_calls() {
         assert_eq!(stats(query).await.0, status, "{query}");
     }
     let wrong = s
-        .req("GET", "localhost", &format!("/api/sites/{site}/stats"), &[("Authorization", "Bearer nope")])
+        .req(
+            "GET",
+            "localhost",
+            &format!("/api/sites/{site}/stats"),
+            &[("Authorization", "Bearer nope")],
+        )
         .await;
     assert_eq!(wrong.status, 401);
     let unknown = s
-        .req("GET", "localhost", "/api/sites/nobody/stats", &[("Authorization", &auth)])
+        .req(
+            "GET",
+            "localhost",
+            "/api/sites/nobody/stats",
+            &[("Authorization", &auth)],
+        )
         .await;
     assert_eq!(unknown.status, 404);
 }

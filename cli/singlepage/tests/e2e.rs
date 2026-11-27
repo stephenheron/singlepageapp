@@ -499,19 +499,31 @@ fn watch_deploys_to_the_preview_then_promote_and_rollback_move_live() {
         .find_map(|l| l.strip_prefix("Preview: "))
         .unwrap_or_else(|| panic!("no preview link: {out}"))
         .to_owned();
-    assert!(url.starts_with(&format!("http://preview--{site}.localhost:{}/?__preview=", server.port)), "{url}");
+    assert!(
+        url.starts_with(&format!(
+            "http://preview--{site}.localhost:{}/?__preview=",
+            server.port
+        )),
+        "{url}"
+    );
     let token = url.split("__preview=").nth(1).expect("token").to_owned();
     poll("preview page", WAIT, || {
-        preview_get(&server, &site, &token, "/").filter(|(s, b)| *s == 200 && b.contains("<h1>draft</h1>"))
+        preview_get(&server, &site, &token, "/")
+            .filter(|(s, b)| *s == 200 && b.contains("<h1>draft</h1>"))
     });
     // .env went to the site, and the preview reads it.
     poll("preview env", WAIT, || {
-        preview_get(&server, &site, &token, "/__fn/env").filter(|(_, b)| b.contains(r#""s":"shared""#))
+        preview_get(&server, &site, &token, "/__fn/env")
+            .filter(|(_, b)| b.contains(r#""s":"shared""#))
     });
     assert!(
-        preview_get(&server, &site, &token, "/__fn/env").is_some_and(|(_, b)| b.contains(r#""p":"1""#))
+        preview_get(&server, &site, &token, "/__fn/env")
+            .is_some_and(|(_, b)| b.contains(r#""p":"1""#))
     );
-    assert_eq!(preview_get(&server, &site, "wrong", "/").map(|r| r.0), Some(401));
+    assert_eq!(
+        preview_get(&server, &site, "wrong", "/").map(|r| r.0),
+        Some(401)
+    );
     // Live still has the starter page.
     let (_, live) = server.get(&site, "/").expect("live");
     assert!(live.contains("New site created by"), "{live}");
@@ -535,30 +547,51 @@ fn watch_deploys_to_the_preview_then_promote_and_rollback_move_live() {
     let (_, live) = server.get(&site, "/").expect("live");
     assert!(live.contains("<h1>draft</h1>"), "{live}");
     let (_, env) = server.get(&site, "/__fn/env").expect("live fn");
-    assert!(env.contains(r#""s":"shared""#) && env.contains(r#""p":null"#), "{env}");
+    assert!(
+        env.contains(r#""s":"shared""#) && env.contains(r#""p":null"#),
+        "{env}"
+    );
 
     let r = p.run(&["releases"], "", &[]);
     assert_eq!(r.code, Some(0), "{r:?}");
     let lines: Vec<&str> = r.stdout.lines().collect();
     assert!(lines[0].starts_with("   RELEASE  WHEN"), "{r:?}");
-    assert!(lines[1].starts_with("*  v2") && lines[1].contains("promote"), "{r:?}");
+    assert!(
+        lines[1].starts_with("*  v2") && lines[1].contains("promote"),
+        "{r:?}"
+    );
     assert!(lines[1].ends_with("first draft"), "{r:?}");
-    assert!(lines[2].starts_with("   v1") && lines[2].contains("baseline"), "{r:?}");
+    assert!(
+        lines[2].starts_with("   v1") && lines[2].contains("baseline"),
+        "{r:?}"
+    );
     if has_git {
-        assert!(lines[1].contains('+'), "the tree has uncommitted files: {r:?}");
+        assert!(
+            lines[1].contains('+'),
+            "the tree has uncommitted files: {r:?}"
+        );
     }
 
     let r = p.run(&["diff", "1", "v2"], "", &[]);
     assert_eq!(r.code, Some(0), "{r:?}");
-    assert!(r.stdout.contains("v1 → v2:") && r.stdout.contains("  + server/env.js"), "{r:?}");
+    assert!(
+        r.stdout.contains("v1 → v2:") && r.stdout.contains("  + server/env.js"),
+        "{r:?}"
+    );
 
     let r = p.run(&["releases", "show", "2"], "", &[]);
-    assert!(r.stdout.contains("v2 has 3 file(s):") && r.stdout.contains("public/index.html"), "{r:?}");
+    assert!(
+        r.stdout.contains("v2 has 3 file(s):") && r.stdout.contains("public/index.html"),
+        "{r:?}"
+    );
 
     let r = p.run(&["rollback", "-y"], "", &[]);
     assert_eq!(r.code, Some(0), "{r:?}");
     assert!(r.stdout.contains("back to v1 (baseline"), "{r:?}");
-    assert!(r.stdout.contains("✓ Live is now v3 (restored from v1)."), "{r:?}");
+    assert!(
+        r.stdout.contains("✓ Live is now v3 (restored from v1)."),
+        "{r:?}"
+    );
     let (_, live) = server.get(&site, "/").expect("live");
     assert!(live.contains("New site created by"), "{live}");
 
@@ -568,7 +601,10 @@ fn watch_deploys_to_the_preview_then_promote_and_rollback_move_live() {
 
     let r = p.run(&["preview", "delete"], "", &[]);
     assert_eq!(r.code, Some(0), "{r:?}");
-    assert_eq!(preview_get(&server, &site, &token, "/").map(|r| r.0), Some(404));
+    assert_eq!(
+        preview_get(&server, &site, &token, "/").map(|r| r.0),
+        Some(404)
+    );
     let r = p.run(&["promote", "-y"], "", &[]);
     assert_eq!(r.code, Some(1), "{r:?}");
     assert!(r.stderr.contains("no preview to promote"), "{r:?}");
@@ -580,7 +616,10 @@ fn stats_shows_what_the_server_counted() {
     let p = Project::new("stats");
     p.init(&server);
     let site = p.name.clone();
-    let key = p.creds()["deployKey"].as_str().expect("deploy key").to_owned();
+    let key = p.creds()["deployKey"]
+        .as_str()
+        .expect("deploy key")
+        .to_owned();
     let put = server.api(
         "PUT",
         &format!("/api/sites/{site}/files?path=server%2Fhi.js"),
@@ -597,8 +636,18 @@ fn stats_shows_what_the_server_counted() {
     assert_eq!(r.code, Some(0), "{r:?}");
     let lines: Vec<&str> = r.stdout.lines().collect();
     assert_eq!(lines[0], "Last 30 days (UTC)", "{r:?}");
-    assert!(lines.iter().any(|l| l.starts_with("  index.html") && l.ends_with(" 3")), "{r:?}");
-    assert!(lines.iter().any(|l| l.starts_with("  server/hi.js") && l.contains(" 1  0 ")), "{r:?}");
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("  index.html") && l.ends_with(" 3")),
+        "{r:?}"
+    );
+    assert!(
+        lines
+            .iter()
+            .any(|l| l.starts_with("  server/hi.js") && l.contains(" 1  0 ")),
+        "{r:?}"
+    );
 
     let r = p.run(&["stats", "--json", "--days", "1"], "", &[]);
     assert_eq!(r.code, Some(0), "{r:?}");
@@ -620,10 +669,17 @@ fn init_private_makes_a_private_site_and_going_public_always_asks() {
     let server = Server::start();
     let p = Project::new("private");
     let admin = [("SINGLEPAGE_APP_TOKEN", ADMIN)];
-    let r = p.run(&["init", "--private", "--endpoint", &server.endpoint()], "", &admin);
+    let r = p.run(
+        &["init", "--private", "--endpoint", &server.endpoint()],
+        "",
+        &admin,
+    );
     assert_eq!(r.code, Some(0), "{r:?}");
     let link_prefix = format!("http://{}.localhost:{}/?__access=", p.name, server.port);
-    assert!(r.stdout.contains("Private: only people with the link"), "{r:?}");
+    assert!(
+        r.stdout.contains("Private: only people with the link"),
+        "{r:?}"
+    );
     assert!(r.stdout.contains(&format!("Link: {link_prefix}")), "{r:?}");
     let cfg: serde_json::Value = serde_json::from_str(&p.read("singlepage.json")).expect("config");
     assert_eq!(cfg["access"], "link");
@@ -645,17 +701,30 @@ fn init_private_makes_a_private_site_and_going_public_always_asks() {
     // Going public through promote asks even with -y.
     let key = p.creds()["deployKey"].as_str().expect("key").to_owned();
     let preview_config = |access: &str| {
-        let path = format!("/api/sites/{}/files?path=singlepage.json&slot=preview", p.name);
+        let path = format!(
+            "/api/sites/{}/files?path=singlepage.json&slot=preview",
+            p.name
+        );
         let body = format!(r#"{{"access":"{access}"}}"#);
-        assert_eq!(server.api("PUT", &path, &key, body.as_bytes()).map(|r| r.0), Some(200));
+        assert_eq!(
+            server.api("PUT", &path, &key, body.as_bytes()).map(|r| r.0),
+            Some(200)
+        );
     };
-    let index = format!("/api/sites/{}/files?path=public/index.html&slot=preview", p.name);
-    assert_eq!(server.api("PUT", &index, &key, b"<p>hi</p>").map(|r| r.0), Some(200));
+    let index = format!(
+        "/api/sites/{}/files?path=public/index.html&slot=preview",
+        p.name
+    );
+    assert_eq!(
+        server.api("PUT", &index, &key, b"<p>hi</p>").map(|r| r.0),
+        Some(200)
+    );
     preview_config("public");
     let r = p.run(&["promote", "-y"], "", &[]);
     assert_eq!(r.code, Some(1), "{r:?}");
     assert!(
-        r.stdout.contains("Access: private (link only) → PUBLIC: anyone with the URL can open it"),
+        r.stdout
+            .contains("Access: private (link only) → PUBLIC: anyone with the URL can open it"),
         "{r:?}"
     );
     assert!(r.stdout.contains("asks even with -y"), "{r:?}");
@@ -672,8 +741,15 @@ fn init_private_makes_a_private_site_and_going_public_always_asks() {
     preview_config("link");
     let r = p.run(&["promote", "-y"], "", &[]);
     assert_eq!(r.code, Some(0), "{r:?}");
-    assert!(r.stdout.contains("Access: public → private (link only)"), "{r:?}");
-    assert!(r.stdout.contains(&format!("Live is now private. Link: {link_prefix}")), "{r:?}");
+    assert!(
+        r.stdout.contains("Access: public → private (link only)"),
+        "{r:?}"
+    );
+    assert!(
+        r.stdout
+            .contains(&format!("Live is now private. Link: {link_prefix}")),
+        "{r:?}"
+    );
     assert_eq!(server.get(&p.name, "/").map(|r| r.0), Some(401));
 
     // Rolling back to public asks too.

@@ -501,7 +501,11 @@ async fn a_call_writes_at_most_500_log_lines() {
         assert_eq!(call[0].message, "line 0");
         assert_eq!(call[499].message, "line 499");
         assert_eq!(call[500].level, "warn");
-        assert!(call[500].message.starts_with("log limit reached"), "{}", call[500].message);
+        assert!(
+            call[500].message.starts_with("log limit reached"),
+            "{}",
+            call[500].message
+        );
     }
 }
 

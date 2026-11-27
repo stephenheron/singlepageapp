@@ -178,9 +178,16 @@ fn show_access(change: Option<&AccessChange>) -> bool {
 }
 
 /// After a change to private: the link, since a fresh browser now gets a 401.
-async fn print_link_if_private(api: &Api, cfg: &Config, change: Option<&AccessChange>) -> anyhow::Result<()> {
+async fn print_link_if_private(
+    api: &Api,
+    cfg: &Config,
+    change: Option<&AccessChange>,
+) -> anyhow::Result<()> {
     if change.is_some_and(AccessChange::makes_private) {
-        println!("  Live is now private. Link: {}", crate::access::link(api, &cfg.site, false).await?);
+        println!(
+            "  Live is now private. Link: {}",
+            crate::access::link(api, &cfg.site, false).await?
+        );
     }
     Ok(())
 }
@@ -273,7 +280,10 @@ pub fn git_info() -> Option<serde_json::Value> {
 /// Ask `question [y/N]`; true only for yes.
 fn confirm(question: &str) -> bool {
     matches!(
-        prompt(&format!("{question} [y/N]")).as_deref().map(str::to_ascii_lowercase).as_deref(),
+        prompt(&format!("{question} [y/N]"))
+            .as_deref()
+            .map(str::to_ascii_lowercase)
+            .as_deref(),
         Some("y" | "yes")
     )
 }
@@ -286,10 +296,17 @@ async fn list(api: &Api, cfg: &Config) -> anyhow::Result<List> {
 
 async fn manifest(api: &Api, cfg: &Config, id: u64) -> anyhow::Result<Manifest> {
     let res = api
-        .call(Method::GET, &[&cfg.site, "releases", &id.to_string()], Body::None)
+        .call(
+            Method::GET,
+            &[&cfg.site, "releases", &id.to_string()],
+            Body::None,
+        )
         .await?;
     if res.status == StatusCode::NOT_FOUND {
-        bail!("there is no release {} (`singlepage releases` lists them)", v(id));
+        bail!(
+            "there is no release {} (`singlepage releases` lists them)",
+            v(id)
+        );
     }
     res.json()
 }
@@ -300,7 +317,11 @@ pub async fn promote(message: Option<String>, yes: bool) -> anyhow::Result<()> {
     let (cfg, api) = deploy_api()?;
     let path = [cfg.site.as_str(), "promote"];
     let dry: Outcome = match api
-        .call(Method::POST, &path, Body::Json(serde_json::json!({ "dryRun": true })))
+        .call(
+            Method::POST,
+            &path,
+            Body::Json(serde_json::json!({ "dryRun": true })),
+        )
         .await?
     {
         r if r.status == StatusCode::CONFLICT => bail!(
@@ -322,7 +343,10 @@ pub async fn promote(message: Option<String>, yes: bool) -> anyhow::Result<()> {
     if let Some(g) = git_info() {
         body["git"] = g;
     }
-    let out: Outcome = api.call(Method::POST, &path, Body::Json(body)).await?.json()?;
+    let out: Outcome = api
+        .call(Method::POST, &path, Body::Json(body))
+        .await?
+        .json()?;
     let release = out.release.map(|r| r.id).unwrap_or_default();
     println!("✓ Released {} to {}", v(release), cfg.site_url()?);
     print_link_if_private(&api, &cfg, out.access.as_ref()).await?;
@@ -352,7 +376,11 @@ pub async fn rollback(to: Option<u64>, yes: bool) -> anyhow::Result<()> {
     let Some(target) = dry.target else {
         bail!("unexpected response from the server");
     };
-    println!("Rolling \"{}\" back to {}:", cfg.site, describe(&target, now));
+    println!(
+        "Rolling \"{}\" back to {}:",
+        cfg.site,
+        describe(&target, now)
+    );
     dry.changes.print("no file changes");
     let makes_public = show_access(dry.access.as_ref());
     if list(&api, &cfg).await?.live_dirty {
@@ -364,7 +392,10 @@ pub async fn rollback(to: Option<u64>, yes: bool) -> anyhow::Result<()> {
     if !approved("Roll back?", yes, makes_public) {
         bail!("not rolled back");
     }
-    let out: Outcome = api.call(Method::POST, &path, Body::Json(body)).await?.json()?;
+    let out: Outcome = api
+        .call(Method::POST, &path, Body::Json(body))
+        .await?
+        .json()?;
     let release = out.release.map(|r| r.id).unwrap_or_default();
     println!(
         "✓ Live is now {} (restored from {}).",
@@ -381,7 +412,12 @@ pub async fn releases(show: Option<u64>) -> anyhow::Result<()> {
     let (cfg, api) = deploy_api()?;
     if let Some(id) = show {
         let m = manifest(&api, &cfg, id).await?;
-        let width = m.files.values().map(|f| f.size.to_string().len()).max().unwrap_or(1);
+        let width = m
+            .files
+            .values()
+            .map(|f| f.size.to_string().len())
+            .max()
+            .unwrap_or(1);
         println!("{} has {} file(s):", v(m.id), m.files.len());
         for (path, f) in &m.files {
             println!("  {:>width$}  {path}", f.size);
@@ -390,7 +426,10 @@ pub async fn releases(show: Option<u64>) -> anyhow::Result<()> {
     }
     let l = list(&api, &cfg).await?;
     if l.releases.is_empty() {
-        println!("No releases yet for \"{}\". `singlepage promote` makes the first.", cfg.site);
+        println!(
+            "No releases yet for \"{}\". `singlepage promote` makes the first.",
+            cfg.site
+        );
         return Ok(());
     }
     let now = now_ms();
@@ -399,7 +438,11 @@ pub async fn releases(show: Option<u64>) -> anyhow::Result<()> {
         .iter()
         .map(|r| {
             [
-                if Some(r.id) == l.current { "*".into() } else { " ".into() },
+                if Some(r.id) == l.current {
+                    "*".into()
+                } else {
+                    " ".into()
+                },
                 v(r.id),
                 age(r.created_at, now),
                 source(r),
@@ -453,7 +496,10 @@ pub async fn diff_releases(a: u64, b: Option<u64>) -> anyhow::Result<()> {
             None => bail!("there are no releases yet"),
         },
     };
-    let (from, to) = (manifest(&api, &cfg, a).await?, manifest(&api, &cfg, b).await?);
+    let (from, to) = (
+        manifest(&api, &cfg, a).await?,
+        manifest(&api, &cfg, b).await?,
+    );
     println!("{} → {}:", v(a), v(b));
     diff(&from, &to).print("no file changes");
     Ok(())
@@ -494,7 +540,11 @@ pub async fn preview_link(api: &Api, cfg: &Config, rotate: bool) -> anyhow::Resu
     }
     let body = serde_json::json!({ "rotate": rotate });
     let link: Link = api
-        .call(Method::POST, &[&cfg.site, "preview", "link"], Body::Json(body))
+        .call(
+            Method::POST,
+            &[&cfg.site, "preview", "link"],
+            Body::Json(body),
+        )
         .await?
         .json()?;
     Ok(link.url)
@@ -512,11 +562,18 @@ pub async fn preview(cmd: PreviewCommand) -> anyhow::Result<()> {
         }
         PreviewCommand::Reset { from_live } => {
             let body = serde_json::json!({ "fromLive": from_live });
-            api.call(Method::POST, &[&cfg.site, "preview", "reset"], Body::Json(body))
-                .await?
-                .check()?;
+            api.call(
+                Method::POST,
+                &[&cfg.site, "preview", "reset"],
+                Body::Json(body),
+            )
+            .await?
+            .check()?;
             if from_live {
-                println!("✓ Reset the preview of \"{}\" to a copy of live (code and KV).", cfg.site);
+                println!(
+                    "✓ Reset the preview of \"{}\" to a copy of live (code and KV).",
+                    cfg.site
+                );
             } else {
                 println!("✓ Emptied the preview of \"{}\".", cfg.site);
             }
@@ -526,7 +583,10 @@ pub async fn preview(cmd: PreviewCommand) -> anyhow::Result<()> {
             api.call(Method::DELETE, &[&cfg.site, "preview"], Body::None)
                 .await?
                 .check()?;
-            println!("✓ Deleted the preview of \"{}\". Live is untouched.", cfg.site);
+            println!(
+                "✓ Deleted the preview of \"{}\". Live is untouched.",
+                cfg.site
+            );
         }
     }
     Ok(())
@@ -556,8 +616,14 @@ mod tests {
 
     #[test]
     fn diffs_manifests() {
-        let a = m(1, &[("public/a", "1"), ("public/b", "2"), ("server/x.js", "3")]);
-        let b = m(2, &[("public/a", "1"), ("public/b", "9"), ("cron/j.js", "4")]);
+        let a = m(
+            1,
+            &[("public/a", "1"), ("public/b", "2"), ("server/x.js", "3")],
+        );
+        let b = m(
+            2,
+            &[("public/a", "1"), ("public/b", "9"), ("cron/j.js", "4")],
+        );
         let c = diff(&a, &b);
         assert_eq!(c.added, ["cron/j.js"]);
         assert_eq!(c.changed, ["public/b"]);
@@ -571,7 +637,10 @@ mod tests {
 
     #[test]
     fn access_changes() {
-        let c = |b: &str, a: &str| AccessChange { before: b.into(), after: a.into() };
+        let c = |b: &str, a: &str| AccessChange {
+            before: b.into(),
+            after: a.into(),
+        };
         assert_eq!(c("public", "public").line(), None);
         assert_eq!(
             c("public", "link").line().as_deref(),
@@ -611,6 +680,9 @@ mod tests {
             }),
             files: 3,
         };
-        assert_eq!(describe(&s, 0), "v8 (rollback ← v4, just now, abcdef1+, \"launch\")");
+        assert_eq!(
+            describe(&s, 0),
+            "v8 (rollback ← v4, just now, abcdef1+, \"launch\")"
+        );
     }
 }

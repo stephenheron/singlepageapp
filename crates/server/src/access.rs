@@ -141,7 +141,12 @@ impl AccessIndex {
 
     /// A live site's mode (read from disk the first time it is asked for).
     pub fn mode(&self, site: &str) -> Mode {
-        if let Some(m) = self.modes.read().unwrap_or_else(|e| e.into_inner()).get(site) {
+        if let Some(m) = self
+            .modes
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(site)
+        {
             return *m;
         }
         let mode = read_mode(&self.sites_dir.join(site));
@@ -295,8 +300,14 @@ mod tests {
     fn cache_control_becomes_private() {
         assert_eq!(private_cache_control(None), "private");
         assert_eq!(private_cache_control(Some("no-cache")), "private, no-cache");
-        assert_eq!(private_cache_control(Some("public, max-age=60")), "private, max-age=60");
+        assert_eq!(
+            private_cache_control(Some("public, max-age=60")),
+            "private, max-age=60"
+        );
         assert_eq!(private_cache_control(Some("no-store")), "no-store");
-        assert_eq!(private_cache_control(Some("private, max-age=5")), "private, max-age=5");
+        assert_eq!(
+            private_cache_control(Some("private, max-age=5")),
+            "private, max-age=5"
+        );
     }
 }

@@ -45,7 +45,6 @@ pub mod functions;
 pub mod http;
 pub mod identity;
 pub mod inject;
-pub mod storage;
 pub mod kv_route;
 pub mod link_gate;
 pub mod memory;
@@ -58,8 +57,9 @@ pub mod reserved;
 pub mod sandbox_host;
 pub mod sites;
 pub mod state;
-pub mod stats;
 pub mod static_files;
+pub mod stats;
+pub mod storage;
 
 use std::future::Future;
 use std::io;

@@ -380,7 +380,10 @@ mod tests {
         assert_eq!(next("@annually").as_deref(), Some("2027-01-01T00:00:00Z"));
         // 2026-11-28 is a Saturday: the nearest weekday is Friday the 27th.
         assert_eq!(next("0 0 28W * *").as_deref(), Some("2026-11-27T00:00:00Z"));
-        assert_eq!(next("0 0 * * MON-FRI").as_deref(), Some("2026-11-26T00:00:00Z"));
+        assert_eq!(
+            next("0 0 * * MON-FRI").as_deref(),
+            Some("2026-11-26T00:00:00Z")
+        );
         // Both day fields restricted: either may match (the 1st, or a Friday).
         assert_eq!(next("0 0 1 * FRI").as_deref(), Some("2026-11-27T00:00:00Z"));
         // Mapped forms.

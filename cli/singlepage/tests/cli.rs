@@ -1109,7 +1109,12 @@ fn stats_by_day() {
         cli(&["stats"])
             .config("demo")
             .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
-            .route(Route::new("GET", "/api/sites/demo/stats?days=30&by=day", 200, stats_rows()))
+            .route(Route::new(
+                "GET",
+                "/api/sites/demo/stats?days=30&by=day",
+                200,
+                stats_rows()
+            ))
     );
 }
 
@@ -1119,7 +1124,12 @@ fn stats_json() {
         cli(&["stats", "--json", "--days", "7"])
             .config("demo")
             .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
-            .route(Route::new("GET", "/api/sites/demo/stats?days=7&by=day", 200, stats_rows()))
+            .route(Route::new(
+                "GET",
+                "/api/sites/demo/stats?days=7&by=day",
+                200,
+                stats_rows()
+            ))
     );
 }
 
@@ -1144,7 +1154,12 @@ fn stats_server_without_stats() {
         cli(&["stats"])
             .config("demo")
             .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
-            .route(Route::prefix("GET", "/api/sites/demo/stats", 404, json!({ "error": "not found" })))
+            .route(Route::prefix(
+                "GET",
+                "/api/sites/demo/stats",
+                404,
+                json!({ "error": "not found" })
+            ))
     );
 }
 
@@ -1154,7 +1169,12 @@ fn stats_wrong_key() {
         cli(&["stats"])
             .config("demo")
             .env("SINGLEPAGE_DEPLOY_KEY", "old-key")
-            .route(Route::prefix("GET", "/api/sites/demo/stats", 401, json!({ "error": "unauthorized" })))
+            .route(Route::prefix(
+                "GET",
+                "/api/sites/demo/stats",
+                401,
+                json!({ "error": "unauthorized" })
+            ))
     );
 }
 

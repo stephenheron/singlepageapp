@@ -14,9 +14,9 @@ use http_body_util::BodyExt;
 
 use crate::config::MAX_KV_VALUE_BYTES;
 use crate::http::{self, Res};
-use crate::storage::{ClientWrite, KvClass, StorageError};
 use crate::state::AppState;
 use crate::static_files::decode_text;
+use crate::storage::{ClientWrite, KvClass, StorageError};
 
 /// Buffer `body` up to `keep` bytes. Past that it returns `Ok(None)`, after
 /// reading (and discarding) the rest of the body up to `drain` bytes in total,
@@ -241,7 +241,9 @@ pub async fn handle_kv(
                     StatusCode::INSUFFICIENT_STORAGE,
                     r#"{"error":"storage quota exceeded"}"#.to_owned(),
                 ),
-                Err(StorageError::NotJson) => http::error(StatusCode::BAD_REQUEST, "value must be JSON"),
+                Err(StorageError::NotJson) => {
+                    http::error(StatusCode::BAD_REQUEST, "value must be JSON")
+                }
                 Err(e) => storage_error(&e),
             }
         }

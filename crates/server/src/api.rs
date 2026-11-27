@@ -32,16 +32,16 @@ use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use url::Url;
 
+use crate::access::{self, Mode};
 use crate::domains::{self, DomainError};
 use crate::http::{self, Res};
-use crate::storage::{self, StorageError, Storage};
 use crate::kv_route::{blocking, read_body_capped};
 use crate::releases;
 use crate::sites;
 use crate::state::AppState;
 use crate::static_files::decode_text;
-use crate::access::{self, Mode};
 use crate::stats::{self, By};
+use crate::storage::{self, Storage, StorageError};
 
 /// A matched API route. Path captures are still percent-encoded (each
 /// handler decodes its own).
@@ -444,7 +444,10 @@ async fn create_site(state: &AppState, headers: &HeaderMap, https: bool, body: B
     let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&decode_text(&bytes)) else {
         return error(StatusCode::BAD_REQUEST, "invalid JSON body");
     };
-    let raw_name = parsed.get("name").and_then(serde_json::Value::as_str).unwrap_or("");
+    let raw_name = parsed
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("");
     let base = slugify(raw_name);
     if base.is_empty() {
         return error(StatusCode::BAD_REQUEST, "a valid 'name' is required");
@@ -469,7 +472,10 @@ async fn create_site(state: &AppState, headers: &HeaderMap, https: bool, body: B
             let config = format!("{}\n", serde_json::json!({ "access": mode.as_str() }));
             write_atomic(&dir.join("singlepage.json"), config.as_bytes())?;
         }
-        write_atomic(&dir.join("public").join("index.html"), starter_html(&name).as_bytes())?;
+        write_atomic(
+            &dir.join("public").join("index.html"),
+            starter_html(&name).as_bytes(),
+        )?;
         st.storage().open_site(&name)?;
         st.hook_access_reload(&name);
         let key = set_site_deploy_key(st.storage(), &name)?;
@@ -1034,7 +1040,10 @@ async fn optional_json(state: &AppState, body: Body) -> Result<serde_json::Value
     }
     match serde_json::from_str::<serde_json::Value>(&decode_text(&bytes)) {
         Ok(v) if v.is_object() => Ok(v),
-        _ => Err(Box::new(error(StatusCode::BAD_REQUEST, "invalid JSON body"))),
+        _ => Err(Box::new(error(
+            StatusCode::BAD_REQUEST,
+            "invalid JSON body",
+        ))),
     }
 }
 
@@ -1146,8 +1155,11 @@ async fn preview_route(
                         let _ = std::fs::remove_dir_all(&staging);
                     }
                     built?;
-                    st.storage()
-                        .meta_set(&n, storage::PREVIEW_DEPLOYED_AT_META, &storage::now_ms().to_string())?;
+                    st.storage().meta_set(
+                        &n,
+                        storage::PREVIEW_DEPLOYED_AT_META,
+                        &storage::now_ms().to_string(),
+                    )?;
                     st.hook_reload(&key, "/");
                 }
                 Ok(())
@@ -1165,19 +1177,30 @@ async fn preview_route(
                     #[serde(rename = "fromLive")]
                     from_live: bool,
                 }
-                respond(StatusCode::OK, &Reset { ok: true, from_live })
+                respond(
+                    StatusCode::OK,
+                    &Reset {
+                        ok: true,
+                        from_live,
+                    },
+                )
             } else {
                 #[derive(Serialize)]
                 struct Deleted {
                     ok: bool,
                     deleted: bool,
                 }
-                respond(StatusCode::OK, &Deleted { ok: true, deleted: true })
+                respond(
+                    StatusCode::OK,
+                    &Deleted {
+                        ok: true,
+                        deleted: true,
+                    },
+                )
             }
         }
     }
 }
-
 
 // --- access ----------------------------------------------------------------------
 
@@ -1229,10 +1252,11 @@ async fn access_route(
         state.config().auth_secret.clone(),
         name.clone(),
     );
-    let token = match blocking(move || access::GATE.current_token(&storage, &secret, &n, rotate)).await {
-        Ok(t) => t,
-        Err(e) => return storage_error(&e),
-    };
+    let token =
+        match blocking(move || access::GATE.current_token(&storage, &secret, &n, rotate)).await {
+            Ok(t) => t,
+            Err(e) => return storage_error(&e),
+        };
     let origin = match state.domains().primary_domain(&name) {
         Some(primary) => format!("https://{primary}"),
         None => {
@@ -1381,86 +1405,99 @@ async fn release_route(
     } else {
         serde_json::json!({})
     };
-    let (note, dry_run, target) = match (parse_note(&parsed), flag(&parsed, "dryRun"), parse_target(&parsed)) {
+    let (note, dry_run, target) = match (
+        parse_note(&parsed),
+        flag(&parsed, "dryRun"),
+        parse_target(&parsed),
+    ) {
         (Ok(n), Ok(d), Ok(t)) => (n, d, t),
         (Err(res), _, _) | (_, Err(res), _) | (_, _, Err(res)) => return *res,
     };
 
     let st = state.clone();
-    let done = tokio::task::spawn_blocking(move || -> Result<(StatusCode, serde_json::Value), ReleaseFail> {
-        let lock = lifecycle_lock();
-        let _write = writes.then(|| lock.write().unwrap_or_else(|e| e.into_inner()));
-        let _read = (!writes).then(|| lock.read().unwrap_or_else(|e| e.into_inner()));
-        let site_dir = st.site_dir(&name);
-        if !site_dir.is_dir() {
-            return Err(ReleaseFail::NoSite);
-        }
-        let store = releases::Store::new(&site_dir, st.config().release_storage_bytes);
-        let now = storage::now_ms();
-        match action {
-            ReleaseAction::List => {
-                let ids = store.ids()?;
-                let mut list = Vec::with_capacity(ids.len());
-                for id in ids.iter().rev() {
-                    list.push(store.load(*id)?);
-                }
-                let live_dirty = match list.first() {
-                    Some(m) => store.differs(&site_dir, &m.files)?,
-                    None => false,
-                };
-                let summaries: Vec<_> = list.iter().map(releases::Manifest::summary).collect();
-                Ok((
-                    StatusCode::OK,
-                    serde_json::json!({
-                        "current": list.first().map(|m| m.id),
-                        "liveDirty": live_dirty,
-                        "releases": to_json(&summaries),
-                    }),
-                ))
+    let done = tokio::task::spawn_blocking(
+        move || -> Result<(StatusCode, serde_json::Value), ReleaseFail> {
+            let lock = lifecycle_lock();
+            let _write = writes.then(|| lock.write().unwrap_or_else(|e| e.into_inner()));
+            let _read = (!writes).then(|| lock.read().unwrap_or_else(|e| e.into_inner()));
+            let site_dir = st.site_dir(&name);
+            if !site_dir.is_dir() {
+                return Err(ReleaseFail::NoSite);
             }
-            ReleaseAction::Get(_) => {
-                let m = store.load(get_id.unwrap_or(0))?;
-                Ok((StatusCode::OK, to_json(&m)))
-            }
-            ReleaseAction::Snapshot => {
-                let summary = releases::snapshot(&store, &site_dir, note, now)?;
-                Ok((StatusCode::CREATED, serde_json::json!({ "release": to_json(&summary) })))
-            }
-            ReleaseAction::Promote | ReleaseAction::Rollback => {
-                let before = access::read_mode(&site_dir);
-                let (outcome, after) = if action == ReleaseAction::Promote {
-                    let preview = st.site_dir(&sites::preview_key(&name));
-                    let o = releases::promote(&store, &site_dir, &preview, note, dry_run, now)?;
-                    (o, access::read_mode(&preview))
-                } else {
-                    let o = releases::rollback(&store, &site_dir, target, dry_run, now)?;
-                    // After a real rollback live holds the target's files (and
-                    // pruning may have dropped the target's manifest).
-                    let after = match (&o.target, dry_run) {
-                        (Some(t), true) => {
-                            let config = store.read_file(&store.load(t.id)?, "singlepage.json")?;
-                            access::mode_of(config.as_deref())
-                        }
-                        _ => access::read_mode(&site_dir),
+            let store = releases::Store::new(&site_dir, st.config().release_storage_bytes);
+            let now = storage::now_ms();
+            match action {
+                ReleaseAction::List => {
+                    let ids = store.ids()?;
+                    let mut list = Vec::with_capacity(ids.len());
+                    for id in ids.iter().rev() {
+                        list.push(store.load(*id)?);
+                    }
+                    let live_dirty = match list.first() {
+                        Some(m) => store.differs(&site_dir, &m.files)?,
+                        None => false,
                     };
-                    (o, after)
-                };
-                if !dry_run {
-                    // Live's code changed wholesale: fresh contexts, the new
-                    // cron config and access mode, and a reload for open tabs.
-                    st.hook_sandbox_invalidate_site(&name);
-                    st.hook_cron_reschedule(&name);
-                    st.hook_access_reload(&name);
-                    st.hook_reload(&name, "/");
-                    st.storage()
-                        .meta_set(&name, storage::DEPLOYED_AT_META, &now.to_string())?;
+                    let summaries: Vec<_> = list.iter().map(releases::Manifest::summary).collect();
+                    Ok((
+                        StatusCode::OK,
+                        serde_json::json!({
+                            "current": list.first().map(|m| m.id),
+                            "liveDirty": live_dirty,
+                            "releases": to_json(&summaries),
+                        }),
+                    ))
                 }
-                let mut body = to_json(&outcome);
-                body["access"] = serde_json::json!({ "before": before, "after": after });
-                Ok((StatusCode::OK, body))
+                ReleaseAction::Get(_) => {
+                    let m = store.load(get_id.unwrap_or(0))?;
+                    Ok((StatusCode::OK, to_json(&m)))
+                }
+                ReleaseAction::Snapshot => {
+                    let summary = releases::snapshot(&store, &site_dir, note, now)?;
+                    Ok((
+                        StatusCode::CREATED,
+                        serde_json::json!({ "release": to_json(&summary) }),
+                    ))
+                }
+                ReleaseAction::Promote | ReleaseAction::Rollback => {
+                    let before = access::read_mode(&site_dir);
+                    let (outcome, after) = if action == ReleaseAction::Promote {
+                        let preview = st.site_dir(&sites::preview_key(&name));
+                        let o = releases::promote(&store, &site_dir, &preview, note, dry_run, now)?;
+                        (o, access::read_mode(&preview))
+                    } else {
+                        let o = releases::rollback(&store, &site_dir, target, dry_run, now)?;
+                        // After a real rollback live holds the target's files (and
+                        // pruning may have dropped the target's manifest).
+                        let after = match (&o.target, dry_run) {
+                            (Some(t), true) => {
+                                let config =
+                                    store.read_file(&store.load(t.id)?, "singlepage.json")?;
+                                access::mode_of(config.as_deref())
+                            }
+                            _ => access::read_mode(&site_dir),
+                        };
+                        (o, after)
+                    };
+                    if !dry_run {
+                        // Live's code changed wholesale: fresh contexts, the new
+                        // cron config and access mode, and a reload for open tabs.
+                        st.hook_sandbox_invalidate_site(&name);
+                        st.hook_cron_reschedule(&name);
+                        st.hook_access_reload(&name);
+                        st.hook_reload(&name, "/");
+                        st.storage().meta_set(
+                            &name,
+                            storage::DEPLOYED_AT_META,
+                            &now.to_string(),
+                        )?;
+                    }
+                    let mut body = to_json(&outcome);
+                    body["access"] = serde_json::json!({ "before": before, "after": after });
+                    Ok((StatusCode::OK, body))
+                }
             }
-        }
-    })
+        },
+    )
     .await;
     match done {
         Ok(Ok((status, body))) => respond(status, &body),
@@ -1634,27 +1671,61 @@ mod tests {
         );
         assert_eq!(m(Method::POST, "/api/sites/demo/files"), None);
         for (method, path, action) in [
-            (Method::DELETE, "/api/sites/demo/preview", PreviewAction::Delete),
-            (Method::POST, "/api/sites/demo/preview/reset", PreviewAction::Reset),
-            (Method::POST, "/api/sites/demo/preview/link", PreviewAction::Link),
+            (
+                Method::DELETE,
+                "/api/sites/demo/preview",
+                PreviewAction::Delete,
+            ),
+            (
+                Method::POST,
+                "/api/sites/demo/preview/reset",
+                PreviewAction::Reset,
+            ),
+            (
+                Method::POST,
+                "/api/sites/demo/preview/link",
+                PreviewAction::Link,
+            ),
         ] {
             assert_eq!(
                 m(method, path),
-                Some(ApiRoute::Preview { name: name(), action })
+                Some(ApiRoute::Preview {
+                    name: name(),
+                    action
+                })
             );
         }
         assert_eq!(m(Method::GET, "/api/sites/demo/preview"), None);
         assert_eq!(m(Method::GET, "/api/sites/demo/preview/link"), None);
         for (method, path, action) in [
-            (Method::POST, "/api/sites/demo/promote", ReleaseAction::Promote),
-            (Method::POST, "/api/sites/demo/rollback", ReleaseAction::Rollback),
+            (
+                Method::POST,
+                "/api/sites/demo/promote",
+                ReleaseAction::Promote,
+            ),
+            (
+                Method::POST,
+                "/api/sites/demo/rollback",
+                ReleaseAction::Rollback,
+            ),
             (Method::GET, "/api/sites/demo/releases", ReleaseAction::List),
-            (Method::POST, "/api/sites/demo/releases", ReleaseAction::Snapshot),
-            (Method::GET, "/api/sites/demo/releases/7", ReleaseAction::Get("7".into())),
+            (
+                Method::POST,
+                "/api/sites/demo/releases",
+                ReleaseAction::Snapshot,
+            ),
+            (
+                Method::GET,
+                "/api/sites/demo/releases/7",
+                ReleaseAction::Get("7".into()),
+            ),
         ] {
             assert_eq!(
                 m(method, path),
-                Some(ApiRoute::Releases { name: name(), action })
+                Some(ApiRoute::Releases {
+                    name: name(),
+                    action
+                })
             );
         }
         assert_eq!(
@@ -1701,10 +1772,16 @@ mod tests {
         assert_eq!(first, "a".repeat(sites::MAX_SITE_NAME_LEN));
         std::fs::create_dir(root.join(&first)).expect("mkdir");
         let second = unique_site_name(root, &long);
-        assert_eq!(second, format!("{}-1", "a".repeat(sites::MAX_SITE_NAME_LEN - 2)));
+        assert_eq!(
+            second,
+            format!("{}-1", "a".repeat(sites::MAX_SITE_NAME_LEN - 2))
+        );
         // A cut that ends on `-` drops it.
         let dashed = format!("{}-b", "a".repeat(sites::MAX_SITE_NAME_LEN - 1));
-        assert_eq!(unique_site_name(root, &dashed), "a".repeat(sites::MAX_SITE_NAME_LEN - 1));
+        assert_eq!(
+            unique_site_name(root, &dashed),
+            "a".repeat(sites::MAX_SITE_NAME_LEN - 1)
+        );
     }
 
     #[test]

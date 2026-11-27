@@ -91,7 +91,11 @@ fn is_site_key(key: &str) -> bool {
 pub fn site_dir(sites_dir: &Path, key: &str) -> PathBuf {
     let k = SiteKey::parse(key);
     let dir = sites_dir.join(k.name);
-    if k.preview { dir.join(PREVIEW_DIR) } else { dir }
+    if k.preview {
+        dir.join(PREVIEW_DIR)
+    } else {
+        dir
+    }
 }
 
 /// The sites in `sites_dir`: its subdirectories named like sites, sorted.
@@ -285,8 +289,14 @@ mod tests {
         assert_eq!(site("%41.localhost"), None);
         assert_eq!(site("a_b.localhost"), None);
         assert_eq!(site("my-site-2.localhost"), Some("my-site-2".into()));
-        assert_eq!(site("preview--demo.localhost"), Some("preview--demo".into()));
-        assert_eq!(site("Preview--Demo.localhost:3000"), Some("preview--demo".into()));
+        assert_eq!(
+            site("preview--demo.localhost"),
+            Some("preview--demo".into())
+        );
+        assert_eq!(
+            site("Preview--Demo.localhost:3000"),
+            Some("preview--demo".into())
+        );
         assert_eq!(site("a--b.localhost"), None);
         assert_eq!(site("preview--a--b.localhost"), None);
         assert_eq!(site("preview--.localhost"), None);
@@ -309,24 +319,35 @@ mod tests {
     fn site_keys() {
         assert_eq!(
             SiteKey::parse("preview--shop"),
-            SiteKey { name: "shop", preview: true }
+            SiteKey {
+                name: "shop",
+                preview: true
+            }
         );
         assert_eq!(
             SiteKey::parse("shop"),
-            SiteKey { name: "shop", preview: false }
+            SiteKey {
+                name: "shop",
+                preview: false
+            }
         );
         assert_eq!(preview_key("shop"), "preview--shop");
         assert!(is_preview("preview--shop") && !is_preview("shop"));
         let root = Path::new("/s");
         assert_eq!(site_dir(root, "shop"), Path::new("/s/shop"));
-        assert_eq!(site_dir(root, "preview--shop"), Path::new("/s/shop/preview"));
+        assert_eq!(
+            site_dir(root, "preview--shop"),
+            Path::new("/s/shop/preview")
+        );
         assert!(is_site_name("a-b-2") && is_site_name(&"a".repeat(70)));
         for bad in ["", "a--b", "-a", "a-", "preview--a", "A", "a_b", "a.b"] {
             assert!(!is_site_name(bad), "{bad:?}");
         }
         // A preview's label must fit in 63 characters.
         assert!(is_site_key(&preview_key(&"a".repeat(MAX_SITE_NAME_LEN))));
-        assert!(!is_site_key(&preview_key(&"a".repeat(MAX_SITE_NAME_LEN + 1))));
+        assert!(!is_site_key(&preview_key(
+            &"a".repeat(MAX_SITE_NAME_LEN + 1)
+        )));
         assert_eq!(preview_key(&"a".repeat(MAX_SITE_NAME_LEN)).len(), 63);
     }
 
@@ -344,7 +365,14 @@ mod tests {
     fn listing_and_deleting_sites() {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path();
-        for d in ["b-site", "a", "a/preview", "Not_A_Slug", "x--y", ".deleting-old-1-0/data"] {
+        for d in [
+            "b-site",
+            "a",
+            "a/preview",
+            "Not_A_Slug",
+            "x--y",
+            ".deleting-old-1-0/data",
+        ] {
             std::fs::create_dir_all(root.join(d)).expect("mkdir");
         }
         std::fs::write(root.join("stray"), "").expect("write");

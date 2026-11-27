@@ -8,9 +8,9 @@ use axum::http::{HeaderMap, StatusCode};
 
 use crate::http::{self, Res};
 use crate::sites;
-use crate::storage;
 use crate::state::AppState;
 use crate::static_files::decode_text;
+use crate::storage;
 
 /// One card on the page.
 #[derive(Debug, Clone, PartialEq)]
@@ -78,7 +78,11 @@ fn collect_cards(state: &AppState, scheme: &str, authority: &str) -> Vec<SiteCar
 /// Most recently deployed first; unknown deploy times sink to the bottom; ties
 /// alphabetical.
 pub fn sort_cards(cards: &mut [SiteCard]) {
-    cards.sort_by(|a, b| b.deployed_at.cmp(&a.deployed_at).then_with(|| a.name.cmp(&b.name)));
+    cards.sort_by(|a, b| {
+        b.deployed_at
+            .cmp(&a.deployed_at)
+            .then_with(|| a.name.cmp(&b.name))
+    });
 }
 
 /// The `deployed_at` recorded in the site's meta table on each file write,
@@ -92,7 +96,10 @@ fn site_deployed_at(state: &AppState, name: &str) -> Option<i64> {
             eprintln!("apex: reading deployed_at for {name}: {e}");
             None
         });
-    if let Some(ms) = meta.and_then(|v| v.parse::<i64>().ok()).filter(|&ms| ms > 0) {
+    if let Some(ms) = meta
+        .and_then(|v| v.parse::<i64>().ok())
+        .filter(|&ms| ms > 0)
+    {
         return Some(ms);
     }
     let dir = state.site_dir(name);
@@ -340,9 +347,15 @@ mod tests {
             site_title(dir.path())
         };
         // 8176 bytes of padding + 16 bytes of tags and title: exactly 8 KiB.
-        assert_eq!(page(format!("{}<title>t</title>", "é".repeat(4088))).as_deref(), Some("t"));
+        assert_eq!(
+            page(format!("{}<title>t</title>", "é".repeat(4088))).as_deref(),
+            Some("t")
+        );
         assert_eq!(page(format!("{}<title>t</title>", "é".repeat(4089))), None);
-        assert_eq!(page("\u{FEFF}<TITLE> Hi </TITLE>".to_owned()).as_deref(), Some("Hi"));
+        assert_eq!(
+            page("\u{FEFF}<TITLE> Hi </TITLE>".to_owned()).as_deref(),
+            Some("Hi")
+        );
         std::fs::remove_file(dir.path().join("public/index.html")).expect("rm");
         assert_eq!(site_title(dir.path()), None);
     }
