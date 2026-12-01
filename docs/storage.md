@@ -2,13 +2,17 @@
 
 Each site keeps its databases in `sites/<site>/data/`, one SQLite file per
 owner. The code is `crates/server/src/storage/` (`mod.rs` opens files,
-`site_db.rs`, `kv_db.rs` and `app_db.rs` own one file each).
+`site_db.rs`, `kv_db.rs`, `app_db.rs` and `files_db.rs` own one file each).
 
 | File | Tables | Owner | Reached by |
 | --- | --- | --- | --- |
 | `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` (last 1000 lines), `stats` (hourly page-load and function-call counters, 90 days) | Platform | The management API (including `GET …/logs`), the domain index, the apex page, log appends, the stats flush |
 | `kv.sqlite` | `kv` (key, value, class, `updated_at`), `usage` (quota counters, one row per pool) | Site, through the platform | `/__kv`, `/__me/kv`, `ctx.kv` |
 | `app.sqlite` | Whatever the site's migrations and `ctx.sql` create, plus `_singlepage_migrations` (what has run; site SQL can only read it); created on first use | Site | `ctx.sql`, migrations (`docs/sql.md`) |
+| `files.sqlite` | `objects` (key, blob name, size, SHA-256, type, public flag, times), `garbage` (blobs no row names any more, with their size and when), `usage` (one row: bytes, objects and garbage bytes); created on the first write | Site, through the platform | `ctx.files`, `/__files`, the objects API (`docs/file-storage.md`) |
+
+Stored files' bytes are not in SQLite: each object is an immutable blob
+under `data/objects/<2 hex>/<32 hex>-<label>` that `files.sqlite` names.
 
 `data/` is outside every upload path and is never served, so no client can
 reach the files directly.
@@ -110,6 +114,9 @@ back always has the declared type.
 | `foreign_keys` | | | `ON` | Site tables' `REFERENCES` are enforced. |
 | `max_page_count` | | | `SINGLEPAGE_MAX_SITE_SQL_BYTES` / page size | The size cap; see `docs/sql.md` for the rest of `app.sqlite`'s guards. |
 
+`files.sqlite` is opened as `kv.sqlite` is: `WAL`, `synchronous = FULL`
+(a stored file is the user's data), 5 s `busy_timeout`.
+
 ## Transactions
 
 No operation spans the two files. Every write is one statement or one
@@ -143,8 +150,25 @@ transaction inside a single file:
   the removal leaves a leftover that is not a site (site listings only see
   slug-shaped directories) instead of a site with one database gone; the next
   start removes it.
-- **Preview reset from live.** `VACUUM INTO` copies live's `kv.sqlite` and,
-  if the site has one, `app.sqlite` into the new preview's `data/`.
+- **Stored file write.** The bytes are streamed to `data/objects/tmp/`,
+  fsynced and renamed to their blob name first; then one `IMMEDIATE`
+  transaction in `files.sqlite` checks the preconditions, upserts the row
+  and re-checks the quota (triggers keep `usage` equal to the rows and put
+  the replaced blob in `garbage`). A rolled-back write puts its own new blob
+  in `garbage`. The commit holds the lifecycle lock shared and re-checks
+  that the slot still exists. A sweep every minute unlinks `garbage`
+  blobs once they are 15 minutes old; an hourly one (and one at startup)
+  also removes temp files and blobs no row names after an hour.
+- **Preview reset from live.** Under the lifecycle lock (exclusive), the
+  old preview is renamed aside and `VACUUM INTO` copies live's `kv.sqlite`
+  and, if the site has them, `app.sqlite` and `files.sqlite` (without its
+  `garbage`) into a staging directory. Without the lock, live's blobs are
+  hard-linked into the staging `data/objects/` (each shard directory
+  fsynced once), and a row whose blob turns out to be missing is dropped
+  from the copy. Under the lock again, the staging directory is renamed
+  into place. The old preview's tree is removed outside the lock. A
+  failure part-way leaves no preview, never one whose rows name missing
+  blobs.
 
 ## Quotas and disk use
 
@@ -166,6 +190,21 @@ has a hard size cap. `app.sqlite` has one, counting real file pages
 (`SINGLEPAGE_MAX_SITE_SQL_BYTES`, default 100 MiB, enforced with
 `max_page_count`).
 
+Stored files count real bytes: per slot `SINGLEPAGE_MAX_SITE_FILES_BYTES`
+(1 GiB) and `SINGLEPAGE_MAX_SITE_FILES_OBJECTS` (100 000), per object
+`SINGLEPAGE_MAX_FILE_OBJECT_BYTES` (256 MiB). An upload reserves its
+`Content-Length` in memory before its body is read, so concurrent uploads
+can't each pass the check. A copy is a hard link, costing no disk, but it
+counts against the quota like any object. Writes are also refused while the
+sites volume would have less than `SINGLEPAGE_MIN_FREE_DISK_BYTES` (2 GiB)
+free. Replaced and deleted blobs waiting for the sweep (`garbage`) are on
+disk but not in the quota; `usage.garbage_bytes` counts them, and a write
+that would take them past the slot's byte quota (the garbage allowance) is
+refused after the slot's expired garbage is swept, so overwriting in a loop
+can't fill the disk. A slot's disk use is thus at most about three times
+its quota: the objects, the allowance, and what deletes (never refused)
+add on top.
+
 ## Backups
 
 Copy a running server's databases with SQLite, not `cp` (a plain copy of a
@@ -175,7 +214,14 @@ WAL database can miss recent commits or be torn):
 sqlite3 sites/<site>/data/kv.sqlite ".backup /backup/<site>-kv.sqlite"
 sqlite3 sites/<site>/data/site.sqlite ".backup /backup/<site>-site.sqlite"
 sqlite3 sites/<site>/data/app.sqlite ".backup /backup/<site>-app.sqlite"   # if the site uses ctx.sql
+sqlite3 sites/<site>/data/files.sqlite ".backup /backup/<site>-files.sqlite" # if the site stores files
+rsync -a sites/<site>/data/objects/ /backup/<site>-objects/                 # within 15 min of the .backup
 ```
+
+Blobs are immutable and are unlinked only 15 minutes after no row names
+them, so every blob the backed-up `files.sqlite` names still exists while
+an `rsync` that starts right after the `.backup` runs. Anything newer is an
+unreferenced extra that the sweep removes after a restore.
 
 or `VACUUM INTO '<path>'`. A copy of the whole `sites/` volume taken while the
 server is stopped is also consistent.

@@ -281,7 +281,8 @@ pub fn git_info() -> Option<serde_json::Value> {
 }
 
 /// Ask `question [y/N]`; true only for yes.
-fn confirm(question: &str) -> bool {
+/// Ask a yes/no question; anything but y / yes is no.
+pub fn confirm(question: &str) -> bool {
     matches!(
         prompt(&format!("{question} [y/N]"))
             .as_deref()

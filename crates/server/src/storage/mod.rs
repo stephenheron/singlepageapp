@@ -1,4 +1,4 @@
-//! Per-site SQLite storage. Each site has up to three database files under
+//! Per-site SQLite storage. Each site has up to four database files under
 //! `sites/<site>/data/`, split by owner:
 //!
 //! | File | Tables | Module |
@@ -6,6 +6,7 @@
 //! | `site.sqlite` | `meta` (deploy-key hash, custom domains, `deployed_at`), `logs` | [`site_db`] |
 //! | `kv.sqlite` | `kv`, `usage` (the quota counters) | [`kv_db`] |
 //! | `app.sqlite` | whatever the site creates (`ctx.sql`), opened on first use | [`app_db`] |
+//! | `files.sqlite` | `objects`, `garbage`, `usage` (`ctx.files`), opened on first write | [`files_db`] |
 //!
 //! No operation spans two files: every write is one statement or one
 //! transaction inside a single file. Each file has its own connection and
@@ -26,6 +27,7 @@
 //! [`StorageError::Schema`] rather than read.
 
 mod app_db;
+pub mod files_db;
 mod kv_db;
 pub mod migrations;
 mod site_db;
@@ -55,6 +57,8 @@ pub const DATA_DIR: &str = "data";
 pub const KV_FILE: &str = kv_db::SCHEMA.file;
 /// The site's own database (`ctx.sql`) inside [`DATA_DIR`].
 pub const APP_FILE: &str = app_db::SCHEMA.file;
+/// Stored objects' metadata (`ctx.files`) inside [`DATA_DIR`].
+pub const FILES_FILE: &str = files_db::SCHEMA.file;
 
 /// How long a statement waits for a lock held by another connection (an
 /// operator's `sqlite3` shell or backup) before failing with `SQLITE_BUSY`.
@@ -163,6 +167,8 @@ struct SiteDbs {
     kv: Mutex<Connection>,
     /// `app.sqlite`, opened the first time the site uses `ctx.sql`.
     app: Mutex<Option<app_db::AppDb>>,
+    /// `files.sqlite`, opened the first time the slot stores a file.
+    files: Mutex<Option<Connection>>,
 }
 
 /// The per-site databases. Cheap to clone (shared handle).
@@ -237,6 +243,7 @@ impl Storage {
             site: Mutex::new(open_file(&dir, &site_db::SCHEMA)?),
             kv: Mutex::new(open_file(&dir, &kv_db::SCHEMA)?),
             app: Mutex::new(None),
+            files: Mutex::new(None),
         });
         open.insert(site.to_owned(), Arc::clone(&dbs));
         Ok(dbs)

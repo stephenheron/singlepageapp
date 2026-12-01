@@ -57,6 +57,40 @@ impl KvQuota {
     };
 }
 
+/// Per-slot file storage caps (`ctx.files`, `docs/file-storage.md`) and the
+/// disk floor below which no file is written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileLimits {
+    /// `SINGLEPAGE_MAX_SITE_FILES_BYTES`: object bytes per slot.
+    pub bytes: u64,
+    /// `SINGLEPAGE_MAX_SITE_FILES_OBJECTS`: objects per slot.
+    pub objects: u64,
+    /// `SINGLEPAGE_MAX_FILE_OBJECT_BYTES`: one object.
+    pub object_bytes: u64,
+    /// `SINGLEPAGE_MIN_FREE_DISK_BYTES`: writes are refused when they would
+    /// leave the sites volume with less free space than this.
+    pub min_free_disk: u64,
+}
+
+impl FileLimits {
+    /// The defaults: 1 GiB and 100 000 objects per slot, 256 MiB per object,
+    /// 2 GiB kept free.
+    pub const DEFAULT: FileLimits = FileLimits {
+        bytes: 1024 * 1024 * 1024,
+        objects: 100_000,
+        object_bytes: 256 * 1024 * 1024,
+        min_free_disk: 2 * 1024 * 1024 * 1024,
+    };
+
+    /// No effective limit (for tests).
+    pub const UNLIMITED: FileLimits = FileLimits {
+        bytes: u64::MAX,
+        objects: u64::MAX,
+        object_bytes: u64::MAX,
+        min_free_disk: 0,
+    };
+}
+
 /// A token bucket's refill rate (tokens per second) and size.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct RateLimit {
@@ -91,6 +125,8 @@ pub struct Config {
     /// `SINGLEPAGE_RELEASE_STORAGE_BYTES` (default 200 MiB): the most a site's
     /// release archive (`.releases/objects/`) may hold.
     pub release_storage_bytes: u64,
+    /// Stored files: per-slot caps and the disk floor.
+    pub files: FileLimits,
     pub rate_limits: RateLimits,
     /// HMAC key for the `sp_uid` identity cookie (`authSecret()`):
     /// `SINGLEPAGE_AUTH_SECRET` when set and non-empty, otherwise the hex
@@ -245,6 +281,13 @@ impl Config {
         let sql_bytes = env.count("SINGLEPAGE_MAX_SITE_SQL_BYTES", 100 * 1024 * 1024)?;
         let release_storage_bytes =
             env.count("SINGLEPAGE_RELEASE_STORAGE_BYTES", 200 * 1024 * 1024)?;
+        let d = FileLimits::DEFAULT;
+        let files = FileLimits {
+            bytes: env.count("SINGLEPAGE_MAX_SITE_FILES_BYTES", d.bytes)?,
+            objects: env.count("SINGLEPAGE_MAX_SITE_FILES_OBJECTS", d.objects)?,
+            object_bytes: env.count("SINGLEPAGE_MAX_FILE_OBJECT_BYTES", d.object_bytes)?,
+            min_free_disk: env.count("SINGLEPAGE_MIN_FREE_DISK_BYTES", d.min_free_disk)?,
+        };
         let rate_limits = RateLimits {
             r#fn: RateLimit {
                 rps: env.rate("SINGLEPAGE_RL_FN_RPS", 20.0)?,
@@ -333,6 +376,7 @@ impl Config {
             kv_quota,
             sql_bytes,
             release_storage_bytes,
+            files,
             rate_limits,
             auth_secret,
             public_ips,
@@ -449,6 +493,15 @@ mod tests {
         );
         assert_eq!(c.sql_bytes, 104857600);
         assert_eq!(
+            c.files,
+            FileLimits {
+                bytes: 1 << 30,
+                objects: 100_000,
+                object_bytes: 256 << 20,
+                min_free_disk: 2 << 30,
+            }
+        );
+        assert_eq!(
             c.rate_limits.r#fn,
             RateLimit {
                 rps: 20.0,
@@ -504,8 +557,21 @@ mod tests {
             ("SINGLEPAGE_MAX_SITE_SQL_BYTES", "4096"),
             ("SINGLEPAGE_RL_FN_RPS", "0.5"),
             ("SINGLEPAGE_RL_FN_BURST", "1"),
+            ("SINGLEPAGE_MAX_SITE_FILES_BYTES", "100"),
+            ("SINGLEPAGE_MAX_SITE_FILES_OBJECTS", "3"),
+            ("SINGLEPAGE_MAX_FILE_OBJECT_BYTES", "50"),
+            ("SINGLEPAGE_MIN_FREE_DISK_BYTES", "0"),
         ])
         .expect("config");
+        assert_eq!(
+            c.files,
+            FileLimits {
+                bytes: 100,
+                objects: 3,
+                object_bytes: 50,
+                min_free_disk: 0,
+            }
+        );
         assert_eq!(c.port, 16);
         assert_eq!(c.base_domain, "example.com");
         assert_eq!(c.sites_dir, PathBuf::from("/work/data/s"));

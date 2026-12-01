@@ -56,88 +56,29 @@ SQLite (`crates/server/src/storage/`) for durable job state; needs a concurrency
 global sandbox budget (see abuse-limits #1, rate limiting). Pairs naturally with the AI primitive
 (offload slow generations) and any future email helper (magic links, notifications).
 
-### File uploads (`ctx.files`)
+### Stored files (`ctx.files`): built; visitor uploads next
 
-Today a site has nowhere to put a file a visitor hands it. KV values are JSON
-text capped at 256 KB (`MAX_KV_VALUE_BYTES`), and `public/` is written only by
-the deploy key (`files` in `crates/server/src/api.rs`). An avatar, an
-attachment or a photo has to go to a third party through `ctx.fetch`.
+Per-site file storage is built: `ctx.files`, `/__files`, the objects API and
+`singlepage files`. `docs/file-storage.md` has the design and what changed
+from the idea that was here (caller-chosen keys instead of random ids, a
+public flag instead of KV classes, owner and site-code writes only).
 
-Leaning toward: a per-site blob store next to KV.
+Still to do, from that doc's "Later":
 
-- **Bytes on disk, metadata in SQLite.** One file per object under
-  `sites/<site>/data/blobs/<id>`, and a fourth database, `data/files.sqlite`,
-  with its own `application_id` (the split-by-owner rule in `docs/storage.md`).
-  A row holds the id, size, content type, SHA-256, class, owner (`sp_uid`),
-  scan state and created time; usage counters are kept by triggers, as in
-  `kv.sqlite`. Bytes stay out of SQLite so a large read never holds the
-  connection lock, and so the `Range` / `ETag` streaming in `static_files.rs`
-  can serve them.
-- **Random ids, no caller-chosen keys.** The id is 32 hex characters from the
-  OS; the filename is display-only metadata. No overwrite races and no path
-  handling. Site code that wants names keeps a KV key pointing at the id.
-- **Routes.** `POST /__files` streams the body to disk and answers with the
-  id; `GET /__files/<id>` serves it; `DELETE /__files/<id>` removes it. In the
-  sandbox: `ctx.files.get / put / delete / list / setClass`. Classes are KV's
-  (`private` / `readonly` / `readwrite`), and a new object is `private` until
-  site code says otherwise.
-
-Who may upload is the open question. Two modes, not exclusive:
-
-- **Open, but small.** Any visitor can upload from the browser, bounded by a
-  per-site anonymous budget far below the site quota (Spacefast does this:
-  5 MiB per file, 200 MiB per site for all anonymous uploaders together). Simple
-  for site authors; the caps are the only defence.
-- **Tickets.** `ctx.files.createUpload({ maxBytes, contentTypes, expiresIn })`
-  returns a URL signed with `auth_secret` (HMAC, as the identity cookie is)
-  and bound to the site, the limits and the requesting `sp_uid`, single use.
-  Site code decides who gets one. The bytes never pass through QuickJS, so
-  the heap cap and the 60 s deadline don't limit file size.
-
-Either way a visitor is anonymous: a fresh cookie is a fresh `sp_uid` and IPs
-rotate, so per-visitor limits only slow abuse down. The per-site quota is the
-cap that holds.
-
-Things to get right:
-
-- **Write path.** Require `Content-Length` and reserve it against the quota in
-  memory, so concurrent uploads can't each pass the check. Stream to
-  `data/blobs/tmp/` with the cap enforced frame by frame, hashing as it goes,
-  then fsync, rename, and insert the row in one transaction that re-checks
-  the quota. A periodic sweep removes blob files with no row (a crash between
-  rename and commit). Take the lifecycle lock (`lifecycle_lock` in `api.rs`)
-  shared around the commit only, not the whole stream, re-checking that the
-  site still exists.
-- **Uploaded files are served from the site's own origin.** An uploaded HTML
-  or SVG page would run there and could read `/__me/kv`. Refuse active
-  content at upload (declared type plus the first 512 bytes: HTML, SVG,
-  scripts, PE / ELF / Mach-O), and serve every object with
-  `X-Content-Type-Options: nosniff`, `Content-Security-Policy: sandbox;
-  default-src 'none'`, and `Content-Disposition: attachment` outside a small
-  allowlist (raster images, audio, video). The Content-Type is the one stored
-  at upload, never sniffed at serve time.
-- **Limits.** Per-file cap, per-site bytes and count, per-user count (507, as
-  KV), the `write` rate bucket, a cap on concurrent uploads per site and per
-  IP, and an idle timeout on the body. Unlike the KV quota these count real
-  file bytes.
-- **Revocable public links.** A public URL carries a per-site read key
-  (`?k=`) that the owner can rotate, so a link that is being abused can be
-  killed without deleting the object.
-- **Scanning as a state, not a vendor.** An object lands `pending` and is not
-  served until a scan marks it `clean`; a hit deletes the bytes and blocks
-  the id. The scanner sits behind one function. Start with ClamAV (`clamd`
-  sidecar; nothing leaves the box, but the signatures want about 1 GB of RAM).
-  Hosted alternatives: MetaDefender Cloud, Cloudmersive, Scanii, attachmentAV;
-  not VirusTotal (no commercial use on the free API, and it shares uploads).
-  CSAM matching needs a vetted hash service (PhotoDNA Cloud Service, Thorn
-  Safer, or Cloudflare's tool if traffic ever goes through Cloudflare) and a
-  legal reporting duty; decide that before allowing public image hosting.
-- **Events and deletion.** Broadcast changes on `/__events` like KV. The
-  store lives under `data/`, so site deletion already removes it;
-  `close_site` needs the extra handle.
-
-Not at first: resumable or multipart uploads, image transforms, dedupe, an
-S3 backend (tickets map onto presigned URLs if that day comes).
+- **Visitor uploads through signed upload URLs ("tickets")**:
+  `ctx.files.createUpload({ key, maxBytes, contentTypes, expiresIn })`
+  returns a single-use URL (an HMAC with `auth_secret` over the slot, key,
+  limits, expiry and `sp_uid`) the browser `PUT`s to, so the bytes skip
+  QuickJS. Before it ships: a visitor pool in `usage`, per-`sp_uid` counts,
+  the `write` rate bucket, pending-until-scanned objects (ClamAV, or a
+  hosted scanner; CSAM matching needs a vetted hash service and a legal
+  reporting duty), refusing active content at upload, and a revocable read
+  key (`?k=`) for public links.
+- **An S3-compatible front** under a path prefix (SigV4 needs derived
+  credentials: deploy keys are stored hashed).
+- Resumable or multipart uploads, a remote `BlobStore` (Spaces, R2),
+  `singlepage files pull`, per-object metadata, streaming `ctx.files`,
+  change events on `/__events`, a `file` stats kind, image transforms.
 
 <!--
 Recently shipped (in the Bun implementation, since ported to `crates/server`;

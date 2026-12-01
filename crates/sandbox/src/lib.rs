@@ -34,8 +34,8 @@ use std::time::Duration;
 
 pub use config::{DnsResolver, SandboxConfig, SystemDns};
 pub use host::{
-    HostError, HostErrorKind, LogLine, MemoryHost, SandboxHost, SqlCall, SqlOutcome, SqlParams,
-    SqlStatement, SqlValue,
+    HostError, HostErrorKind, ListPage, ListQuery, LogLine, MAX_FILES_CALL_BYTES, MemoryHost,
+    ObjectInfo, PutOptions, SandboxHost, SqlCall, SqlOutcome, SqlParams, SqlStatement, SqlValue,
 };
 pub use paths::{FnPathError, fn_relpath};
 pub use pool::{PoolSnapshot, Sandbox, SandboxStats};
@@ -78,6 +78,10 @@ pub struct Reply {
     /// `Response`, an `ArrayBuffer` or a typed array); the descriptor's
     /// `body` is then `null`.
     pub body: Option<Vec<u8>>,
+    /// The handler returned `ctx.files.response(key, ...)`: `json` is then
+    /// `{ key, status, headers: [[name, value]], download }` and the server
+    /// streams the stored object itself.
+    pub file: bool,
 }
 
 impl From<&str> for Reply {
@@ -86,6 +90,7 @@ impl From<&str> for Reply {
         Self {
             json: json.to_owned(),
             body: None,
+            file: false,
         }
     }
 }

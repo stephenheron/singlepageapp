@@ -371,7 +371,7 @@ async fn ctx_exposes_the_documented_keys() {
     env.write("server/keys.js", "export default (req, ctx) => ({ keys: Object.keys(ctx).sort(), fetchSame: ctx.fetch === fetch, consoleSame: ctx.console === console });");
     assert_eq!(
         env.ok("server/keys.js", json!({})).await,
-        json!({ "keys": ["console", "env", "fetch", "html", "json", "kv", "redirect", "sql", "text", "user"], "fetchSame": true, "consoleSame": true })
+        json!({ "keys": ["console", "env", "fetch", "files", "html", "json", "kv", "redirect", "sql", "text", "user"], "fetchSame": true, "consoleSame": true })
     );
 }
 
@@ -995,4 +995,138 @@ async fn run_source_runs_text_in_a_context_of_its_own_and_returns_its_logs() {
     // Real handlers are unaffected.
     assert_eq!(env.ok("server/kept.js", json!({})).await, json!(1));
     assert_eq!(env.ok("server/kept.js", json!({})).await, json!(2));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_files_round_trips_through_the_host() {
+    let env = Env::new();
+    let v = env
+        .js(
+            "",
+            r#"
+        const a = ctx.files.put("notes/a.txt", "héllo");
+        const b = ctx.files.put("bin/b", new Uint8Array([1, 2, 3, 4]), { contentType: "application/x-b", public: true });
+        const c = ctx.files.put("bin/c", new Uint16Array([1]).buffer);
+        const got = ctx.files.get("notes/a.txt");
+        const part = ctx.files.get("bin/b", { offset: 1, length: 2 });
+        return {
+          a: { ...a, modified: typeof a.modified },
+          b: [b.size, b.contentType, b.public],
+          c: c.size,
+          text: new TextDecoder().decode(got.bytes),
+          gotKey: got.key,
+          part: [...part.bytes],
+          missing: [ctx.files.get("nope"), ctx.files.head("nope"), ctx.files.delete("nope")],
+          head: ctx.files.head("bin/b").public,
+          list: ctx.files.list({ delimiter: "/" }),
+          deleted: ctx.files.delete("bin/c"),
+          after: ctx.files.list({ prefix: "bin/" }).objects.map((o) => o.key),
+          url: ctx.files.url("a b/c?d#é"),
+        };"#,
+        )
+        .await;
+    assert_eq!(
+        v,
+        json!({
+            "a": {
+                "key": "notes/a.txt", "size": 6,
+                "sha256": "3c48591d8d098a4538f5e013dfcf406e948eac4d3277b10bf614e295d6068179",
+                "contentType": "text/plain; charset=utf-8", "public": false, "modified": "number"
+            },
+            "b": [4, "application/x-b", true],
+            "c": 2,
+            "text": "héllo",
+            "gotKey": "notes/a.txt",
+            "part": [2, 3],
+            "missing": [null, null, false],
+            "head": true,
+            "list": { "objects": [], "prefixes": ["bin/", "notes/"], "next": null },
+            "deleted": true,
+            "after": ["bin/b"],
+            "url": "/__files/a%20b/c%3Fd%23%C3%A9",
+        })
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_files_checks_its_arguments() {
+    let env = Env::new();
+    let v = env
+        .js(
+            "",
+            r#"
+        ctx.files.put("k", "v");
+        const out = [];
+        for (const f of [
+          () => ctx.files.put(1, "x"),
+          () => ctx.files.put("", "x"),
+          () => ctx.files.put("a\nb", "x"),
+          () => ctx.files.put("x".repeat(1025), "x"),
+          () => ctx.files.put("k", { not: "bytes" }),
+          () => ctx.files.put("k", "x", { public: "yes" }),
+          () => ctx.files.put("k", "x", { contentType: 5 }),
+          () => ctx.files.put("k", new Uint8Array(16 * 1024 * 1024 + 1)),
+          () => ctx.files.get("k", { length: 16 * 1024 * 1024 + 1 }),
+          () => ctx.files.get("k", { offset: -1 }),
+          () => ctx.files.get("k", { offset: 5 }),
+          () => ctx.files.list({ limit: 0 }),
+          () => ctx.files.setPublic("k", "yes"),
+          () => ctx.files.setPublic("nope", true),
+          () => ctx.files.put("k", "x", { ifNoneMatch: "*" }),
+          () => ctx.files.copy("nope", "x"),
+          () => ctx.files.response("k", { status: 99 }),
+        ]) {
+          try { f(); out.push("ok"); } catch (e) { out.push(e.constructor.name + ": " + e.message); }
+        }
+        return out;"#,
+        )
+        .await;
+    assert_eq!(
+        v,
+        json!([
+            "TypeError: ctx.files: the key must be a string",
+            "RangeError: ctx.files: the key must not be empty",
+            "RangeError: ctx.files: the key must not contain control characters",
+            "RangeError: ctx.files: the key is at most 1024 bytes",
+            "TypeError: ctx.files.put: data must be a Uint8Array, an ArrayBuffer or a string",
+            "TypeError: ctx.files: public must be a boolean",
+            "TypeError: ctx.files: contentType must be a string",
+            "RangeError: ctx.files.put: at most 16777216 bytes per call (upload larger files with `singlepage files put`)",
+            "RangeError: ctx.files.get: at most 16777216 bytes per call",
+            "RangeError: ctx.files: offset must be a non-negative integer",
+            "RangeError: offset past the end of the object",
+            "RangeError: ctx.files.list: limit is from 1 to 1000",
+            "TypeError: ctx.files.setPublic: public must be a boolean",
+            "Error: no such object: nope",
+            "Error: precondition failed",
+            "Error: no such object: nope",
+            "RangeError: ctx.files.response: the status must be an integer from 200 to 599",
+        ])
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn ctx_files_response_is_a_file_reply() {
+    let env = Env::new();
+    env.write(
+        "server/dl.js",
+        r#"export default (req, ctx) => ctx.files.response("docs/a.pdf", { download: "a.pdf", headers: { "x-a": "1" } });"#,
+    );
+    let RunResult::Ok(reply) = env.run("server/dl.js", json!({}), 5000).await else {
+        panic!("call failed");
+    };
+    assert!(reply.file);
+    assert_eq!(
+        serde_json::from_str::<Value>(&reply.json).unwrap(),
+        json!({ "key": "docs/a.pdf", "status": 200, "headers": { "x-a": "1" }, "download": "a.pdf" })
+    );
+    // A look-alike object is plain JSON.
+    env.write(
+        "server/fake.js",
+        r#"export default () => ({ key: "k", status: 200, headers: null, download: null });"#,
+    );
+    let RunResult::Ok(reply) = env.run("server/fake.js", json!({}), 5000).await else {
+        panic!("call failed");
+    };
+    assert!(!reply.file);
 }

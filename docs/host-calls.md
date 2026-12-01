@@ -41,6 +41,11 @@ space (for QuickJS under wasmtime, wasmi would run in the same guest).
   as JSON.
 - **SQL values** are `null`, numbers, BigInts (integers outside the safe
   range), strings and byte arrays, in both directions (`docs/sql.md`).
+- **Stored files** (`docs/file-storage.md`): an info record is `{ key, size,
+  sha256, contentType, public, modified }` (`modified` in ms). A key is a
+  string of 1 to 1024 bytes without control characters, checked before the
+  host is called. A failed precondition throws `Error("precondition
+  failed")`; a call that starts after the call's deadline throws.
 - **Errors**:
   - A bad argument throws a `TypeError` (wrong type) or a `RangeError` (out of
     range). It is never coerced and never panics.
@@ -60,6 +65,13 @@ space (for QuickJS under wasmtime, wasmi would run in the same guest).
 | `__host_sql(statements)` | array of result records | see `docs/sql.md` |
 | `__host_sql_exec(script)` | | one transaction |
 | `__host_log(level, message)` | | |
+| `__host_files_put(key, bytes, options)` | info record | `options` `{ contentType, public, ifMatch, ifNoneMatch }`, each `null` when absent; at most 16 MiB |
+| `__host_files_get(key, offset, length)` | `{ info, bytes }` or `null` | `offset`/`length` numbers or `null`; at most 16 MiB |
+| `__host_files_head(key)` | info record or `null` | |
+| `__host_files_delete(key)` | boolean | whether it existed |
+| `__host_files_list(prefix, delimiter, after, limit)` | `{ objects, prefixes, next }` | each `null` when absent; `limit` 1 to 1000 |
+| `__host_files_copy(from, to, options)` | info record | options as for put |
+| `__host_files_set_public(key, public)` | | throws if there is no such key |
 | `__host_fetch(request)` | Promise of response | async; see below |
 | `__host_sleep(id, ms)` | Promise of `"fired"` / `"cancelled"` | async; timers |
 | `__host_clear_sleep(id)` | | |
@@ -137,7 +149,12 @@ the heap limit.
   returned `Response`, or from a descriptor whose `body` is an `ArrayBuffer`
   or a typed array. They are sent as they are; the default content type is
   `application/octet-stream`.
-- `RunResult::Ok(Reply { json, body })` carries both to the server.
+- A handler that returns `ctx.files.response(key, ...)` resolves to
+  `[json, undefined, true]`, `json` being `{ key, status, headers, download }`.
+  The prelude records each descriptor it makes in a private `WeakSet`, so an
+  object that merely looks like one is plain JSON. The server streams the
+  stored object itself.
+- `RunResult::Ok(Reply { json, body, file })` carries these to the server.
 
 ## Keys
 

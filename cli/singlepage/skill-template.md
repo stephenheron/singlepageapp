@@ -305,6 +305,7 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
   - `ctx.kv` — the same store with full access, including `private` keys and
     `set(key, value, { class })`.
   - `ctx.sql` — the site's own SQLite database (see "SQL database" below).
+  - `ctx.files` — the site's stored files (see "Stored files" below).
   - `ctx.json(data, init?)`, `ctx.text(body, init?)`, `ctx.html(body, init?)` —
     response helpers.
   - `ctx.redirect(location, status = 302)` — send the visitor to a path or URL
@@ -327,6 +328,7 @@ await fn.post("users", { email });           // POST /__fn/users  (JSON body)
 
 What the handler returns becomes the response:
 
+- `ctx.files.response(key)` streams a stored file (see "Stored files").
 - `ctx.json(...)`, `ctx.text(...)`, `ctx.html(...)`, `ctx.redirect(...)`, a
   `Response`, or your own `{ status, headers, body }` object (`body` may be
   left out when there is none). `status` must be an integer from 200 to
@@ -495,6 +497,73 @@ export default (req, ctx) => {
   them.
 - `singlepage migrations` (or `--live`) shows what has run. Don't touch the
   `_singlepage_migrations` table; it is the record.
+
+## Stored files — `ctx.files` and `singlepage files`
+
+Each site has a file store for data that isn't code: uploads a visitor sends
+to a server function, generated reports, media the owner adds. Objects have
+keys like `avatars/u1.png`, are **private unless marked public**, and are
+the site's **data, not its code**: they don't go in `public/`, aren't part of
+releases, and `promote` / `rollback` never move them (like KV and SQL). The
+preview has its own store; `singlepage preview reset --from-live` copies
+live's into it.
+
+```js
+// server/avatar.js — store what the visitor sent, serve it back
+export default (req, ctx) => {
+  const key = `avatars/${ctx.user.id}.png`;
+  if (req.method === "PUT") {
+    if (req.bytes.length > 2_000_000) return ctx.json({ error: "too big" }, { status: 413 });
+    ctx.files.put(key, req.bytes, { contentType: "image/png", public: true });
+    return { url: ctx.files.url(key) };          // "/__files/avatars/….png"
+  }
+  return ctx.files.response(key);                 // streams it; 404 if missing
+};
+```
+
+- `ctx.files.put(key, data, { contentType?, public?, ifMatch?, ifNoneMatch? })`
+  → info `{ key, size, sha256, contentType, public, modified }`. `data` is a
+  `Uint8Array`, an `ArrayBuffer` or a string. `ifNoneMatch: "*"` writes only a
+  new key.
+- `ctx.files.get(key, { offset?, length? })` → `{ ...info, bytes }` or `null`;
+  `head(key)` → info or `null`; `delete(key)` → whether it existed.
+- `ctx.files.list({ prefix?, delimiter?, after?, limit? })` →
+  `{ objects, prefixes, next }`; pass `next` as `after` for the next page.
+- `ctx.files.copy(from, to)`, `ctx.files.setPublic(key, bool)`.
+- **Serving:** a public object is at `ctx.files.url(key)` (`/__files/<key>`);
+  a private one is a 404 there. To serve a private file to the right person,
+  check who is asking in a function and `return ctx.files.response(key, {
+  download?: "name.pdf" })`. Files are served as untrusted: HTML, SVG and
+  scripts download instead of rendering and never run. Pages and scripts
+  belong in `public/`.
+- **Sizes:** `put` and `get` move at most 16 MiB per call. Bigger files go up
+  with `singlepage files put` and out through `response`, `copy` or a ranged
+  `get`. Quotas: 1 GiB and 100 000 objects per slot, 256 MiB per object;
+  going over throws `site file storage limit exceeded (...)`.
+- Synchronous (no `await`). Validate what visitors upload (size, type) before
+  storing it; the quota is the site's, shared by everyone.
+
+From the command line (deploy key; **the preview unless `--live`**):
+
+```bash
+singlepage files ls [PREFIX] [-r]            # one level, or everything with -r
+singlepage files put photo.jpg photos/ --public
+singlepage files get photos/photo.jpg [LOCAL|-]
+singlepage files rm KEY... | -r PREFIX
+singlepage files public KEY [--off]
+singlepage files sync ./media media/ [--public] [--delete] [--dry-run]
+singlepage files usage
+```
+
+The commands never create the preview: on a site without one they stop and
+say so (`singlepage watch` creates it). Writing to or deleting from live
+(`--live`) changes the real site's data: get the owner's go-ahead first, as
+for `promote`. `sync --delete` on live always asks, even with `-y`.
+`sync --public` makes every synced file public, unchanged ones included;
+without it, existing flags (and types) are kept. Old versions of replaced
+or deleted files take about 15 minutes to be removed; overwriting the same
+files over and over can hit `old versions … are still being cleaned up`
+(retry later).
 
 ## Secrets — `.env`
 

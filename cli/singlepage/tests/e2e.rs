@@ -949,3 +949,230 @@ fn init_private_makes_a_private_site_and_going_public_always_asks() {
     assert_eq!(r.code, Some(1), "{r:?}");
     assert!(r.stderr.contains("not rolled back"), "{r:?}");
 }
+
+#[test]
+fn files_put_ls_get_public_rm_sync_and_usage() {
+    let server = Server::start();
+    let p = Project::new("files");
+    p.init(&server);
+    let site = p.name.clone();
+    let run = |args: &[&str], stdin: &str| {
+        let r = p.run(args, stdin, &[("TZ", "UTC")]);
+        assert_eq!(r.code, Some(0), "{args:?}: {r:?}");
+        r
+    };
+
+    // The preview is the default, and the files commands never create it.
+    let big: Vec<u8> = (0..3_000_000u32).map(|i| (i % 251) as u8).collect();
+    std::fs::write(p.path("big.bin"), &big).expect("write");
+    p.write("hello.txt", "hello");
+    let r = p.run(&["files", "put", "big.bin", "media/"], "", &[]);
+    assert_ne!(r.code, Some(0), "{r:?}");
+    assert!(
+        r.stderr
+            .contains("the site has no preview yet: create it with `singlepage watch`"),
+        "{r:?}"
+    );
+    let key = p.creds()["deployKey"]
+        .as_str()
+        .expect("deploy key")
+        .to_owned();
+    let made = server.api(
+        "PUT",
+        &format!("/api/sites/{site}/files?path=public%2Findex.html&slot=preview"),
+        &key,
+        b"<p>preview</p>",
+    );
+    assert_eq!(made.map(|r| r.0), Some(200));
+    let r = run(&["files", "put", "big.bin", "media/"], "");
+    assert!(
+        r.stdout
+            .contains("Uploaded media/big.bin (2.9 MiB) to the preview."),
+        "{r:?}"
+    );
+    let r = run(
+        &[
+            "files",
+            "put",
+            "hello.txt",
+            "notes/a b.txt",
+            "--live",
+            "--public",
+        ],
+        "",
+    );
+    assert!(r.stdout.contains("to the live, public"), "{r:?}");
+    assert_eq!(
+        server.get(&site, "/__files/notes/a%20b.txt"),
+        Some((200, "hello".to_owned()))
+    );
+
+    // ls: one level by default, everything with -r, JSON.
+    let r = run(&["files", "ls", "--live"], "");
+    assert_eq!(r.stdout.trim(), "notes/", "{r:?}");
+    let r = run(&["files", "ls", "-r", "--live"], "");
+    let line = r.stdout.trim();
+    assert!(
+        line.starts_with("5 B  ") && line.contains("public") && line.ends_with("notes/a b.txt"),
+        "{r:?}"
+    );
+    let r = run(&["files", "ls", "media/", "--json"], "");
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).expect("json");
+    assert_eq!(v["objects"][0]["key"], "media/big.bin", "{v}");
+    assert_eq!(v["objects"][0]["size"], 3_000_000, "{v}");
+
+    // get: to the key's last segment, to a path, to stdout.
+    std::fs::remove_file(p.path("big.bin")).expect("rm");
+    run(&["files", "get", "media/big.bin"], "");
+    assert_eq!(std::fs::read(p.path("big.bin")).expect("read"), big);
+    let r = p.run(
+        &["files", "get", "notes/a b.txt", "out/copy.txt", "--live"],
+        "",
+        &[],
+    );
+    // out/ doesn't exist: an error, and no temp file left behind.
+    assert_ne!(r.code, Some(0), "{r:?}");
+    std::fs::create_dir(p.path("out")).expect("mkdir");
+    run(
+        &["files", "get", "notes/a b.txt", "out/copy.txt", "--live"],
+        "",
+    );
+    assert_eq!(p.read("out/copy.txt"), "hello");
+    assert_eq!(std::fs::read_dir(p.path("out")).expect("dir").count(), 1);
+    let r = run(&["files", "get", "notes/a b.txt", "-", "--live"], "");
+    assert_eq!(r.stdout, "hello");
+    let r = p.run(&["files", "get", "nope"], "", &[]);
+    assert_ne!(r.code, Some(0));
+    assert!(r.stderr.contains("no such object: nope"), "{r:?}");
+
+    // public / --off.
+    let r = run(&["files", "public", "notes/a b.txt", "--off", "--live"], "");
+    assert!(r.stdout.contains("is private"), "{r:?}");
+    assert_eq!(
+        server.get(&site, "/__files/notes/a%20b.txt").map(|r| r.0),
+        Some(404)
+    );
+
+    // usage.
+    let r = run(&["files", "usage", "--json"], "");
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).expect("json");
+    assert_eq!(
+        (v["bytes"].as_u64(), v["objects"].as_u64()),
+        (Some(3_000_000), Some(1)),
+        "{v}"
+    );
+
+    // sync: new and changed files go up; unchanged ones don't; dotfiles skip.
+    p.write("assets/a.txt", "a");
+    p.write("assets/sub/b.txt", "b");
+    p.write("assets/.hidden", "h");
+    let r = run(&["files", "sync", "assets", "site", "--dry-run"], "");
+    assert!(
+        r.stdout.contains("Dry run: 2 to upload, 0 unchanged."),
+        "{r:?}"
+    );
+    let r = run(&["files", "sync", "assets", "site"], "");
+    assert!(r.stdout.contains("2 uploaded, 0 unchanged."), "{r:?}");
+    assert!(r.stderr.contains("Skipped .hidden"), "{r:?}");
+    let r = run(&["files", "sync", "assets", "site"], "");
+    assert!(
+        r.stdout.contains("0 uploaded, 2 unchanged."),
+        "a second sync is a no-op: {r:?}"
+    );
+    // Same size, different bytes: the hash decides.
+    p.write("assets/a.txt", "z");
+    std::fs::remove_file(p.path("assets/sub/b.txt")).expect("rm");
+    let r = run(&["files", "sync", "assets", "site/"], "");
+    assert!(r.stdout.contains("1 uploaded, 0 unchanged."), "{r:?}");
+    let r = run(&["files", "get", "site/a.txt", "-"], "");
+    assert_eq!(r.stdout, "z");
+    // --delete asks; "n" keeps, -y deletes on the preview.
+    let r = run(&["files", "sync", "assets", "site", "--delete"], "n\n");
+    assert!(
+        r.stdout.contains("site/sub/b.txt") && r.stdout.contains("Nothing deleted."),
+        "{r:?}"
+    );
+    let r = run(&["files", "sync", "assets", "site", "--delete", "-y"], "");
+    assert!(
+        r.stdout.contains("0 uploaded, 1 unchanged, 1 deleted."),
+        "{r:?}"
+    );
+
+    // --public: uploads, and unchanged private files, become public.
+    let r = run(
+        &["files", "sync", "assets", "site", "--public", "--dry-run"],
+        "",
+    );
+    assert!(r.stdout.contains("would make site/a.txt public"), "{r:?}");
+    let r = run(&["files", "sync", "assets", "site", "--public"], "");
+    assert!(r.stdout.contains("Made site/a.txt public."), "{r:?}");
+    let r = run(&["files", "ls", "-r", "site/", "--json"], "");
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).expect("json");
+    assert_eq!(v["objects"][0]["public"], true, "{v}");
+    // Without it, a re-upload keeps the flag (and, with no type sent, the type).
+    run(
+        &[
+            "files",
+            "put",
+            "hello.txt",
+            "site/a.txt",
+            "--content-type",
+            "text/x-note",
+        ],
+        "",
+    );
+    let r = run(&["files", "ls", "-r", "site/", "--json"], "");
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).expect("json");
+    assert_eq!(
+        (&v["objects"][0]["public"], &v["objects"][0]["contentType"]),
+        (&serde_json::json!(true), &serde_json::json!("text/x-note")),
+        "{v}"
+    );
+    p.write("assets/a.txt", "q");
+    run(&["files", "sync", "assets", "site"], "");
+    let r = run(&["files", "ls", "-r", "site/", "--json"], "");
+    let v: serde_json::Value = serde_json::from_str(&r.stdout).expect("json");
+    assert_eq!(
+        (&v["objects"][0]["public"], &v["objects"][0]["contentType"]),
+        (&serde_json::json!(true), &serde_json::json!("text/x-note")),
+        "{v}"
+    );
+
+    // On live, --delete asks even with -y.
+    run(&["files", "sync", "assets", "site", "--live"], "");
+    run(
+        &["files", "put", "hello.txt", "site/extra.txt", "--live"],
+        "",
+    );
+    let r = run(
+        &[
+            "files", "sync", "assets", "site", "--live", "--delete", "-y",
+        ],
+        "",
+    );
+    assert!(
+        r.stdout.contains("asks even with -y") && r.stdout.contains("Nothing deleted."),
+        "{r:?}"
+    );
+    let r = run(
+        &[
+            "files", "sync", "assets", "site", "--live", "--delete", "-y",
+        ],
+        "y\n",
+    );
+    assert!(r.stdout.contains("1 deleted"), "{r:?}");
+
+    // rm: by key, and by prefix after asking.
+    let r = run(&["files", "rm", "media/big.bin", "nope"], "");
+    assert!(r.stdout.contains("Deleted media/big.bin."), "{r:?}");
+    assert!(r.stderr.contains("No such object: nope"), "{r:?}");
+    let r = p.run(&["files", "rm", "-r", "site/"], "", &[]);
+    assert_ne!(r.code, Some(0), "{r:?}");
+    assert!(
+        r.stdout.contains("Delete 1 object") || r.stderr.contains("cancelled"),
+        "{r:?}"
+    );
+    run(&["files", "rm", "-r", "site/", "-y"], "");
+    let r = run(&["files", "ls", "-r"], "");
+    assert!(r.stdout.is_empty(), "{r:?}");
+}

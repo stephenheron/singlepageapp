@@ -54,7 +54,10 @@ pub async fn handle_fn(
         }
         Err(FnPathError::OutsideServerDir) => return not_found(),
     };
-    run(state, site, &relpath, method, url, headers, body, user_id).await
+    run(
+        state, site, &relpath, method, url, headers, body, user_id, false,
+    )
+    .await
 }
 
 /// Run the function a route names (`script`, e.g. `server/feed.js`) for a
@@ -75,8 +78,10 @@ pub async fn handle_route(
     body: Body,
     user_id: &str,
 ) -> Res {
-    let res = run(state, site, script, method, url, headers, body, user_id).await;
-    with_client(res).await
+    run(
+        state, site, script, method, url, headers, body, user_id, true,
+    )
+    .await
 }
 
 /// Insert the client tag into an HTML document.
@@ -108,7 +113,8 @@ async fn with_client(res: Res) -> Res {
 }
 
 /// Run `relpath` (a site-relative script) for this request and answer with
-/// what it returns.
+/// what it returns. `page`: the answer is one of the site's pages, so an
+/// HTML document gets the client tag (never a stored file's bytes).
 #[allow(clippy::too_many_arguments)]
 async fn run(
     state: &AppState,
@@ -119,6 +125,7 @@ async fn run(
     headers: &HeaderMap,
     body: Body,
     user_id: &str,
+    page: bool,
 ) -> Res {
     let body = read_body(method, body, state.config().max_body_bytes).await;
     let request = marshal_request(method, url, headers);
@@ -136,7 +143,22 @@ async fn run(
         .await;
     let elapsed = started.elapsed();
     let counted = !matches!(result, RunResult::NotFound);
-    let res = response_for(state, site, relpath, result);
+    let res = match result {
+        // `ctx.files.response(...)`: the server streams the object.
+        RunResult::Ok(reply) if reply.file => {
+            match crate::files_route::file_reply(state, site, method, headers, &reply.json).await {
+                Ok(res) => res,
+                Err(why) => {
+                    if let Err(e) = state.storage().append_log(site, relpath, "error", &why) {
+                        eprintln!("log append failed for {site}: {e}");
+                    }
+                    http::error(StatusCode::INTERNAL_SERVER_ERROR, &why)
+                }
+            }
+        }
+        other if page => with_client(response_for(state, site, relpath, other)).await,
+        other => response_for(state, site, relpath, other),
+    };
     if counted {
         let failed = res.status().is_server_error();
         state
@@ -263,7 +285,7 @@ struct Descriptor<'a> {
 ///
 /// Anything else is sent unchanged as JSON. `Err` says what was invalid.
 pub fn to_response(reply: Reply) -> Result<Res, String> {
-    let Reply { json, body } = reply;
+    let Reply { json, body, .. } = reply;
     let is_descriptor = serde_json::from_str::<HashMap<String, &RawValue>>(&json)
         .is_ok_and(|fields| fields.contains_key("body"));
     if !is_descriptor {
@@ -316,7 +338,7 @@ fn descriptor_response(d: Descriptor, bytes: Option<Vec<u8>>) -> Result<Res, Str
 }
 
 /// A descriptor's `status`: an integer from 200 to 599.
-fn response_status(v: &serde_json::Value) -> Result<StatusCode, String> {
+pub(crate) fn response_status(v: &serde_json::Value) -> Result<StatusCode, String> {
     v.as_u64()
         .filter(|n| (200..=599).contains(n))
         .and_then(|n| u16::try_from(n).ok())
@@ -325,7 +347,9 @@ fn response_status(v: &serde_json::Value) -> Result<StatusCode, String> {
 }
 
 /// A descriptor's `headers` as `(name, value)` pairs, in order.
-fn header_pairs(headers: Option<&serde_json::Value>) -> Result<Vec<(String, String)>, String> {
+pub(crate) fn header_pairs(
+    headers: Option<&serde_json::Value>,
+) -> Result<Vec<(String, String)>, String> {
     use serde_json::Value;
     let scalar = |name: &str, v: &Value| match v {
         Value::String(s) => Ok(s.clone()),
@@ -372,7 +396,7 @@ fn header_pairs(headers: Option<&serde_json::Value>) -> Result<Vec<(String, Stri
 
 /// One header: the name must be an HTTP token, the value (trimmed of spaces
 /// and tabs) must not contain control characters.
-fn header_pair(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), String> {
+pub(crate) fn header_pair(name: &str, value: &str) -> Result<(HeaderName, HeaderValue), String> {
     let name = HeaderName::from_bytes(name.as_bytes())
         .map_err(|_| format!("invalid response header name {name:?}"))?;
     let value =
@@ -421,6 +445,7 @@ mod tests {
         let reply = Reply {
             json: json.to_owned(),
             body: Some(body.to_vec()),
+            file: false,
         };
         to_response(reply).unwrap_or_else(|e| panic!("{json}: {e}"))
     }

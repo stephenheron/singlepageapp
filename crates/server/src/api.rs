@@ -27,8 +27,7 @@
 //! version 1 (the CLIs from before the header).
 
 use std::io;
-use std::path::Path;
-use std::sync::{OnceLock, RwLock};
+use std::path::{Path, PathBuf};
 
 use axum::body::Body;
 use axum::http::{HeaderMap, Method, StatusCode, header};
@@ -114,6 +113,33 @@ pub enum ApiRoute {
     Access { name: String, link: bool },
     /// `GET|POST /api/sites/<name>/migrations?slot=`
     Migrations { name: String },
+    /// `GET …/objects`, `GET …/objects/usage`,
+    /// `PUT|GET|HEAD|PATCH|DELETE …/objects/object` (`crate::objects_api`)
+    Objects { name: String, action: ObjectsAction },
+}
+
+/// What a [`ApiRoute::Objects`] request does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ObjectsAction {
+    List,
+    Usage,
+    /// One object, by `?key=`; the method says what to do with it.
+    Object,
+}
+
+impl ApiRoute {
+    /// Whether the request body is exempt from the global body cap: an
+    /// object upload, whose handler enforces the per-object cap itself.
+    pub fn uncapped_body(&self, method: &Method) -> bool {
+        *method == Method::PUT
+            && matches!(
+                self,
+                ApiRoute::Objects {
+                    action: ObjectsAction::Object,
+                    ..
+                }
+            )
+    }
 }
 
 /// What a [`ApiRoute::Releases`] request does.
@@ -208,6 +234,29 @@ pub fn match_route(method: &Method, pathname: &str) -> Option<ApiRoute> {
         ["migrations"] if method == Method::GET || method == Method::POST => {
             Some(ApiRoute::Migrations { name })
         }
+        ["objects"] if method == Method::GET => Some(ApiRoute::Objects {
+            name,
+            action: ObjectsAction::List,
+        }),
+        ["objects", "usage"] if method == Method::GET => Some(ApiRoute::Objects {
+            name,
+            action: ObjectsAction::Usage,
+        }),
+        ["objects", "object"]
+            if [
+                Method::PUT,
+                Method::GET,
+                Method::HEAD,
+                Method::PATCH,
+                Method::DELETE,
+            ]
+            .contains(method) =>
+        {
+            Some(ApiRoute::Objects {
+                name,
+                action: ObjectsAction::Object,
+            })
+        }
         _ => None,
     }
 }
@@ -261,6 +310,10 @@ async fn route_api(
         Some(ApiRoute::Eval { name }) => eval_route(state, url, headers, body, &name).await,
         Some(ApiRoute::Migrations { name }) => {
             migrations_route(state, method, url, headers, &name).await
+        }
+        Some(ApiRoute::Objects { name, action }) => {
+            crate::objects_api::objects_route(state, method, url, headers, body, &name, action)
+                .await
         }
         Some(ApiRoute::Access { name, link }) => {
             access_route(state, headers, https, body, &name, link).await
@@ -379,7 +432,7 @@ fn verify_deploy_key(storage: &Storage, site: &str, token: &str) -> Result<bool,
 /// carries that site's deploy key; otherwise the response to send. Existence
 /// is checked first: checking the key opens the site's database, which must
 /// not happen for a deleted site (or a path outside the sites dir).
-async fn deploy_auth(
+pub(crate) async fn deploy_auth(
     state: &AppState,
     headers: &HeaderMap,
     raw_name: &str,
@@ -432,18 +485,6 @@ pub fn slugify(input: &str) -> String {
         }
     }
     out.trim_matches('-').to_owned()
-}
-
-/// Site lifecycle versus file writes. Creation and deletion take it
-/// exclusively, so two concurrent creates can't pick the same free name and a
-/// create can't interleave with a delete of that name. A file upload or delete
-/// takes it shared around its filesystem work and re-checks that the site
-/// exists under it, so a write can't recreate a site that a delete has just
-/// renamed away. (Deletes are rare and writes are short, so one lock for all
-/// sites is enough.)
-fn lifecycle_lock() -> &'static RwLock<()> {
-    static LOCK: OnceLock<RwLock<()>> = OnceLock::new();
-    LOCK.get_or_init(|| RwLock::new(()))
 }
 
 /// `base`, else `base-1`, `base-2`, ... among the
@@ -539,7 +580,7 @@ async fn create_site(state: &AppState, headers: &HeaderMap, https: bool, body: B
 
     let st = state.clone();
     let created = blocking(move || {
-        let _guard = lifecycle_lock().write().unwrap_or_else(|e| e.into_inner());
+        let _guard = sites::lifecycle_lock().blocking_write();
         let name = unique_site_name(&st.config().sites_dir, &base);
         let dir = st.site_dir(&name);
         // A private site's config goes in first, so that no request finds
@@ -602,22 +643,31 @@ async fn delete_site(state: &AppState, headers: &HeaderMap, raw_name: &str) -> R
     let st = state.clone();
     let n = name.clone();
     let removed = blocking(move || {
-        let _guard = lifecycle_lock().write().unwrap_or_else(|e| e.into_inner());
-        let preview = sites::preview_key(&n);
-        st.hook_cron_stop(&n);
-        st.hook_domains_forget_site(&n);
-        st.access().forget(&n);
-        st.stats().forget_site(&n);
-        forget_key(&st, &n, true);
-        forget_key(&st, &preview, true);
-        let res = sites::remove_site_dir(&st.config().sites_dir, &n);
-        // A request that reopened the databases before the directory was
-        // renamed holds files that are now gone; forget them so a recreated
-        // site is fresh. (Opening never recreates the site directory, so
-        // nothing reappears.)
-        st.storage().close_site(&n);
-        st.storage().close_site(&preview);
-        res.map_err(StorageError::Io)
+        let aside = {
+            let _guard = sites::lifecycle_lock().blocking_write();
+            let preview = sites::preview_key(&n);
+            st.hook_cron_stop(&n);
+            st.hook_domains_forget_site(&n);
+            st.access().forget(&n);
+            st.stats().forget_site(&n);
+            forget_key(&st, &n, true);
+            forget_key(&st, &preview, true);
+            let res = sites::move_site_dir_aside(&st.config().sites_dir, &n);
+            // A request that reopened the databases before the directory was
+            // renamed holds files that are now gone; forget them so a recreated
+            // site is fresh. (Opening never recreates the site directory, so
+            // nothing reappears.)
+            st.storage().close_site(&n);
+            st.storage().close_site(&preview);
+            res.map_err(StorageError::Io)?
+        };
+        // The rename was the atomic step; removing the tree (stored files
+        // included) needs no lock. A crash here leaves a leftover that the
+        // next start removes.
+        match aside {
+            Some(dir) => std::fs::remove_dir_all(dir).map_err(StorageError::Io),
+            None => Ok(()),
+        }
     })
     .await;
     if let Err(e) = removed {
@@ -678,7 +728,7 @@ fn domain_error(e: &DomainError) -> Res {
 }
 
 /// `await req.json()`: the parsed body, or `400 invalid JSON body`.
-async fn json_body(state: &AppState, body: Body) -> Result<serde_json::Value, Box<Res>> {
+pub(crate) async fn json_body(state: &AppState, body: Body) -> Result<serde_json::Value, Box<Res>> {
     let bytes = read_body(state, body).await?;
     serde_json::from_str(&decode_text(&bytes))
         .map_err(|_| Box::new(error(StatusCode::BAD_REQUEST, "invalid JSON body")))
@@ -1074,7 +1124,7 @@ async fn files(
     let st = state.clone();
     let (n, rel) = (name.clone(), relpath.clone());
     let done = tokio::task::spawn_blocking(move || {
-        let _guard = lifecycle_lock().read().unwrap_or_else(|e| e.into_inner());
+        let _guard = sites::lifecycle_lock().blocking_read();
         // Checked again under the lock: the site may have been deleted while
         // the body was arriving, and writing would recreate its directory.
         if !st.site_dir(&n).is_dir() {
@@ -1165,6 +1215,127 @@ fn flag(body: &serde_json::Value, name: &str) -> Result<bool, Box<Res>> {
     }
 }
 
+/// `preview delete` (`reset` false) and `preview reset [--from-live]`.
+///
+/// The global lifecycle lock is held exclusively only for the quick steps:
+/// moving the old preview aside and snapshotting live's databases into a
+/// staging directory (phase 1), and renaming the staging directory into
+/// place (phase 3). Hard-linking the stored files' blobs (phase 2), and
+/// removing the old preview's tree, run without it, so a preview with many
+/// objects doesn't hold up every site's uploads, logs and migrations. The
+/// staging directory is not a slot until the rename, so the new preview
+/// appears complete or not at all. Whatever went wrong, there is then no
+/// preview, as after `preview delete`: never one whose rows name missing
+/// blobs. A preview created while phase 2 ran (an upload to it) is replaced.
+async fn reset_preview(
+    state: &AppState,
+    name: &str,
+    reset: bool,
+    from_live: bool,
+) -> Result<(), StorageError> {
+    let sites_dir = state.config().sites_dir.clone();
+    let key = sites::preview_key(name);
+    // Phase 1.
+    let (st, n, k, dir) = (
+        state.clone(),
+        name.to_owned(),
+        key.clone(),
+        sites_dir.clone(),
+    );
+    let (old, staged) = blocking(move || {
+        let _guard = sites::lifecycle_lock().blocking_write();
+        if !st.site_dir(&n).is_dir() {
+            return Err(StorageError::NoSite);
+        }
+        forget_key(&st, &k, !reset);
+        let old = sites::move_preview_dir_aside(&dir, &n)?;
+        st.storage().close_site(&k);
+        if !reset {
+            return Ok((old, None));
+        }
+        let staging = sites::staging_dir(&dir, &format!("{n}-preview"));
+        let built = (|| {
+            std::fs::create_dir(&staging)?;
+            let mut blobs = None;
+            if from_live {
+                crate::releases::link_code(&st.site_dir(&n), &staging)?;
+                let data = staging.join(storage::DATA_DIR);
+                std::fs::create_dir(&data)?;
+                st.storage().copy_kv_to(&n, &data.join(storage::KV_FILE))?;
+                st.storage()
+                    .copy_app_to(&n, &data.join(storage::APP_FILE))?;
+                blobs = st
+                    .storage()
+                    .copy_files_to(&n, &data.join(storage::FILES_FILE))?;
+            }
+            Ok::<_, StorageError>(blobs)
+        })();
+        Ok((old, Some((staging, built))))
+    })
+    .await?;
+    let discard = |p: PathBuf| async move {
+        let _ = tokio::task::spawn_blocking(move || std::fs::remove_dir_all(p)).await;
+    };
+    if let Some(old) = old {
+        discard(old).await;
+    }
+    let Some((staging, built)) = staged else {
+        return Ok(());
+    };
+    // Phase 2: the stored files' blobs, linked in without the lock.
+    let seeded = match built {
+        Ok(Some(blobs)) => state
+            .files()
+            .seed_slot(name, &staging.join(storage::DATA_DIR), blobs)
+            .await
+            .map_err(|e| StorageError::Io(io::Error::other(e.to_string()))),
+        Ok(None) => Ok(()),
+        Err(e) => Err(e),
+    };
+    if let Err(e) = seeded {
+        discard(staging).await;
+        return Err(e);
+    }
+    // Phase 3.
+    let (st, n, k, dir, stg) = (
+        state.clone(),
+        name.to_owned(),
+        key,
+        sites_dir,
+        staging.clone(),
+    );
+    let swapped = blocking(move || {
+        let _guard = sites::lifecycle_lock().blocking_write();
+        if !st.site_dir(&n).is_dir() {
+            return Err(StorageError::NoSite);
+        }
+        forget_key(&st, &k, false);
+        let interim = sites::move_preview_dir_aside(&dir, &n)?;
+        st.storage().close_site(&k);
+        std::fs::rename(&stg, st.site_dir(&k))?;
+        st.storage().meta_set(
+            &n,
+            storage::PREVIEW_DEPLOYED_AT_META,
+            &storage::now_ms().to_string(),
+        )?;
+        st.hook_reload(&k, "/");
+        Ok(interim)
+    })
+    .await;
+    match swapped {
+        Ok(interim) => {
+            if let Some(p) = interim {
+                discard(p).await;
+            }
+            Ok(())
+        }
+        Err(e) => {
+            discard(staging).await;
+            Err(e)
+        }
+    }
+}
+
 /// `handlePreview` (deploy key):
 ///
 /// ```text
@@ -1228,51 +1399,7 @@ async fn preview_route(
                 Ok(b) => b && reset,
                 Err(res) => return *res,
             };
-            let st = state.clone();
-            let n = name.clone();
-            let done = blocking(move || {
-                let _guard = lifecycle_lock().write().unwrap_or_else(|e| e.into_inner());
-                if !st.site_dir(&n).is_dir() {
-                    return Err(StorageError::NoSite);
-                }
-                let key = sites::preview_key(&n);
-                forget_key(&st, &key, !reset);
-                sites::remove_preview_dir(&st.config().sites_dir, &n)?;
-                st.storage().close_site(&key);
-                if reset {
-                    // Built aside and renamed into place, so a request to the
-                    // preview meanwhile finds no preview rather than a
-                    // half-built one (and can't create databases in it).
-                    let live = st.site_dir(&n);
-                    let staging = live.join(".preview-new");
-                    let _ = std::fs::remove_dir_all(&staging);
-                    std::fs::create_dir(&staging)?;
-                    let built = (|| {
-                        if from_live {
-                            crate::releases::link_code(&live, &staging)?;
-                            let data = staging.join(storage::DATA_DIR);
-                            std::fs::create_dir(&data)?;
-                            st.storage().copy_kv_to(&n, &data.join(storage::KV_FILE))?;
-                            st.storage()
-                                .copy_app_to(&n, &data.join(storage::APP_FILE))?;
-                        }
-                        std::fs::rename(&staging, st.site_dir(&key))?;
-                        Ok::<(), StorageError>(())
-                    })();
-                    if built.is_err() {
-                        let _ = std::fs::remove_dir_all(&staging);
-                    }
-                    built?;
-                    st.storage().meta_set(
-                        &n,
-                        storage::PREVIEW_DEPLOYED_AT_META,
-                        &storage::now_ms().to_string(),
-                    )?;
-                    st.hook_reload(&key, "/");
-                }
-                Ok(())
-            })
-            .await;
+            let done = reset_preview(state, &name, reset, from_live).await;
             match done {
                 Ok(()) => {}
                 Err(StorageError::NoSite) => return unknown_site(),
@@ -1537,9 +1664,9 @@ async fn release_route(
     let st = state.clone();
     let done = tokio::task::spawn_blocking(
         move || -> Result<(StatusCode, serde_json::Value), ReleaseFail> {
-            let lock = lifecycle_lock();
-            let _write = writes.then(|| lock.write().unwrap_or_else(|e| e.into_inner()));
-            let _read = (!writes).then(|| lock.read().unwrap_or_else(|e| e.into_inner()));
+            let lock = sites::lifecycle_lock();
+            let _write = writes.then(|| lock.blocking_write());
+            let _read = (!writes).then(|| lock.blocking_read());
             let site_dir = st.site_dir(&name);
             if !site_dir.is_dir() {
                 return Err(ReleaseFail::NoSite);
@@ -1738,7 +1865,7 @@ async fn migrations_route(
     let run = method == Method::POST;
     let st = state.clone();
     let done = blocking(move || {
-        let _guard = lifecycle_lock().read().unwrap_or_else(|e| e.into_inner());
+        let _guard = sites::lifecycle_lock().blocking_read();
         if !st.site_dir(&name).is_dir() {
             return Ok(Err((
                 StatusCode::NOT_FOUND,
@@ -1857,7 +1984,7 @@ async fn logs_route(state: &AppState, url: &Url, headers: &HeaderMap, raw_name: 
 
     let st = state.clone();
     let rows = blocking(move || {
-        let _guard = lifecycle_lock().read().unwrap_or_else(|e| e.into_inner());
+        let _guard = sites::lifecycle_lock().blocking_read();
         let key = if preview {
             sites::preview_key(&name)
         } else {
@@ -2145,6 +2272,81 @@ fn to_json<T: Serialize>(v: &T) -> serde_json::Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn app_state(sites: &Path) -> AppState {
+        use std::ffi::OsString;
+        let vars = [
+            ("SINGLEPAGE_APP_TOKEN", OsString::from("t")),
+            ("BASE_DOMAIN", OsString::from("localhost")),
+            ("SINGLEPAGE_SITES_DIR", sites.as_os_str().to_owned()),
+            ("SINGLEPAGE_MIN_FREE_DISK_BYTES", OsString::from("0")),
+        ];
+        let cfg = crate::config::Config::from_lookup(
+            |k| vars.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone()),
+            Path::new("/"),
+        )
+        .expect("config");
+        AppState::new(cfg)
+    }
+
+    /// `preview reset --from-live` that fails while linking blobs leaves no
+    /// preview at all (never one whose rows name missing blobs), and the
+    /// old preview is gone either way; a reset that works carries the files.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_reset_that_fails_part_way_leaves_no_preview() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir_all(dir.path().join("s/preview/public")).expect("dirs");
+        let st = app_state(dir.path());
+        let put = |key: &'static str| {
+            st.files().put(
+                "s",
+                key,
+                3,
+                Body::from("abc"),
+                crate::files::WriteOptions::default(),
+            )
+        };
+        put("a.txt").await.expect("put");
+        let (_, blob) = st
+            .files()
+            .row("s", "a.txt")
+            .await
+            .expect("row")
+            .expect("found");
+        let shard = dir.path().join("s/data/objects").join(blob.shard());
+
+        // Linking can't read live's shard: the reset fails after the old
+        // preview was taken away.
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o000)).expect("chmod");
+        let failed = reset_preview(&st, "s", true, true).await;
+        std::fs::set_permissions(&shard, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        assert!(failed.is_err(), "{failed:?}");
+        assert!(
+            !dir.path().join("s/preview").exists(),
+            "no half-built preview"
+        );
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .expect("ls")
+            .filter_map(Result::ok)
+            .map(|e| e.file_name())
+            .filter(|n| n != "s")
+            .collect();
+        assert!(
+            leftovers.is_empty(),
+            "staging and the old preview removed: {leftovers:?}"
+        );
+
+        reset_preview(&st, "s", true, true).await.expect("reset");
+        let got = st
+            .files()
+            .read("preview--s", "a.txt", 0, None, 16)
+            .await
+            .expect("read")
+            .expect("found");
+        assert_eq!(got.1, b"abc");
+    }
 
     #[test]
     fn routes() {

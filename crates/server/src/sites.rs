@@ -117,6 +117,22 @@ pub fn list(sites_dir: &Path) -> Vec<String> {
     names
 }
 
+/// Site lifecycle versus writes into a site. Creation, deletion, promote,
+/// rollback and preview resets take it exclusively, so two concurrent
+/// creates can't pick the same free name and a create can't interleave with
+/// a delete of that name. A code upload, a migration run or a stored file's
+/// commit takes it shared around its filesystem work and re-checks that the
+/// site exists under it, so a write can't recreate a site that a delete has
+/// just renamed away. (Deletes are rare and writes are short, so one lock
+/// for all sites is enough.)
+///
+/// A tokio lock, so the file store's async commit can hold it; synchronous
+/// callers (on the blocking pool) use `blocking_read` / `blocking_write`.
+pub fn lifecycle_lock() -> &'static tokio::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+}
+
 /// Prefix of a site directory being deleted. Never slug-shaped, so the
 /// directory stops being a site the moment it is renamed.
 const DELETING_PREFIX: &str = ".deleting-";
@@ -130,18 +146,49 @@ pub fn remove_site_dir(sites_dir: &Path, name: &str) -> io::Result<()> {
     remove_aside(sites_dir, &site_dir(sites_dir, name), name)
 }
 
-/// [`remove_site_dir`] for `name`'s preview: the live site is untouched.
-pub fn remove_preview_dir(sites_dir: &Path, name: &str) -> io::Result<()> {
-    remove_aside(
+/// The first half of [`remove_site_dir`]: rename the site's directory aside
+/// (the atomic step: it stops being a site) and return where it went, for
+/// the caller to remove once it no longer holds the lifecycle lock (a site
+/// with a gigabyte of stored files takes a while). `None` if there was no
+/// directory.
+pub fn move_site_dir_aside(sites_dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    move_aside(sites_dir, &site_dir(sites_dir, name), name)
+}
+
+/// [`move_site_dir_aside`] for `name`'s preview: the live site is
+/// untouched.
+pub fn move_preview_dir_aside(sites_dir: &Path, name: &str) -> io::Result<Option<PathBuf>> {
+    move_aside(
         sites_dir,
         &site_dir(sites_dir, &preview_key(name)),
         &format!("{name}-preview"),
     )
 }
 
+/// A fresh path in `sites_dir` (same filesystem) to build a directory in
+/// before renaming it into place. Named like a deletion leftover, so it is
+/// never a site, and [`purge_deleted`] clears it if a crash leaves it.
+pub fn staging_dir(sites_dir: &Path, label: &str) -> PathBuf {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    sites_dir.join(format!(
+        "{DELETING_PREFIX}{label}-new-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ))
+}
+
 /// Rename `dir` to a deletion leftover in `sites_dir` (same filesystem),
 /// then remove that.
 fn remove_aside(sites_dir: &Path, dir: &Path, label: &str) -> io::Result<()> {
+    match move_aside(sites_dir, dir, label)? {
+        Some(aside) => std::fs::remove_dir_all(&aside),
+        None => Ok(()),
+    }
+}
+
+/// Rename `dir` to a deletion leftover in `sites_dir`; `None` if it doesn't
+/// exist.
+fn move_aside(sites_dir: &Path, dir: &Path, label: &str) -> io::Result<Option<PathBuf>> {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let aside = sites_dir.join(format!(
         "{DELETING_PREFIX}{label}-{}-{}",
@@ -149,8 +196,8 @@ fn remove_aside(sites_dir: &Path, dir: &Path, label: &str) -> io::Result<()> {
         SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     match std::fs::rename(dir, &aside) {
-        Ok(()) => std::fs::remove_dir_all(&aside),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Ok(()) => Ok(Some(aside)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(e),
     }
 }
@@ -385,11 +432,29 @@ mod tests {
         assert!(!root.join("a").exists());
         assert_eq!(list(root), ["b-site"]);
         std::fs::create_dir_all(root.join("b-site/preview/public")).expect("mkdir");
-        remove_preview_dir(root, "b-site").expect("remove preview");
-        remove_preview_dir(root, "b-site").expect("already gone");
+        let aside = move_preview_dir_aside(root, "b-site")
+            .expect("move preview")
+            .expect("it existed");
+        assert!(
+            move_preview_dir_aside(root, "b-site")
+                .expect("already gone")
+                .is_none()
+        );
         assert!(!root.join("b-site/preview").exists() && root.join("b-site").is_dir());
+        assert_eq!(
+            list(root),
+            ["b-site"],
+            "a moved-aside preview is not a site"
+        );
+        let staging = staging_dir(root, "b-site-preview");
+        std::fs::create_dir(&staging).expect("staging");
+        assert_eq!(list(root), ["b-site"], "nor is a staging directory");
 
         purge_deleted(root);
+        assert!(
+            !aside.exists() && !staging.exists(),
+            "both cleared at start"
+        );
         assert!(!root.join(".deleting-old-1-0").exists());
         assert!(root.join("Not_A_Slug").exists());
         assert!(root.join("b-site").exists());

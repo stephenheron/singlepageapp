@@ -162,6 +162,71 @@ files:
     |     ): Array<SqlSummary & { rows: SqlRow[] }>;
     |   }
     | 
+    |   /** A stored file's metadata. */
+    |   export interface FileInfo {
+    |     key: string;
+    |     /** Bytes. */
+    |     size: number;
+    |     /** Hex SHA-256 of the bytes; the object's ETag. */
+    |     sha256: string;
+    |     contentType: string;
+    |     /** Served from `/__files/<key>` when true. */
+    |     public: boolean;
+    |     /** Milliseconds since the epoch. */
+    |     modified: number;
+    |   }
+    | 
+    |   export interface FilePutOptions {
+    |     /** Default: guessed from the key (`text/plain; charset=utf-8` for string data). */
+    |     contentType?: string;
+    |     /** Default: the existing object's flag, else private. */
+    |     public?: boolean;
+    |     /** Write only if the current ETag matches (`"<sha256>"` or bare hex). */
+    |     ifMatch?: string;
+    |     /** `"*"`: write only if the key is new. */
+    |     ifNoneMatch?: string;
+    |   }
+    | 
+    |   export interface FileList {
+    |     objects: FileInfo[];
+    |     /** With a delimiter: the rolled-up "directories", e.g. `photos/2026/`. */
+    |     prefixes: string[];
+    |     /** Pass as `after` for the next page; `null` at the end. */
+    |     next: string | null;
+    |   }
+    | 
+    |   /** What `ctx.files.response` returns; return it from a handler. */
+    |   export interface FileReply {
+    |     readonly key: string;
+    |   }
+    | 
+    |   /**
+    |    * The site's stored files: private unless marked public. At most 16 MiB
+    |    * moves per `put` or `get`; larger objects arrive with `singlepage files
+    |    * put` and leave through `response`, `copy` or a ranged `get`.
+    |    */
+    |   export interface Files {
+    |     put(key: string, data: Uint8Array | ArrayBuffer | ArrayBufferView | string, options?: FilePutOptions): FileInfo;
+    |     /** `null` if there is no such object. */
+    |     get(key: string, options?: { offset?: number; length?: number }): (FileInfo & { bytes: Uint8Array }) | null;
+    |     head(key: string): FileInfo | null;
+    |     /** Whether it existed. */
+    |     delete(key: string): boolean;
+    |     /** Key order; at most `limit` (1 to 1000, default 1000) objects and prefixes together. */
+    |     list(options?: { prefix?: string; delimiter?: string; after?: string; limit?: number }): FileList;
+    |     /** A new name for the same bytes: any size, no new disk. */
+    |     copy(from: string, to: string, options?: FilePutOptions): FileInfo;
+    |     /** Throws if there is no such object. */
+    |     setPublic(key: string, isPublic: boolean): void;
+    |     /** `/__files/<key>`, each segment percent-encoded; says nothing about whether it exists. */
+    |     url(key: string): string;
+    |     /**
+    |      * A reply the server answers by streaming the object (Range, ETag, the
+    |      * `/__files` serving rules), private or not; 404 if it doesn't exist.
+    |      */
+    |     response(key: string, options?: { status?: number; headers?: ReplyHeaders; download?: string }): FileReply;
+    |   }
+    | 
     |   export type ReplyHeaders =
     |     | Headers
     |     | Array<[string, string | number]>
@@ -182,6 +247,7 @@ files:
     |   export interface Ctx {
     |     kv: Kv;
     |     sql: Sql;
+    |     files: Files;
     |     /** Captured as the site's logs (`singlepage logs`). */
     |     console: Pick<Console, "log" | "info" | "warn" | "error">;
     |     /** Outbound HTTP to public hosts; the same function as the global `fetch`. */

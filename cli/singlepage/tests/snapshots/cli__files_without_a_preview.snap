@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage files ls
+exit: 1
+stdout: (empty)
+stderr:
+  | error: the site has no preview yet: create it with `singlepage watch` (or `singlepage preview reset --from-live`), or pass --live for live's files
+requests:
+  GET /api/sites/demo/objects?slot=preview&prefix=&delimiter=%2F
+    authorization: Bearer env-key
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"demo"}

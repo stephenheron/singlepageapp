@@ -23,6 +23,7 @@ stderr:
   |   stats       Page loads and function calls (with errors and average time)
   |   logs        What the site's server and cron code logged (console.*)
   |   eval        Run JavaScript with the site's ctx on the server and print what it returns
+  |   files       The site's stored files (ctx.files): list, upload, download, delete, publish and sync them
   |   migrations  Where the site's SQL migrations (migrations/*.sql) stand
   |   migrate     Run the pending migrations now (watch and promote do this by themselves)
   |   rotate-key  Issue a new deploy key for the site; the old one stops working

@@ -40,7 +40,10 @@ use super::{
     Session, Settlement,
 };
 use crate::crypto::{self, Hash};
-use crate::host::{SqlOutcome, SqlParams, SqlStatement, SqlValue};
+use crate::host::{
+    HostError, HostErrorKind, ListPage, ListQuery, MAX_FILES_CALL_BYTES, ObjectInfo, PutOptions,
+    SqlOutcome, SqlParams, SqlStatement, SqlValue,
+};
 use crate::keys::{self, Curve, KeyKind, Scheme, SigFormat};
 use crate::{Reply, segment, text, web_url};
 
@@ -340,6 +343,7 @@ impl<'js> QjsSession<'js> {
                 Ok(Value::new_undefined(ctx.clone()))
             },
         )?;
+        install_files_natives(&g, host, &bytes)?;
         install_crypto_natives(&g, &bytes)?;
 
         let h = host.clone();
@@ -437,6 +441,294 @@ impl<'js> QjsSession<'js> {
         self.ctx.globals().set("__handler", handler)?;
         Ok(Ok(()))
     }
+}
+
+/// `ctx.files` (`docs/file-storage.md`). Keys are strings of 1 to 1024
+/// bytes without control characters (a TypeError / RangeError otherwise,
+/// checked here so site code gets them before anything reaches the host).
+/// An info record is `{ key, size, sha256, contentType, public, modified }`.
+///
+/// - `__host_files_put(key, bytes, options)` -> info; `options` is
+///   `{ contentType, public, ifMatch, ifNoneMatch }`, each `null` when absent
+/// - `__host_files_get(key, offset, length)` -> `{ info, bytes }` or `null`
+/// - `__host_files_head(key)` -> info or `null`
+/// - `__host_files_delete(key)` -> boolean
+/// - `__host_files_list(prefix, delimiter, after, limit)` ->
+///   `{ objects, prefixes, next }`
+/// - `__host_files_copy(from, to, options)` -> info
+/// - `__host_files_set_public(key, public)`
+fn install_files_natives<'js>(
+    g: &Object<'js>,
+    host: &Rc<dyn HostCalls>,
+    bytes: &Bytes<'js>,
+) -> rquickjs::Result<()> {
+    let h = host.clone();
+    let b = bytes.clone();
+    set_fn(
+        g,
+        "__host_files_put",
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let key = file_key(&ctx, &args, 0, "key")?;
+            let data = args.0.get(1);
+            if let Some(arr) = data
+                .and_then(Value::as_object)
+                .filter(|o| o.is_typed_array::<u8>())
+                .and_then(|o| TypedArray::<u8>::from_object(o.clone()).ok())
+                && arr.len() as u64 > MAX_FILES_CALL_BYTES
+            {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    &format!(
+                        "ctx.files.put: at most {MAX_FILES_CALL_BYTES} bytes per call \
+                     (upload larger files with `singlepage files put`)"
+                    ),
+                ));
+            }
+            let data = b.read(&ctx, data, "ctx.files.put data")?;
+            let opts = put_options(&ctx, args.0.get(2))?;
+            match h.files_put(&key, data, &opts) {
+                Ok(info) => info_value(&ctx, &info),
+                Err(e) => Err(host_error(&ctx, e)),
+            }
+        },
+    )?;
+    let h = host.clone();
+    set_fn(
+        g,
+        "__host_files_get",
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let key = file_key(&ctx, &args, 0, "key")?;
+            let offset = opt_count(&ctx, args.0.get(1), "offset")?.unwrap_or(0);
+            let len = opt_count(&ctx, args.0.get(2), "length")?;
+            if len.is_some_and(|n| n > MAX_FILES_CALL_BYTES) {
+                return Err(Exception::throw_range(
+                    &ctx,
+                    &format!("ctx.files.get: at most {MAX_FILES_CALL_BYTES} bytes per call"),
+                ));
+            }
+            match h.files_get(&key, offset, len) {
+                Ok(Some((info, data))) => {
+                    let out = Object::new(ctx.clone())?;
+                    out.set("info", info_value(&ctx, &info)?)?;
+                    out.set("bytes", Bytes::write(&ctx, &data)?)?;
+                    Ok(out.into_value())
+                }
+                Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(host_error(&ctx, e)),
+            }
+        },
+    )?;
+    let h = host.clone();
+    set_fn(
+        g,
+        "__host_files_head",
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let key = file_key(&ctx, &args, 0, "key")?;
+            match h.files_head(&key) {
+                Ok(Some(info)) => info_value(&ctx, &info),
+                Ok(None) => Ok(Value::new_null(ctx.clone())),
+                Err(e) => Err(host_error(&ctx, e)),
+            }
+        },
+    )?;
+    let h = host.clone();
+    set_fn(
+        g,
+        "__host_files_delete",
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let key = file_key(&ctx, &args, 0, "key")?;
+            match h.files_delete(&key) {
+                Ok(existed) => Ok(Value::new_bool(ctx.clone(), existed)),
+                Err(e) => Err(host_error(&ctx, e)),
+            }
+        },
+    )?;
+    let h = host.clone();
+    set_fn(
+        g,
+        "__host_files_list",
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let text = |i: usize, what: &str| -> rquickjs::Result<Option<String>> {
+                match args.0.get(i) {
+                    None => Ok(None),
+                    Some(v) if v.is_null() || v.is_undefined() => Ok(None),
+                    Some(v) => js_string(&ctx, v, &format!("ctx.files.list: {what}")).map(Some),
+                }
+            };
+            let q = ListQuery {
+                prefix: text(0, "prefix")?.unwrap_or_default(),
+                delimiter: text(1, "delimiter")?.unwrap_or_default(),
+                after: text(2, "after")?,
+                limit: match opt_count(&ctx, args.0.get(3), "limit")? {
+                    None => 0,
+                    Some(n) if (1..=1000).contains(&n) => n as usize,
+                    Some(_) => {
+                        return Err(Exception::throw_range(
+                            &ctx,
+                            "ctx.files.list: limit is from 1 to 1000",
+                        ));
+                    }
+                },
+            };
+            match h.files_list(&q) {
+                Ok(page) => list_value(&ctx, &page),
+                Err(e) => Err(host_error(&ctx, e)),
+            }
+        },
+    )?;
+    let h = host.clone();
+    set_fn(
+        g,
+        "__host_files_copy",
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let from = file_key(&ctx, &args, 0, "source key")?;
+            let to = file_key(&ctx, &args, 1, "destination key")?;
+            let opts = put_options(&ctx, args.0.get(2))?;
+            match h.files_copy(&from, &to, &opts) {
+                Ok(info) => info_value(&ctx, &info),
+                Err(e) => Err(host_error(&ctx, e)),
+            }
+        },
+    )?;
+    let h = host.clone();
+    set_fn(
+        g,
+        "__host_files_set_public",
+        move |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
+            let key = file_key(&ctx, &args, 0, "key")?;
+            let Some(public) = args.0.get(1).and_then(Value::as_bool) else {
+                return Err(throw_type(
+                    &ctx,
+                    "ctx.files.setPublic: public must be a boolean",
+                ));
+            };
+            h.files_set_public(&key, public)
+                .map_err(|e| host_error(&ctx, e))?;
+            Ok(Value::new_undefined(ctx.clone()))
+        },
+    )
+}
+
+/// A host error as site code sees it: a `RangeError` for an argument out of
+/// range, else an `Error` with the host's message.
+fn host_error(ctx: &Ctx<'_>, e: HostError) -> rquickjs::Error {
+    match e.kind {
+        HostErrorKind::Range => Exception::throw_range(ctx, &e.message),
+        HostErrorKind::Quota | HostErrorKind::Other => throw_error(ctx, &e.message),
+    }
+}
+
+/// Argument `i` as a `ctx.files` key.
+fn file_key<'js>(
+    ctx: &Ctx<'js>,
+    args: &Rest<Value<'js>>,
+    i: usize,
+    what: &str,
+) -> rquickjs::Result<String> {
+    let key = arg_str(ctx, args, i, &format!("ctx.files: the {what}"))?;
+    let why = if key.is_empty() {
+        "must not be empty".to_owned()
+    } else if key.len() > 1024 {
+        "is at most 1024 bytes".to_owned()
+    } else if key.chars().any(|c| c.is_ascii_control()) {
+        "must not contain control characters".to_owned()
+    } else {
+        return Ok(key);
+    };
+    Err(Exception::throw_range(
+        ctx,
+        &format!("ctx.files: the {what} {why}"),
+    ))
+}
+
+/// An optional non-negative safe integer (`null` / `undefined` for none).
+fn opt_count<'js>(
+    ctx: &Ctx<'js>,
+    v: Option<&Value<'js>>,
+    what: &str,
+) -> rquickjs::Result<Option<u64>> {
+    let Some(v) = v.filter(|v| !v.is_null() && !v.is_undefined()) else {
+        return Ok(None);
+    };
+    let Some(n) = v.as_number() else {
+        return Err(throw_type(
+            ctx,
+            &format!("ctx.files: {what} must be a number"),
+        ));
+    };
+    if !(n.fract() == 0.0 && (0.0..=9_007_199_254_740_991.0).contains(&n)) {
+        return Err(Exception::throw_range(
+            ctx,
+            &format!("ctx.files: {what} must be a non-negative integer"),
+        ));
+    }
+    Ok(Some(n as u64))
+}
+
+/// `{ contentType, public, ifMatch, ifNoneMatch }`, each `null` (or absent)
+/// when not given; `null` / `undefined` for no options at all.
+fn put_options<'js>(ctx: &Ctx<'js>, v: Option<&Value<'js>>) -> rquickjs::Result<PutOptions> {
+    let Some(v) = v.filter(|v| !v.is_null() && !v.is_undefined()) else {
+        return Ok(PutOptions::default());
+    };
+    let Some(obj) = v.as_object() else {
+        return Err(throw_type(ctx, "ctx.files: options must be an object"));
+    };
+    let text = |name: &str| -> rquickjs::Result<Option<String>> {
+        let v: Value = obj.get(name)?;
+        if v.is_null() || v.is_undefined() {
+            return Ok(None);
+        }
+        js_string(ctx, &v, &format!("ctx.files: {name}")).map(Some)
+    };
+    let public: Value = obj.get("public")?;
+    let public = if public.is_null() || public.is_undefined() {
+        None
+    } else {
+        match public.as_bool() {
+            Some(b) => Some(b),
+            None => return Err(throw_type(ctx, "ctx.files: public must be a boolean")),
+        }
+    };
+    Ok(PutOptions {
+        content_type: text("contentType")?,
+        default_type: text("defaultType")?,
+        public,
+        if_match: text("ifMatch")?,
+        if_none_match: text("ifNoneMatch")?,
+    })
+}
+
+/// An info record.
+fn info_value<'js>(ctx: &Ctx<'js>, info: &ObjectInfo) -> rquickjs::Result<Value<'js>> {
+    let out = Object::new(ctx.clone())?;
+    out.set("key", info.key.as_str())?;
+    out.set("size", info.size as f64)?;
+    out.set("sha256", info.sha256.as_str())?;
+    out.set("contentType", info.content_type.as_str())?;
+    out.set("public", info.public)?;
+    out.set("modified", info.modified as f64)?;
+    Ok(out.into_value())
+}
+
+/// `{ objects: [info], prefixes: [string], next: string | null }`.
+fn list_value<'js>(ctx: &Ctx<'js>, page: &ListPage) -> rquickjs::Result<Value<'js>> {
+    let out = Object::new(ctx.clone())?;
+    let objects = Array::new(ctx.clone())?;
+    for (i, o) in page.objects.iter().enumerate() {
+        objects.set(i, info_value(ctx, o)?)?;
+    }
+    out.set("objects", objects)?;
+    let prefixes = Array::new(ctx.clone())?;
+    for (i, p) in page.prefixes.iter().enumerate() {
+        prefixes.set(i, p.as_str())?;
+    }
+    out.set("prefixes", prefixes)?;
+    match &page.next {
+        Some(n) => out.set("next", n.as_str())?,
+        None => out.set("next", Value::new_null(ctx.clone()))?,
+    }
+    Ok(out.into_value())
 }
 
 /// Digests, HMAC and randomness (crypto.rs), for the runtime's `crypto` and
@@ -729,7 +1021,9 @@ fn install_segment_native<'js>(g: &Object<'js>) -> rquickjs::Result<()> {
         |ctx: Ctx<'js>, args: Rest<Value<'js>>| {
             let text = arg_str(&ctx, &args, 0, "text")?;
             let granularity = segment::Granularity::parse(&arg_str(&ctx, &args, 1, "granularity")?)
-                .ok_or_else(|| throw_type(&ctx, "granularity must be grapheme, word or sentence"))?;
+                .ok_or_else(|| {
+                    throw_type(&ctx, "granularity must be grapheme, word or sentence")
+                })?;
             let segments = segment::segment(&text, granularity)
                 .ok_or_else(|| throw_error(&ctx, "text too long to segment"))?;
             let ends = Array::new(ctx.clone())?;
@@ -1221,16 +1515,23 @@ impl<'js> Session for QjsSession<'js> {
 }
 
 impl<'js> QjsSession<'js> {
-    /// The driver's result: `[json]`, or `[json, Uint8Array]` for a binary
-    /// body. `json` is not a string when `JSON.stringify` gave `undefined`.
+    /// The driver's result: `[json]`, `[json, Uint8Array]` for a binary
+    /// body, or `[json, undefined, true]` for a stored file
+    /// (`ctx.files.response`). `json` is not a string when `JSON.stringify`
+    /// gave `undefined`.
     fn reply(&self, v: Value<'js>) -> Result<Reply, String> {
         let arr = v
             .as_object()
             .filter(|o| o.is_array())
             .ok_or_else(|| "the driver returned an unexpected value".to_owned())?;
-        let read =
-            || -> rquickjs::Result<(Value<'js>, Value<'js>)> { Ok((arr.get(0)?, arr.get(1)?)) };
-        let (json, body) = read().map_err(|e| self.error_message(e))?;
+        let read = || -> rquickjs::Result<(Value<'js>, Value<'js>, bool)> {
+            Ok((
+                arr.get(0)?,
+                arr.get(1)?,
+                arr.get::<_, Value>(2)?.as_bool().unwrap_or(false),
+            ))
+        };
+        let (json, body, file) = read().map_err(|e| self.error_message(e))?;
         let Some(Ok(json)) = json.as_string().map(rquickjs::String::to_string) else {
             return Err(
                 "the handler returned a value JSON can't represent (a function or a symbol)"
@@ -1247,6 +1548,6 @@ impl<'js> QjsSession<'js> {
                     .map_err(|e| self.error_message(e))?,
             )
         };
-        Ok(Reply { json, body })
+        Ok(Reply { json, body, file })
     }
 }

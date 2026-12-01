@@ -320,6 +320,32 @@ impl Representation {
         truncate_to_secs(modified) <= since
     }
 
+    /// RFC 9110 §13.2.2's first steps: `If-Match` (strong comparison; `*`
+    /// matches any representation) or, without it, `If-Unmodified-Since`.
+    /// `true` when the condition fails (412). Static files ignore these;
+    /// stored objects (`crate::files_route`) check them.
+    pub fn precondition_failed(&self, headers: &HeaderMap) -> bool {
+        if let Some(im) = headers.get(header::IF_MATCH) {
+            let Ok(im) = im.to_str() else {
+                return true;
+            };
+            return !im
+                .split(',')
+                .map(str::trim)
+                .any(|t| t == "*" || t == self.etag);
+        }
+        let (Some(since), Some(modified)) = (
+            headers
+                .get(header::IF_UNMODIFIED_SINCE)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|v| httpdate::parse_http_date(v).ok()),
+            self.last_modified,
+        ) else {
+            return false;
+        };
+        truncate_to_secs(modified) > since
+    }
+
     /// Whether a `Range` may be honoured: no `If-Range`, or one that matches
     /// this representation exactly (strong ETag, or the `Last-Modified` date).
     fn range_allowed(&self, headers: &HeaderMap) -> bool {
@@ -338,7 +364,7 @@ impl Representation {
         }
     }
 
-    fn base(&self, status: StatusCode, body: Body) -> Res {
+    pub fn base(&self, status: StatusCode, body: Body) -> Res {
         let mut res = Res::new(body);
         *res.status_mut() = status;
         let h = res.headers_mut();
@@ -366,7 +392,7 @@ impl Representation {
         Some(range)
     }
 
-    fn finish(&self, range: ByteRange, size: u64, body: Body) -> Res {
+    pub fn finish(&self, range: ByteRange, size: u64, body: Body) -> Res {
         let (status, length) = match range {
             ByteRange::Full => (StatusCode::OK, size),
             ByteRange::Partial { start, end } => (StatusCode::PARTIAL_CONTENT, end - start + 1),
@@ -423,20 +449,37 @@ impl Representation {
         method: &Method,
         headers: &HeaderMap,
     ) -> io::Result<Res> {
+        self.respond_with(size, method, headers, |start, len| async move {
+            let mut file = tokio::fs::File::open(path).await?;
+            if start > 0 {
+                file.seek(SeekFrom::Start(start)).await?;
+            }
+            Ok(Body::from_stream(ReaderStream::new(file.take(len))))
+        })
+        .await
+    }
+
+    /// Respond with (part of) a body of `size` bytes that `open(start, len)`
+    /// streams; it is called only when bytes are sent (not for a HEAD, a
+    /// 304 or a 416).
+    pub async fn respond_with<F, Fut>(
+        &self,
+        size: u64,
+        method: &Method,
+        headers: &HeaderMap,
+        open: F,
+    ) -> io::Result<Res>
+    where
+        F: FnOnce(u64, u64) -> Fut,
+        Fut: std::future::Future<Output = io::Result<Body>>,
+    {
         let Some(range) = self.plan(method, headers, size) else {
             return Ok(self.base(StatusCode::NOT_MODIFIED, Body::empty()));
         };
         let body = match range {
             _ if *method == Method::HEAD => Body::empty(),
-            ByteRange::Partial { start, end } => {
-                let mut file = tokio::fs::File::open(path).await?;
-                file.seek(SeekFrom::Start(start)).await?;
-                Body::from_stream(ReaderStream::new(file.take(end - start + 1)))
-            }
-            ByteRange::Full => {
-                let file = tokio::fs::File::open(path).await?;
-                Body::from_stream(ReaderStream::new(file.take(size)))
-            }
+            ByteRange::Partial { start, end } => open(start, end - start + 1).await?,
+            ByteRange::Full => open(0, size).await?,
             ByteRange::Unsatisfiable => Body::empty(),
         };
         Ok(self.finish(range, size, body))
@@ -649,6 +692,19 @@ mod tests {
             ("if-modified-since", &date)
         ])));
         assert!(!rep.not_modified(&h(&[("if-modified-since", "yesterday")])));
+
+        assert!(!rep.precondition_failed(&h(&[])));
+        assert!(!rep.precondition_failed(&h(&[("if-match", "\"x\", \"abc\"")])));
+        assert!(!rep.precondition_failed(&h(&[("if-match", "*")])));
+        assert!(rep.precondition_failed(&h(&[("if-match", "W/\"abc\"")])));
+        assert!(rep.precondition_failed(&h(&[("if-match", "\"x\"")])));
+        assert!(!rep.precondition_failed(&h(&[("if-unmodified-since", &date)])));
+        assert!(rep.precondition_failed(&h(&[("if-unmodified-since", &earlier)])));
+        // If-Match wins over If-Unmodified-Since.
+        assert!(!rep.precondition_failed(&h(&[
+            ("if-match", "\"abc\""),
+            ("if-unmodified-since", &earlier)
+        ])));
 
         assert!(rep.range_allowed(&h(&[])));
         assert!(rep.range_allowed(&h(&[("if-range", "\"abc\"")])));

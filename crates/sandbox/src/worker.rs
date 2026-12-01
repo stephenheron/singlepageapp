@@ -35,7 +35,9 @@ use crate::engine::{
     Limits, OpId, Session, Settlement,
 };
 use crate::fetch::Fetcher;
-use crate::host::{SandboxHost, SqlOutcome, SqlStatement};
+use crate::host::{
+    HostError, ListPage, ListQuery, ObjectInfo, PutOptions, SandboxHost, SqlOutcome, SqlStatement,
+};
 use crate::js;
 use crate::paths;
 
@@ -490,6 +492,16 @@ impl WorkerHost {
         found
     }
 
+    /// A `ctx.files` call may start only before the call's deadline (as SQL
+    /// stops there); one that has started runs to the end, bounded by the
+    /// per-call size cap.
+    fn before_files_call(&self) -> Result<(), HostError> {
+        if Instant::now() >= self.code_limit.get() {
+            return Err(HostError::other("ctx.files call after the call's deadline"));
+        }
+        Ok(())
+    }
+
     /// Drop all pending work (the context is going away).
     fn abandon_all(&self) {
         let mut p = self.pending.borrow_mut();
@@ -545,6 +557,51 @@ impl HostCalls for WorkerHost {
         self.host
             .sql_exec(&self.site, script, self.code_limit.get())
             .map_err(|e| e.message)
+    }
+
+    fn files_put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        opts: &PutOptions,
+    ) -> Result<ObjectInfo, HostError> {
+        self.before_files_call()?;
+        self.host.files_put(&self.site, key, bytes, opts)
+    }
+
+    fn files_get(
+        &self,
+        key: &str,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<Option<(ObjectInfo, Vec<u8>)>, HostError> {
+        self.before_files_call()?;
+        self.host.files_get(&self.site, key, offset, len)
+    }
+
+    fn files_head(&self, key: &str) -> Result<Option<ObjectInfo>, HostError> {
+        self.before_files_call()?;
+        self.host.files_head(&self.site, key)
+    }
+
+    fn files_delete(&self, key: &str) -> Result<bool, HostError> {
+        self.before_files_call()?;
+        self.host.files_delete(&self.site, key)
+    }
+
+    fn files_list(&self, q: &ListQuery) -> Result<ListPage, HostError> {
+        self.before_files_call()?;
+        self.host.files_list(&self.site, q)
+    }
+
+    fn files_copy(&self, from: &str, to: &str, opts: &PutOptions) -> Result<ObjectInfo, HostError> {
+        self.before_files_call()?;
+        self.host.files_copy(&self.site, from, to, opts)
+    }
+
+    fn files_set_public(&self, key: &str, public: bool) -> Result<(), HostError> {
+        self.before_files_call()?;
+        self.host.files_set_public(&self.site, key, public)
     }
 
     fn log(&self, level: &str, message: &str) {

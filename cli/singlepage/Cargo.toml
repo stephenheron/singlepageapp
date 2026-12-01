@@ -21,8 +21,13 @@ singlepage-bundler = { path = "../bundler" }
 # Management API client. Same version and feature set as the sandbox crate so
 # nothing new is unified into it (in particular NOT `system-proxy`, which the
 # sandbox must not get); env proxies are configured explicitly in http.rs.
-reqwest = { version = "0.13.5", default-features = false, features = ["rustls"] }
-tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time"] }
+# `stream`: `files put` uploads straight from the file (and `files sync`).
+reqwest = { version = "0.13.5", default-features = false, features = ["rustls", "stream"] }
+tokio = { version = "1.54.1", features = ["rt-multi-thread", "macros", "signal", "sync", "time", "fs", "io-util"] }
+# `files`: Content-Digest for uploads, and the hash `sync` compares with the
+# server's.
+sha2 = "0.11.2"
+base64 = "0.23.1"
 # The project's JSON files and the API's request / response bodies.
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = { version = "1.0.154", features = ["float_roundtrip"] }

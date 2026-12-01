@@ -1182,6 +1182,65 @@ fn stats_server_without_stats() {
 }
 
 #[test]
+fn files_server_without_file_storage() {
+    snap!(
+        cli(&["files", "ls"])
+            .config("demo")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .route(Route::prefix(
+                "GET",
+                "/api/sites/demo/objects",
+                404,
+                json!({ "error": "not found" })
+            ))
+    );
+}
+
+/// A 503 (the server's upload permits are taken) is waited out for its
+/// Retry-After and doesn't count as one of the file's three attempts.
+#[test]
+fn files_put_waits_out_a_busy_server() {
+    snap!(
+        cli(&["files", "put", "a.txt", "docs/a.txt"])
+            .config("demo")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .file("a.txt", "hi")
+            .route(
+                Route::prefix(
+                    "PUT",
+                    "/api/sites/demo/objects/object",
+                    503,
+                    json!({ "error": "too many uploads in progress; try again shortly" })
+                )
+                .header("retry-after", "0")
+                .times(4)
+            )
+            .route(Route::prefix(
+                "PUT",
+                "/api/sites/demo/objects/object",
+                200,
+                json!({ "key": "docs/a.txt", "size": 2, "sha256": "8f434346648f6b96df89dda901c5176b10a6d83961dd3c1ac88b59b2dc327aa4", "contentType": "text/plain; charset=utf-8", "public": false, "modified": 0 })
+            ))
+    );
+}
+
+/// The objects routes never create a preview; the CLI says what to do.
+#[test]
+fn files_without_a_preview() {
+    snap!(
+        cli(&["files", "ls"])
+            .config("demo")
+            .env("SINGLEPAGE_DEPLOY_KEY", "env-key")
+            .route(Route::prefix(
+                "GET",
+                "/api/sites/demo/objects",
+                409,
+                json!({ "error": "the site has no preview yet: `singlepage watch` creates it" })
+            ))
+    );
+}
+
+#[test]
 fn stats_wrong_key() {
     snap!(
         cli(&["stats"])

@@ -92,6 +92,99 @@ globalThis.__ctx = (() => {
       return __host_sql(list).map((r) => ({ rows: toRows(r), ...summary(r) }));
     },
   };
+  // ctx.files: the slot's stored files (docs/file-storage.md). Keys are the
+  // caller's names; info records are { key, size, sha256, contentType,
+  // public, modified }. At most 16 MiB moves per put or get.
+  const fileReplies = new WeakSet();
+  const fileKey = (key, what) => {
+    if (typeof key !== "string") throw new TypeError(`ctx.files: the ${what || "key"} must be a string`);
+    return key;
+  };
+  const textType = "text/plain; charset=utf-8";
+  const putOptions = (o, defaultType) => {
+    if (o !== undefined && o !== null && typeof o !== "object") {
+      throw new TypeError("ctx.files: options must be an object");
+    }
+    o = o || {};
+    return {
+      contentType: o.contentType === undefined ? null : o.contentType,
+      // For a new key written without a type (an overwrite keeps its type).
+      defaultType,
+      public: o.public === undefined ? null : o.public,
+      ifMatch: o.ifMatch === undefined ? null : o.ifMatch,
+      ifNoneMatch: o.ifNoneMatch === undefined ? null : o.ifNoneMatch,
+    };
+  };
+  const files = {
+    put(key, data, options) {
+      fileKey(key);
+      let bytes;
+      let type = null;
+      if (typeof data === "string") {
+        bytes = new TextEncoder().encode(data);
+        type = textType;
+      } else if (data instanceof Uint8Array) {
+        bytes = data;
+      } else if (data instanceof ArrayBuffer) {
+        bytes = new Uint8Array(data);
+      } else if (ArrayBuffer.isView(data)) {
+        bytes = new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+      } else {
+        throw new TypeError("ctx.files.put: data must be a Uint8Array, an ArrayBuffer or a string");
+      }
+      return __host_files_put(key, bytes, putOptions(options, type));
+    },
+    get(key, options) {
+      fileKey(key);
+      const o = options || {};
+      const r = __host_files_get(key, o.offset === undefined ? null : o.offset, o.length === undefined ? null : o.length);
+      return r === null ? null : { ...r.info, bytes: r.bytes };
+    },
+    head(key) { return __host_files_head(fileKey(key)); },
+    delete(key) { return __host_files_delete(fileKey(key)); },
+    list(options) {
+      const o = options || {};
+      const opt = (v) => (v === undefined ? null : v);
+      return __host_files_list(opt(o.prefix), opt(o.delimiter), opt(o.after), opt(o.limit));
+    },
+    copy(from, to, options) {
+      fileKey(from, "source key");
+      fileKey(to, "destination key");
+      return __host_files_copy(from, to, putOptions(options, null));
+    },
+    setPublic(key, isPublic) { __host_files_set_public(fileKey(key), isPublic); },
+    // The path /__files serves the object at (if it is public): each
+    // segment percent-encoded. Says nothing about whether it exists.
+    url(key) {
+      return "/__files/" + fileKey(key).split("/").map(encodeURIComponent).join("/");
+    },
+    // A reply the server answers by streaming the object itself (Range,
+    // ETag, the /__files serving rules), private or not. Return it from a
+    // handler.
+    response(key, options) {
+      fileKey(key);
+      const o = options || {};
+      const status = o.status === undefined ? 200 : o.status;
+      if (!Number.isInteger(status) || status < 200 || status > 599) {
+        throw new RangeError("ctx.files.response: the status must be an integer from 200 to 599");
+      }
+      if (o.download !== undefined && typeof o.download !== "string") {
+        throw new TypeError("ctx.files.response: download must be a file name");
+      }
+      const reply = Object.freeze({
+        key,
+        status,
+        headers: o.headers === undefined ? null : globalThis.__reply.headers(o.headers),
+        download: o.download === undefined ? null : o.download,
+      });
+      fileReplies.add(reply);
+      return reply;
+    },
+  };
+  // For the driver: the descriptor of a ctx.files.response reply, else undefined.
+  Object.defineProperty(globalThis, "__fileReply", {
+    value: (out) => (fileReplies.has(out) ? out : undefined),
+  });
   // Response helpers: a { status?, headers, body } descriptor. The given
   // content-type wins over the helper's (names are case-insensitive).
   const reply = (ct, encode) => (body, init) => {
@@ -126,7 +219,7 @@ globalThis.__ctx = (() => {
     };
   };
   return {
-    kv, sql, console, user: null, env: {},
+    kv, sql, files, console, user: null, env: {},
     // The global fetch (runtime/fetch.js, SSRF-guarded on the host), read
     // when used so a context that never fetches doesn't compile it.
     get fetch() { return globalThis.fetch; },
@@ -139,7 +232,9 @@ globalThis.__ctx = (() => {
 "#;
 
 /// Per-call driver: calls the default export and resolves to `[json]` or
-/// `[json, bytes]`, where `json` is the JSON text of its return value.
+/// `[json, bytes]`, where `json` is the JSON text of its return value, or
+/// to `[json, undefined, true]` for `ctx.files.response(...)` (`json` is
+/// then the file descriptor).
 ///
 /// The input is the JSON-parsed `__input`; when the call has a body
 /// (`__body`, a Uint8Array) the input also gets `body` (that body decoded as
@@ -162,6 +257,8 @@ pub(crate) const DRIVER: &str = r#"(async () => {
   globalThis.__ctx.user = globalThis.__user ? globalThis.__makeUser(globalThis.__user) : null;
   globalThis.__ctx.env = Object.freeze(JSON.parse(globalThis.__env));
   let out = await globalThis.__handler(input, globalThis.__ctx);
+  const file = globalThis.__fileReply(out);
+  if (file !== undefined) return [JSON.stringify(file), undefined, true];
   let bytes;
   const own = (o, key) => Object.prototype.hasOwnProperty.call(o, key);
   // { status, headers } and nothing else: a response without a body.

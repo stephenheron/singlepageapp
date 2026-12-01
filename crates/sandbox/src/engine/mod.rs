@@ -23,7 +23,9 @@ use std::time::Instant;
 pub(crate) mod quickjs;
 
 pub(crate) use crate::fetch::{FetchRequest, FetchResponse};
-pub(crate) use crate::host::{SqlOutcome, SqlStatement};
+pub(crate) use crate::host::{
+    HostError, ListPage, ListQuery, ObjectInfo, PutOptions, SqlOutcome, SqlStatement,
+};
 
 /// Identifies one pending async host call (a fetch or a sleep) whose promise
 /// the worker settles later.
@@ -50,6 +52,30 @@ pub(crate) trait HostCalls {
     fn sql_exec(&self, script: &str) -> Result<(), String>;
     /// `__host_log(level, message)`
     fn log(&self, level: &str, message: &str);
+    /// `__host_files_put(key, bytes, options)` -> info record
+    fn files_put(
+        &self,
+        key: &str,
+        bytes: Vec<u8>,
+        opts: &PutOptions,
+    ) -> Result<ObjectInfo, HostError>;
+    /// `__host_files_get(key, offset, length)` -> `{ info, bytes }` | null
+    fn files_get(
+        &self,
+        key: &str,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<Option<(ObjectInfo, Vec<u8>)>, HostError>;
+    /// `__host_files_head(key)` -> info record | null
+    fn files_head(&self, key: &str) -> Result<Option<ObjectInfo>, HostError>;
+    /// `__host_files_delete(key)` -> boolean
+    fn files_delete(&self, key: &str) -> Result<bool, HostError>;
+    /// `__host_files_list(prefix, delimiter, after, limit)` -> `{ objects, prefixes, next }`
+    fn files_list(&self, q: &ListQuery) -> Result<ListPage, HostError>;
+    /// `__host_files_copy(from, to, options)` -> info record
+    fn files_copy(&self, from: &str, to: &str, opts: &PutOptions) -> Result<ObjectInfo, HostError>;
+    /// `__host_files_set_public(key, public)`
+    fn files_set_public(&self, key: &str, public: bool) -> Result<(), HostError>;
     /// `__host_fetch(request)` -> Promise<response>: start the request; the
     /// worker settles the op with [`Settlement::Fetch`].
     fn start_fetch(&self, req: FetchRequest) -> OpId;

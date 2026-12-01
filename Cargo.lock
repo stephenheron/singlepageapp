@@ -2322,6 +2322,7 @@ dependencies = [
  "jiff",
  "mime_guess",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",

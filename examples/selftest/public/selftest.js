@@ -421,6 +421,32 @@ test("SQL", "the cron job writes too", async () => {
   ok(Date.now() - t.at < 30_000, `last SQL write ${Math.round((Date.now() - t.at) / 1000)} s ago`);
 });
 
+// Stored files (ctx.files, /__files)
+test("Files", "ctx.files from a server function", async () => {
+  const results = await fn.get("files", { run: RUN });
+  return Object.entries(results).map(([name, r]) => ({ name, ok: r.ok, detail: r.ok ? "" : `got ${r.got}` }));
+});
+test("Files", "/__files serves public objects with strict headers", async () => {
+  const urls = await fn.post("files", { op: "publish", run: RUN });
+  const hello = await req(urls.hello);
+  eq([hello.status, hello.text], [200, "public hello"], "public object");
+  eq(hello.headers.get("x-content-type-options"), "nosniff", "nosniff");
+  eq(hello.headers.get("content-security-policy"), "sandbox; default-src 'none'", "CSP");
+  eq(hello.headers.get("cache-control"), "no-cache", "Cache-Control");
+  eq((await req(urls.hello, { headers: { "if-none-match": urls.etag } })).status, 304, "conditional GET");
+  const page = await req(urls.page);
+  eq(page.headers.get("content-disposition"), "attachment", "HTML is never inline");
+  eq((await req(urls.secret)).status, 404, "a private object looks absent");
+});
+test("Files", "ctx.files.response streams a private object", async () => {
+  const key = `${RUN}pub/secret.txt`;
+  const r = await req(`/__fn/files?op=response&key=${encodeURIComponent(key)}&download=secret.txt`);
+  eq([r.status, r.text], [200, "private"], "response");
+  ok(r.headers.get("content-disposition")?.startsWith('attachment; filename="secret.txt"'), r.headers.get("content-disposition"));
+  const part = await req(`/__fn/files?op=response&key=${encodeURIComponent(key)}`, { headers: { range: "bytes=0-2" } });
+  eq([part.status, part.text], [206, "pri"], "range");
+});
+
 // Limits (last: it uses up this client's request budget for a moment)
 test("Limits", "bursts of function calls get 429, then recover", async () => {
   const codes = await Promise.all(Array.from({ length: 160 }, () => fetch("/__fn", { cache: "no-store" }).then((r) => r.status)));
@@ -501,6 +527,7 @@ async function runAll() {
   // Clean up this run's keys.
   await serverKv({ op: "removePrefix", prefix: RUN }).catch(() => {});
   await fn.post("sql", { op: "cleanup", run: RUN }).catch(() => {});
+  await fn.post("files", { op: "cleanup", run: RUN }).catch(() => {});
   for (const k of userKeys) await user.kv.remove(k).catch(() => {});
   const secs = ((performance.now() - t0) / 1000).toFixed(1);
   summary.textContent = `${state.passed} passed, ${state.failed} failed (${secs} s)`;

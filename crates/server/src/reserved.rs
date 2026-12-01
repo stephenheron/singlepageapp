@@ -1,6 +1,7 @@
 //! Reserved per-site route families. `/__kv` is served by
 //! [`crate::kv_route`], `/__me` by [`crate::identity`], `/__events` by
-//! [`crate::events`], `/__fn` by [`crate::functions`].
+//! [`crate::events`], `/__fn` by [`crate::functions`], `/__files` by
+//! [`crate::files_route`].
 
 /// `/__fn` (`FN_PREFIX`).
 pub const FN_PREFIX: &str = "/__fn";
@@ -12,6 +13,7 @@ pub enum Reserved {
     Me,
     Kv,
     Fn,
+    Files,
 }
 
 pub fn classify(pathname: &str) -> Option<Reserved> {
@@ -27,6 +29,8 @@ pub fn classify(pathname: &str) -> Option<Reserved> {
         Some(Reserved::Kv)
     } else if under(FN_PREFIX) {
         Some(Reserved::Fn)
+    } else if under(crate::files_route::FILES_PREFIX) {
+        Some(Reserved::Files)
     } else {
         None
     }
@@ -47,5 +51,8 @@ mod tests {
         assert_eq!(classify("/__fnx"), None);
         assert_eq!(classify("/__mex"), None);
         assert_eq!(classify("/__inject.js"), None);
+        assert_eq!(classify("/__files"), Some(Reserved::Files));
+        assert_eq!(classify("/__files/a/b.png"), Some(Reserved::Files));
+        assert_eq!(classify("/__filesx"), None);
     }
 }

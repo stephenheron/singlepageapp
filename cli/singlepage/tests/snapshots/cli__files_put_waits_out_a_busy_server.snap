@@ -1,0 +1,30 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage files put a.txt docs/a.txt
+exit: 0
+stdout:
+  | Uploaded docs/a.txt (2 B) to the preview.
+stderr: (empty)
+requests:
+  PUT /api/sites/demo/objects/object?slot=preview&key=docs%2Fa.txt
+    authorization: Bearer env-key
+    body: "hi"
+  PUT /api/sites/demo/objects/object?slot=preview&key=docs%2Fa.txt
+    authorization: Bearer env-key
+    body: "hi"
+  PUT /api/sites/demo/objects/object?slot=preview&key=docs%2Fa.txt
+    authorization: Bearer env-key
+    body: "hi"
+  PUT /api/sites/demo/objects/object?slot=preview&key=docs%2Fa.txt
+    authorization: Bearer env-key
+    body: "hi"
+  PUT /api/sites/demo/objects/object?slot=preview&key=docs%2Fa.txt
+    authorization: Bearer env-key
+    body: "hi"
+files:
+  a.txt:
+    | hi
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"demo"}

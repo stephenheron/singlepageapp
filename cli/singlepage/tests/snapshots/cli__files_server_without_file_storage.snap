@@ -1,0 +1,15 @@
+---
+source: singlepage/tests/cli.rs
+expression: transcript
+---
+$ singlepage files ls
+exit: 1
+stdout: (empty)
+stderr:
+  | error: http://localhost:PORT has no file storage yet (its server predates it); update it
+requests:
+  GET /api/sites/demo/objects?slot=preview&prefix=&delimiter=%2F
+    authorization: Bearer env-key
+files:
+  singlepage.json:
+    | {"endpoint":"http://localhost:PORT","site":"demo"}

@@ -16,6 +16,8 @@ pub struct StubRoute {
     pub body: String,
     /// Answer this many requests, then stop matching (`None` = forever).
     pub times: Option<usize>,
+    /// Extra response headers.
+    pub headers: Vec<(String, String)>,
 }
 
 impl StubRoute {
@@ -28,6 +30,7 @@ impl StubRoute {
             status,
             body: body.to_string(),
             times: None,
+            headers: Vec::new(),
         }
     }
 
@@ -43,6 +46,12 @@ impl StubRoute {
     /// A plain-text body instead of JSON.
     pub fn text(mut self, text: &str) -> StubRoute {
         self.body = text.to_string();
+        self
+    }
+
+    /// Send this header too.
+    pub fn header(mut self, name: &str, value: &str) -> StubRoute {
+        self.headers.push((name.to_string(), value.to_string()));
         self
     }
 
@@ -164,13 +173,15 @@ fn handle(conn: TcpStream, state: &Mutex<State>) -> std::io::Result<()> {
             r.clone()
         })
     };
-    let (status, body) = route.map_or((599, r#"{"error":"no stub route"}"#.to_string()), |r| {
-        (r.status, r.body)
-    });
+    let (status, body, extra) = route.map_or(
+        (599, r#"{"error":"no stub route"}"#.to_string(), Vec::new()),
+        |r| (r.status, r.body, r.headers),
+    );
+    let extra: String = extra.iter().map(|(k, v)| format!("{k}: {v}\r\n")).collect();
     let mut w = conn;
     write!(
         w,
-        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nsinglepage-api: {}\r\nconnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nsinglepage-api: {}\r\n{extra}connection: close\r\n\r\n{body}",
         body.len(),
         singlepage_cli::http::API_VERSION
     )?;

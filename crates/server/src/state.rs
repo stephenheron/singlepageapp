@@ -20,6 +20,7 @@ use crate::cron::{self, BoxFuture, JobRunner, Scheduler};
 use crate::domains::{self, DomainIndex};
 use crate::env::EnvCache;
 use crate::events::EventHub;
+use crate::files::FileStore;
 use crate::ratelimit::RateLimiter;
 use crate::routes::RouteIndex;
 use crate::sandbox_host::ServerHost;
@@ -40,6 +41,8 @@ struct Inner {
     /// Each site's routes (from its `singlepage.json`).
     routes: RouteIndex,
     storage: Storage,
+    /// Stored files (`ctx.files`, `/__files`, the objects API).
+    files: FileStore,
     env: EnvCache,
     events: Arc<EventHub>,
     rate_limiter: RateLimiter,
@@ -69,6 +72,7 @@ impl AppState {
             config.sql_bytes,
             events.clone(),
         );
+        let files = FileStore::local(storage.clone(), config.sites_dir.clone(), config.files);
         let env = EnvCache::new(config.sites_dir.clone());
         sites::purge_deleted(&config.sites_dir);
         let domains = DomainIndex::new(&config.base_domain, config.public_ips.clone(), resolver);
@@ -82,7 +86,13 @@ impl AppState {
             max_contexts_total: config.max_contexts.value,
             ..SandboxConfig::default()
         };
-        let host = ServerHost::new(config.sites_dir.clone(), storage.clone(), env.clone());
+        let host = ServerHost::new(
+            config.sites_dir.clone(),
+            storage.clone(),
+            env.clone(),
+            files.clone(),
+            tokio::runtime::Handle::try_current().ok(),
+        );
         let sandbox = Sandbox::new(sandbox_config, Arc::new(host));
         AppState {
             inner: Arc::new_cyclic(|me| Inner {
@@ -91,6 +101,7 @@ impl AppState {
                 access,
                 routes: RouteIndex::new(),
                 storage,
+                files,
                 env,
                 events,
                 rate_limiter: RateLimiter::new(),
@@ -124,6 +135,11 @@ impl AppState {
     /// and the sandbox host functions call.
     pub fn storage(&self) -> &Storage {
         &self.inner.storage
+    }
+
+    /// Each slot's stored files.
+    pub fn files(&self) -> &FileStore {
+        &self.inner.files
     }
 
     /// Per-site `.env` values (`ctx.env` for the sandbox).

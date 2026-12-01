@@ -13,8 +13,11 @@
 //! | [`apex`]       | Apex listing page. |
 //! | [`inject`]     | `/__inject.js` (embedded `src/inject.js`). |
 //! | [`domains`]    | Custom domains: records, index, DNS checks, sweep. |
-//! | [`storage`]    | Per-site SQLite: `site.sqlite` (meta, logs, stats), `kv.sqlite` (KV, quotas). |
+//! | [`storage`]    | Per-site SQLite: `site.sqlite` (meta, logs, stats), `kv.sqlite` (KV, quotas), `app.sqlite`, `files.sqlite`. |
 //! | [`stats`]      | Hourly page-load and function-call counters, flushed to `site.sqlite`. |
+//! | [`files`]      | Stored files: `FileStore`, blobs, the sweep (`ctx.files`, `/__files`, the objects API). |
+//! | [`files_route`] | `/__files`, `ctx.files.response` and object downloads: the serving rules. |
+//! | [`objects_api`] | The management API for stored files (`/api/sites/<name>/objects…`). |
 //! | [`kv_route`]   | `/__kv` and the size-limited body reader. |
 //! | [`events`]     | `/__events` WebSocket hub, storage change frames. |
 //! | [`identity`]   | Signed `sp_uid` cookie, `/__me`, `/__me/kv`. |
@@ -23,7 +26,7 @@
 //! | [`env`]        | Per-site `.env` (`ctx.env`), mtime-cached. |
 //! | [`api`]        | Management API, custom-domain routes included. |
 //! | [`releases`]   | A site's code: what promote, rollback and preview reset move. |
-//! | [`reserved`]   | Reserved route classes (`/__me`, `/__kv`, `/__fn`). |
+//! | [`reserved`]   | Reserved route classes (`/__me`, `/__kv`, `/__fn`, `/__files`). |
 //! | [`functions`]  | `/__fn`: the `req` object, sandbox run, response conversion. |
 //! | [`sandbox_host`] | The sandbox's KV / log / `.env` host over [`storage`] and [`env`]. |
 //! | [`cron`]       | Cron schedules from `singlepage.json`. |
@@ -41,6 +44,8 @@ pub mod cron;
 pub mod domains;
 pub mod env;
 pub mod events;
+pub mod files;
+pub mod files_route;
 pub mod functions;
 pub mod http;
 pub mod identity;
@@ -49,6 +54,7 @@ pub mod kv_route;
 pub mod link_gate;
 pub mod memory;
 pub mod mime;
+pub mod objects_api;
 pub mod preview;
 pub mod proxy;
 pub mod ratelimit;
@@ -78,7 +84,7 @@ pub const SHUTDOWN_GRACE: Duration = Duration::from_secs(10);
 /// Serve `state` on `listener` until `shutdown` resolves, then drain in-flight
 /// requests (server functions included) and cron runs for at most
 /// [`SHUTDOWN_GRACE`]. Also runs every site's cron schedule, the
-/// pending-domain sweep and the stats flush for as long as it serves;
+/// pending-domain sweep, the stored files' sweep and the stats flush for as long as it serves;
 /// shutdown stops them, then writes the counts still pending.
 pub async fn serve(
     listener: tokio::net::TcpListener,
@@ -93,6 +99,10 @@ pub async fn serve(
     }
     let _sweep = AbortOnDrop(domains::start_sweep(state.clone()));
     let flusher = AbortOnDrop(stats::start_flusher(state.clone()));
+    let _files_sweep = AbortOnDrop(files::sweep::start(
+        state.files().clone(),
+        state.config().sites_dir.clone(),
+    ));
     state.start_cron();
     let cron_state = state.clone();
     let (signalled_tx, signalled_rx) = tokio::sync::oneshot::channel::<()>();

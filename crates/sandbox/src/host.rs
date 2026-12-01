@@ -23,6 +23,8 @@ pub struct HostError {
 pub enum HostErrorKind {
     /// A write would exceed a per-site storage quota.
     Quota,
+    /// An argument out of range (site code sees a `RangeError`).
+    Range,
     /// Anything else (an invalid kv class, a storage failure).
     Other,
 }
@@ -31,6 +33,12 @@ impl HostError {
     pub fn quota(message: impl Into<String>) -> Self {
         Self {
             kind: HostErrorKind::Quota,
+            message: message.into(),
+        }
+    }
+    pub fn range(message: impl Into<String>) -> Self {
+        Self {
+            kind: HostErrorKind::Range,
             message: message.into(),
         }
     }
@@ -87,6 +95,57 @@ pub struct SqlOutcome {
     pub last_insert_rowid: i64,
 }
 
+/// One stored object's metadata (`ctx.files`, `docs/file-storage.md`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ObjectInfo {
+    pub key: String,
+    pub size: u64,
+    /// Hex SHA-256 of the content; the ETag is this in quotes.
+    pub sha256: String,
+    pub content_type: String,
+    pub public: bool,
+    /// Milliseconds since the Unix epoch.
+    pub modified: i64,
+}
+
+/// One page of a listing: objects and rolled-up prefixes, in key order.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListPage {
+    pub objects: Vec<ObjectInfo>,
+    pub prefixes: Vec<String>,
+    /// The last key or prefix returned when more follow (pass it as `after`).
+    pub next: Option<String>,
+}
+
+/// What to list: keys under `prefix`, after `after`, with keys continuing
+/// past `delimiter` (when not empty) rolled up into prefixes.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ListQuery {
+    pub prefix: String,
+    pub delimiter: String,
+    pub after: Option<String>,
+    /// Entries of both lists together; 0 means the default (1000).
+    pub limit: usize,
+}
+
+/// Options of a write (`ctx.files.put` and `copy`). `None` is "not given".
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct PutOptions {
+    /// The type to store; `None` keeps an existing object's type.
+    pub content_type: Option<String>,
+    /// The type for a new key written without one (`ctx.files.put` of a
+    /// string: `text/plain; charset=utf-8`); `None` guesses from the key.
+    pub default_type: Option<String>,
+    pub public: Option<bool>,
+    /// An ETag (quoted or bare hex) or `*`: write only if the object matches.
+    pub if_match: Option<String>,
+    /// `*` (write only if the key is new) or an ETag.
+    pub if_none_match: Option<String>,
+}
+
+/// The most bytes one `ctx.files.put` or `ctx.files.get` moves.
+pub const MAX_FILES_CALL_BYTES: u64 = 16 * 1024 * 1024;
+
 /// What the sandbox needs from the server: storage, logs and `.env`.
 pub trait SandboxHost: Send + Sync + 'static {
     /// `sites/<site>`: the root every script and module import must stay inside.
@@ -123,6 +182,44 @@ pub trait SandboxHost: Send + Sync + 'static {
     fn append_log(&self, site: &str, source: &str, level: &str, message: &str);
     /// The parsed `.env` (empty if absent).
     fn read_env(&self, site: &str) -> Vec<(String, String)>;
+    /// `ctx.files.put`: store `bytes` (at most [`MAX_FILES_CALL_BYTES`]) as
+    /// `key`. A failed precondition is an error `precondition failed`; quota
+    /// errors have the `Quota` kind.
+    fn files_put(
+        &self,
+        site: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        opts: &PutOptions,
+    ) -> Result<ObjectInfo, HostError>;
+    /// `ctx.files.get`: the object and `len` of its bytes from `offset` (to
+    /// its end for `None`), or `None` if there is no such object. More than
+    /// [`MAX_FILES_CALL_BYTES`], or an offset past the end, is a `Range`
+    /// error.
+    fn files_get(
+        &self,
+        site: &str,
+        key: &str,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<Option<(ObjectInfo, Vec<u8>)>, HostError>;
+    /// `ctx.files.head`.
+    fn files_head(&self, site: &str, key: &str) -> Result<Option<ObjectInfo>, HostError>;
+    /// `ctx.files.delete`: whether it existed.
+    fn files_delete(&self, site: &str, key: &str) -> Result<bool, HostError>;
+    /// `ctx.files.list`.
+    fn files_list(&self, site: &str, q: &ListQuery) -> Result<ListPage, HostError>;
+    /// `ctx.files.copy`: `to` gets `from`'s bytes; the type is `from`'s
+    /// unless given.
+    fn files_copy(
+        &self,
+        site: &str,
+        from: &str,
+        to: &str,
+        opts: &PutOptions,
+    ) -> Result<ObjectInfo, HostError>;
+    /// `ctx.files.setPublic`; an error if there is no such object.
+    fn files_set_public(&self, site: &str, key: &str, public: bool) -> Result<(), HostError>;
 }
 
 /// One row of [`MemoryHost`]'s log.
@@ -142,6 +239,8 @@ struct MemoryState {
     max_keys: Option<usize>,
     /// Every `sql_run` batch and `sql_exec` script, in order.
     sql: Vec<SqlCall>,
+    /// site -> key -> (info, bytes)
+    files: HashMap<String, BTreeMap<String, (ObjectInfo, Vec<u8>)>>,
 }
 
 /// A `ctx.sql` call [`MemoryHost`] received.
@@ -340,6 +439,170 @@ impl SandboxHost for MemoryHost {
             .map(|s| parse_dotenv(&s))
             .unwrap_or_default()
     }
+
+    fn files_put(
+        &self,
+        site: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        opts: &PutOptions,
+    ) -> Result<ObjectInfo, HostError> {
+        let mut st = self.lock();
+        let map = st.files.entry(site.to_owned()).or_default();
+        let current = map.get(key).map(|(i, _)| i);
+        if !memory_preconditions(opts, current) {
+            return Err(HostError::other("precondition failed"));
+        }
+        let info = ObjectInfo {
+            key: key.to_owned(),
+            size: bytes.len() as u64,
+            sha256: sha256_hex(&bytes),
+            content_type: opts
+                .content_type
+                .clone()
+                .or_else(|| current.map(|i| i.content_type.clone()))
+                .or_else(|| opts.default_type.clone())
+                .unwrap_or_else(|| "application/octet-stream".to_owned()),
+            public: opts
+                .public
+                .unwrap_or_else(|| current.is_some_and(|i| i.public)),
+            modified: now_ms(),
+        };
+        map.insert(key.to_owned(), (info.clone(), bytes));
+        Ok(info)
+    }
+
+    fn files_get(
+        &self,
+        site: &str,
+        key: &str,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<Option<(ObjectInfo, Vec<u8>)>, HostError> {
+        let st = self.lock();
+        let Some((info, bytes)) = st.files.get(site).and_then(|m| m.get(key)) else {
+            return Ok(None);
+        };
+        if offset > info.size {
+            return Err(HostError::range("offset past the end of the object"));
+        }
+        let len = len.unwrap_or(info.size - offset).min(info.size - offset);
+        if len > MAX_FILES_CALL_BYTES {
+            return Err(HostError::range("too many bytes for one call"));
+        }
+        let start = usize::try_from(offset).unwrap_or(usize::MAX);
+        let end = start.saturating_add(usize::try_from(len).unwrap_or(usize::MAX));
+        Ok(Some((info.clone(), bytes[start..end].to_vec())))
+    }
+
+    fn files_head(&self, site: &str, key: &str) -> Result<Option<ObjectInfo>, HostError> {
+        Ok(self
+            .lock()
+            .files
+            .get(site)
+            .and_then(|m| m.get(key))
+            .map(|(i, _)| i.clone()))
+    }
+
+    fn files_delete(&self, site: &str, key: &str) -> Result<bool, HostError> {
+        Ok(self
+            .lock()
+            .files
+            .get_mut(site)
+            .is_some_and(|m| m.remove(key).is_some()))
+    }
+
+    fn files_list(&self, site: &str, q: &ListQuery) -> Result<ListPage, HostError> {
+        let st = self.lock();
+        let limit = if q.limit == 0 { 1000 } else { q.limit };
+        let mut page = ListPage::default();
+        let Some(map) = st.files.get(site) else {
+            return Ok(page);
+        };
+        for (key, (info, _)) in map {
+            let Some(rest) = key.strip_prefix(q.prefix.as_str()) else {
+                continue;
+            };
+            let entry = match rest
+                .find(q.delimiter.as_str())
+                .filter(|_| !q.delimiter.is_empty())
+            {
+                Some(at) => key[..q.prefix.len() + at + q.delimiter.len()].to_owned(),
+                None => key.clone(),
+            };
+            if q.after.as_ref().is_some_and(|a| entry <= *a) || page.prefixes.last() == Some(&entry)
+            {
+                continue;
+            }
+            if page.objects.len() + page.prefixes.len() == limit {
+                let last = page.objects.last().map(|o| o.key.clone());
+                page.next = [last, page.prefixes.last().cloned()]
+                    .into_iter()
+                    .flatten()
+                    .max();
+                break;
+            }
+            if entry == *key {
+                page.objects.push(info.clone());
+            } else {
+                page.prefixes.push(entry);
+            }
+        }
+        Ok(page)
+    }
+
+    fn files_copy(
+        &self,
+        site: &str,
+        from: &str,
+        to: &str,
+        opts: &PutOptions,
+    ) -> Result<ObjectInfo, HostError> {
+        let (info, bytes) = {
+            let st = self.lock();
+            match st.files.get(site).and_then(|m| m.get(from)) {
+                Some(found) => found.clone(),
+                None => return Err(HostError::other(format!("no such object: {from}"))),
+            }
+        };
+        let opts = PutOptions {
+            content_type: opts.content_type.clone().or(Some(info.content_type)),
+            ..opts.clone()
+        };
+        self.files_put(site, to, bytes, &opts)
+    }
+
+    fn files_set_public(&self, site: &str, key: &str, public: bool) -> Result<(), HostError> {
+        match self.lock().files.get_mut(site).and_then(|m| m.get_mut(key)) {
+            Some((info, _)) => {
+                info.public = public;
+                Ok(())
+            }
+            None => Err(HostError::other(format!("no such object: {key}"))),
+        }
+    }
+}
+
+/// [`MemoryHost`]'s `If-Match` / `If-None-Match`: `*` or one hex digest.
+fn memory_preconditions(opts: &PutOptions, current: Option<&ObjectInfo>) -> bool {
+    let matches =
+        |tag: &str| current.is_some_and(|i| tag == "*" || tag.trim_matches('"') == i.sha256);
+    opts.if_match.as_deref().is_none_or(matches)
+        && !opts.if_none_match.as_deref().is_some_and(matches)
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::Digest as _;
+    sha2::Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| i64::try_from(d.as_millis()).unwrap_or(i64::MAX))
 }
 
 /// A small dotenv parser (KEY=VALUE, `#` comments, `export `, single/double

@@ -6,7 +6,8 @@ classes, live updates, per-visitor identity and storage, server functions
 (request shape, every return form, errors, `.env`, outbound fetch and the
 SSRF guard, the sandbox's web and node APIs, bundled TypeScript, shared code
 and npm packages), that logs never reach pages, cron, `ctx.sql` with its migrations
-(`migrations/`), and rate limits.
+(`migrations/`), stored files (`ctx.files`, `/__files`, `ctx.files.response`),
+and rate limits.
 
 ## Set up
 
@@ -34,6 +35,7 @@ singlepage watch              # deploys; leave it running for live reload
 Each run writes keys under a random `t:<id>:` prefix and removes them at the
 end; `cron:tick` is the cron job's own key. SQL rows are written under the
 same prefix and removed with them; the `ticks` table is the cron job's.
+Stored files go under the prefix too and are deleted at the end.
 
 Use a CLI built from the current tree: server bundles embed the CLI's
 `node:crypto` shim, so an older CLI deploys code the server can't run (the

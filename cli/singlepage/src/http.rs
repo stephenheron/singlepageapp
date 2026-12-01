@@ -135,47 +135,71 @@ impl Api {
         url
     }
 
-    /// Send one request. `Err` only when the server could not be reached.
-    pub async fn send(&self, method: Method, url: Url, body: Body) -> anyhow::Result<Response> {
-        let mut req = client()
+    /// A request with this client's token and API version, for a caller
+    /// that sets its own body or reads the response as a stream (`files`).
+    pub fn request(&self, method: Method, url: Url) -> reqwest::RequestBuilder {
+        client()
             .request(method, url)
             .bearer_auth(&self.token)
-            .header(API_VERSION_HEADER, API_VERSION);
-        req = match body {
-            Body::None => req,
-            Body::Json(v) => req
-                .header(reqwest::header::CONTENT_TYPE, "application/json")
-                .body(v.to_string()),
-            Body::Bytes(b) => req.body(b),
-        };
-        let unreachable = || {
-            format!(
-                "cannot reach {}",
-                crate::project::endpoint_str(&self.endpoint)
-            )
-        };
+            .header(API_VERSION_HEADER, API_VERSION)
+    }
+
+    fn unreachable(&self) -> String {
+        format!(
+            "cannot reach {}",
+            crate::project::endpoint_str(&self.endpoint)
+        )
+    }
+
+    /// Send a request from [`Api::request`] and return the response before
+    /// its body is read. `Err` only when the server could not be reached.
+    pub async fn start(&self, req: reqwest::RequestBuilder) -> anyhow::Result<reqwest::Response> {
         let res = req
             .send()
             .await
             .map_err(root_cause)
-            .with_context(unreachable)?;
-        let status = res.status();
+            .with_context(|| self.unreachable())?;
         static WARNED: AtomicBool = AtomicBool::new(false);
         if let Some(w) = older_server_warning(res.headers().get(API_VERSION_HEADER))
             && !WARNED.swap(true, Ordering::Relaxed)
         {
             eprintln!("{w}");
         }
+        Ok(res)
+    }
+
+    /// A [`Response`] from a status and body this client received.
+    pub fn response(&self, status: StatusCode, body: Vec<u8>) -> Response {
+        Response {
+            status,
+            body,
+            token: self.kind,
+        }
+    }
+
+    /// Send a request from [`Api::request`] and read the whole response.
+    pub async fn finish(&self, req: reqwest::RequestBuilder) -> anyhow::Result<Response> {
+        let res = self.start(req).await?;
+        let status = res.status();
         let body = res
             .bytes()
             .await
             .map_err(root_cause)
-            .with_context(unreachable)?;
-        Ok(Response {
-            status,
-            body: body.to_vec(),
-            token: self.kind,
-        })
+            .with_context(|| self.unreachable())?;
+        Ok(self.response(status, body.to_vec()))
+    }
+
+    /// Send one request. `Err` only when the server could not be reached.
+    pub async fn send(&self, method: Method, url: Url, body: Body) -> anyhow::Result<Response> {
+        let req = self.request(method, url);
+        let req = match body {
+            Body::None => req,
+            Body::Json(v) => req
+                .header(reqwest::header::CONTENT_TYPE, "application/json")
+                .body(v.to_string()),
+            Body::Bytes(b) => req.body(b),
+        };
+        self.finish(req).await
     }
 
     pub async fn call(

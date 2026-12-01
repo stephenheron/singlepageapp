@@ -4,30 +4,94 @@
 //! and classes, and announced on `/__events` exactly like a `PUT /__kv/<key>`.
 //!
 //! Every method runs on a sandbox worker thread (never on the async runtime),
-//! so the blocking SQLite calls need no `spawn_blocking`.
+//! so the blocking SQLite calls need no `spawn_blocking`. `ctx.files` goes
+//! through the same async [`FileStore`] as the HTTP routes, entered with
+//! `Handle::block_on`: worker threads are plain threads, never the
+//! runtime's, so blocking one blocks only its own context.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
-use singlepage_sandbox::{HostError, SandboxHost, SqlOutcome, SqlStatement};
+use axum::body::Body;
+use singlepage_sandbox::{
+    HostError, ListPage, ListQuery, MAX_FILES_CALL_BYTES, ObjectInfo, PutOptions, SandboxHost,
+    SqlOutcome, SqlStatement,
+};
+use tokio::runtime::Handle;
 
 use crate::env::EnvCache;
+use crate::files::{FileError, FileStore, WriteOptions};
 use crate::sites;
+use crate::storage::files_db::Preconditions;
 use crate::storage::{KvClass, Storage, StorageError};
 
 pub struct ServerHost {
     sites_dir: PathBuf,
     storage: Storage,
     env: EnvCache,
+    files: FileStore,
+    /// The runtime `ctx.files` runs the file store on; `None` when the
+    /// server was built outside one (some tests), where `ctx.files` fails.
+    rt: Option<Handle>,
 }
 
 impl ServerHost {
-    pub fn new(sites_dir: PathBuf, storage: Storage, env: EnvCache) -> ServerHost {
+    pub fn new(
+        sites_dir: PathBuf,
+        storage: Storage,
+        env: EnvCache,
+        files: FileStore,
+        rt: Option<Handle>,
+    ) -> ServerHost {
         ServerHost {
             sites_dir,
             storage,
             env,
+            files,
+            rt,
         }
+    }
+
+    /// Run a file store call (`ctx.files.<call>`) to completion on the
+    /// server's runtime.
+    fn block_on<T>(
+        &self,
+        call: &'static str,
+        f: impl std::future::Future<Output = Result<T, FileError>>,
+    ) -> Result<T, HostError> {
+        let Some(rt) = &self.rt else {
+            return Err(HostError::other("ctx.files: no async runtime"));
+        };
+        rt.block_on(f).map_err(|e| file_error(call, e))
+    }
+}
+
+/// A file store failure in `ctx.files.<call>` as site code sees it. Quota
+/// errors keep their kind; arguments out of range are `RangeError`s.
+fn file_error(call: &str, e: FileError) -> HostError {
+    match e {
+        FileError::Quota(_) | FileError::DiskFull => HostError::quota(e.to_string()),
+        FileError::BadKey(m) | FileError::BadRequest(m) => HostError::range(m),
+        // A read of more than one call may move.
+        FileError::TooLarge(max) if call == "get" => HostError::range(format!(
+            "ctx.files.get: at most {max} bytes per call: read a range ({{ offset, length }}), \
+             or return ctx.files.response(key)"
+        )),
+        // A write over the per-object cap.
+        FileError::TooLarge(max) => HostError::range(format!(
+            "ctx.files.{call}: the object is larger than the per-object limit ({max} bytes)"
+        )),
+        FileError::NoSite => HostError::other("site directory does not exist"),
+        other => HostError::other(other.to_string()),
+    }
+}
+
+/// `ctx.files` options as the store's preconditions: an ETag given as bare
+/// hex is matched as one.
+fn preconditions(opts: &PutOptions) -> Preconditions {
+    Preconditions {
+        if_match: opts.if_match.clone(),
+        if_none_match: opts.if_none_match.clone(),
     }
 }
 
@@ -110,6 +174,91 @@ impl SandboxHost for ServerHost {
             .map(|(k, v)| (k.clone(), v.clone()))
             .collect()
     }
+
+    fn files_put(
+        &self,
+        site: &str,
+        key: &str,
+        bytes: Vec<u8>,
+        opts: &PutOptions,
+    ) -> Result<ObjectInfo, HostError> {
+        let len = bytes.len() as u64;
+        if len > MAX_FILES_CALL_BYTES {
+            return Err(HostError::range(format!(
+                "ctx.files.put: at most {MAX_FILES_CALL_BYTES} bytes per call"
+            )));
+        }
+        let wo = WriteOptions {
+            content_type: opts.content_type.clone(),
+            default_type: opts.default_type.clone(),
+            public: opts.public,
+            preconditions: preconditions(opts),
+            digest: None,
+        };
+        self.block_on("put", self.files.put(site, key, len, Body::from(bytes), wo))
+    }
+
+    fn files_get(
+        &self,
+        site: &str,
+        key: &str,
+        offset: u64,
+        len: Option<u64>,
+    ) -> Result<Option<(ObjectInfo, Vec<u8>)>, HostError> {
+        self.block_on(
+            "get",
+            self.files
+                .read(site, key, offset, len, MAX_FILES_CALL_BYTES),
+        )
+    }
+
+    fn files_head(&self, site: &str, key: &str) -> Result<Option<ObjectInfo>, HostError> {
+        self.block_on("head", self.files.head(site, key))
+    }
+
+    fn files_delete(&self, site: &str, key: &str) -> Result<bool, HostError> {
+        self.block_on("delete", self.files.delete(site, key))
+    }
+
+    fn files_list(&self, site: &str, q: &ListQuery) -> Result<ListPage, HostError> {
+        self.block_on("list", self.files.list(site, q.clone()))
+    }
+
+    fn files_copy(
+        &self,
+        site: &str,
+        from: &str,
+        to: &str,
+        opts: &PutOptions,
+    ) -> Result<ObjectInfo, HostError> {
+        let copied = self.files.copy(
+            site,
+            from,
+            to,
+            opts.content_type.clone(),
+            opts.public,
+            preconditions(opts),
+        );
+        match self.block_on("copy", copied) {
+            Err(e) if e.message == FileError::NotFound.to_string() => {
+                Err(HostError::other(format!("no such object: {from}")))
+            }
+            other => other,
+        }
+    }
+
+    fn files_set_public(&self, site: &str, key: &str, public: bool) -> Result<(), HostError> {
+        match self.block_on(
+            "setPublic",
+            self.files.update(site, key, Some(public), None),
+        ) {
+            Ok(_) => Ok(()),
+            Err(e) if e.message == FileError::NotFound.to_string() => {
+                Err(HostError::other(format!("no such object: {key}")))
+            }
+            Err(e) => Err(e),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,7 +288,12 @@ mod tests {
         let events = Arc::new(Recorder::default());
         let storage = Storage::new(dir.path().to_path_buf(), quota, u64::MAX, events.clone());
         let env = EnvCache::new(dir.path().to_path_buf());
-        let h = ServerHost::new(dir.path().to_path_buf(), storage, env);
+        let files = crate::files::FileStore::local(
+            storage.clone(),
+            dir.path().to_path_buf(),
+            crate::config::FileLimits::UNLIMITED,
+        );
+        let h = ServerHost::new(dir.path().to_path_buf(), storage, env, files, None);
         (dir, h, events)
     }
 
@@ -212,5 +366,149 @@ mod tests {
         // Site code never creates a deleted site's database.
         assert!(h.kv_set("gone", "k", "1", None).is_err());
         assert!(!dir.path().join("gone").exists());
+    }
+
+    /// A host with a file store whose caps are `limits`, on this runtime.
+    fn files_host(limits: crate::config::FileLimits) -> (tempfile::TempDir, Arc<ServerHost>) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join("s")).expect("site dir");
+        let storage = Storage::new(
+            dir.path().to_path_buf(),
+            KvQuota::UNLIMITED,
+            u64::MAX,
+            Arc::new(Recorder::default()),
+        );
+        let env = EnvCache::new(dir.path().to_path_buf());
+        let files = FileStore::local(storage.clone(), dir.path().to_path_buf(), limits);
+        let h = ServerHost::new(
+            dir.path().to_path_buf(),
+            storage,
+            env,
+            files,
+            Some(Handle::current()),
+        );
+        (dir, Arc::new(h))
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ctx_files_goes_through_the_file_store() {
+        let (_dir, h) = files_host(crate::config::FileLimits {
+            bytes: 20 * 1024 * 1024,
+            ..crate::config::FileLimits::UNLIMITED
+        });
+        // Sandbox workers are plain threads: so is spawn_blocking's.
+        tokio::task::spawn_blocking(move || {
+            let opts = PutOptions::default();
+            let info = h
+                .files_put("s", "a/b.txt", b"hello".to_vec(), &opts)
+                .expect("put");
+            assert_eq!(info.content_type, "text/plain; charset=utf-8");
+            let (got, bytes) = h
+                .files_get("s", "a/b.txt", 1, Some(3))
+                .expect("get")
+                .expect("found");
+            assert_eq!((got.size, bytes.as_slice()), (5, &b"ell"[..]));
+            assert!(h.files_get("s", "nope", 0, None).expect("get").is_none());
+            assert!(h.files_head("s", "nope").expect("head").is_none());
+            assert!(!h.files_delete("s", "nope").expect("delete"));
+
+            let past = h.files_get("s", "a/b.txt", 6, None).expect_err("offset");
+            assert_eq!(past.kind, singlepage_sandbox::HostErrorKind::Range);
+            let big = h
+                .files_put("s", "big", vec![0; 16 * 1024 * 1024 + 1], &opts)
+                .expect_err("over 16 MiB");
+            assert_eq!(big.kind, singlepage_sandbox::HostErrorKind::Range);
+            h.files_put("s", "max", vec![0; 16 * 1024 * 1024], &opts)
+                .expect("16 MiB is allowed");
+            let quota = h
+                .files_put("s", "more", vec![0; 4 * 1024 * 1024], &opts)
+                .expect_err("quota");
+            assert_eq!(quota.kind, singlepage_sandbox::HostErrorKind::Quota);
+            assert_eq!(
+                quota.message,
+                "site file storage limit exceeded (20971520 bytes)"
+            );
+
+            let pre = PutOptions {
+                if_none_match: Some("*".into()),
+                ..PutOptions::default()
+            };
+            let failed = h
+                .files_put("s", "a/b.txt", b"x".to_vec(), &pre)
+                .expect_err("412");
+            assert_eq!(failed.message, "precondition failed");
+            let copy = h.files_copy("s", "a/b.txt", "c.txt", &opts).expect("copy");
+            assert_eq!(copy.sha256, info.sha256);
+            assert_eq!(
+                h.files_copy("s", "nope", "x", &opts)
+                    .expect_err("missing")
+                    .message,
+                "no such object: nope"
+            );
+            h.files_set_public("s", "c.txt", true).expect("public");
+            assert!(
+                h.files_head("s", "c.txt")
+                    .expect("head")
+                    .expect("found")
+                    .public
+            );
+            let page = h
+                .files_list(
+                    "s",
+                    &ListQuery {
+                        delimiter: "/".into(),
+                        limit: 1000,
+                        ..ListQuery::default()
+                    },
+                )
+                .expect("list");
+            assert_eq!(page.prefixes, ["a/"]);
+            assert_eq!(page.objects.len(), 2);
+        })
+        .await
+        .expect("join");
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn ctx_files_errors_name_their_call_and_types_are_kept() {
+        let (_dir, h) = files_host(crate::config::FileLimits {
+            object_bytes: 10,
+            ..crate::config::FileLimits::UNLIMITED
+        });
+        tokio::task::spawn_blocking(move || {
+            let big = h
+                .files_put("s", "k", vec![0; 11], &PutOptions::default())
+                .expect_err("over the per-object cap");
+            assert_eq!(
+                big.message,
+                "ctx.files.put: the object is larger than the per-object limit (10 bytes)"
+            );
+            // A string's default type applies to a new key only; an
+            // overwrite without a type keeps the stored one.
+            let text = PutOptions {
+                default_type: Some("text/plain; charset=utf-8".into()),
+                ..PutOptions::default()
+            };
+            let typed = PutOptions {
+                content_type: Some("text/csv".into()),
+                ..PutOptions::default()
+            };
+            assert_eq!(
+                h.files_put("s", "n.bin", b"x".to_vec(), &text)
+                    .expect("put")
+                    .content_type,
+                "text/plain; charset=utf-8"
+            );
+            h.files_put("s", "t.txt", b"x".to_vec(), &typed)
+                .expect("put");
+            assert_eq!(
+                h.files_put("s", "t.txt", b"y".to_vec(), &text)
+                    .expect("put")
+                    .content_type,
+                "text/csv"
+            );
+        })
+        .await
+        .expect("join");
     }
 }

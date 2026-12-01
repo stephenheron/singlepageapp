@@ -40,11 +40,6 @@ async fn dispatch(State(state): State<AppState>, req: Request) -> Res {
 
 async fn route(state: &AppState, req: Request) -> Res {
     let (parts, body) = req.into_parts();
-    // A declared length over the cap is refused unread. (A chunked body is
-    // limited when a handler reads it.)
-    if content_length(&parts.headers).is_some_and(|n| n > state.config().max_body_bytes) {
-        return http::reject_and_close(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
-    }
     // HTTP/1.1 requires Host.
     if parts.version == Version::HTTP_11 && !parts.headers.contains_key(header::HOST) {
         return http::reject_and_close(StatusCode::BAD_REQUEST, "missing Host header");
@@ -69,6 +64,17 @@ async fn route(state: &AppState, req: Request) -> Res {
         return http::error(StatusCode::BAD_REQUEST, "invalid Host header");
     };
     let host = host.as_str();
+    // A declared length over the cap is refused unread (a chunked body is
+    // limited when a handler reads it), except for an object upload, whose
+    // handler enforces the per-object cap. Checked on the normalised path.
+    let uncapped = url.path().starts_with("/api/")
+        && api::match_route(&parts.method, url.path())
+            .is_some_and(|r| r.uncapped_body(&parts.method));
+    if !uncapped
+        && content_length(&parts.headers).is_some_and(|n| n > state.config().max_body_bytes)
+    {
+        return http::reject_and_close(StatusCode::PAYLOAD_TOO_LARGE, "request body too large");
+    }
     let peer = parts
         .extensions
         .get::<ConnectInfo<SocketAddr>>()
@@ -229,6 +235,9 @@ async fn site_route(
             kv_route::handle_kv(state, site, method, headers, body, raw_key).await
         }
         _ if pathname == inject::INJECT_PATH => inject::serve_inject_script(method, headers),
+        Some(Reserved::Files) => {
+            crate::files_route::handle_files(state, site, method, url, headers).await
+        }
         Some(Reserved::Fn) => {
             // Each request drives a sandbox run: every method is limited,
             // before the site's existence is checked.

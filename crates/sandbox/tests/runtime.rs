@@ -417,7 +417,7 @@ async fn the_global_object_is_as_documented() {
         .await;
     // The engine's built-ins, the runtime and the prelude, plus the driver's
     // per-call globals (a test module, not a /__fn file, adds none).
-    let mut globals: Vec<&str> = "AbortController AbortSignal AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Boolean CryptoKey CustomEvent DOMException DataView Date DisposableStack Error EvalError Event EventTarget FinalizationRegistry Float16Array Float32Array Float64Array FormData Function Headers Infinity Int16Array Int32Array Int8Array InternalError Intl Iterator JSON Map Math NaN Number Object Promise Proxy RangeError ReferenceError Reflect RegExp Request Response Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TextDecoder TextEncoder TypeError URIError URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet WebAssembly __body __ctx __env __handler __input __makeUser __reply __user atob btoa clearInterval clearTimeout console crypto decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval fetch global globalThis isFinite isNaN parseFloat parseInt performance process queueMicrotask self setInterval setTimeout structuredClone undefined unescape".split(' ').collect();
+    let mut globals: Vec<&str> = "AbortController AbortSignal AggregateError Array ArrayBuffer AsyncDisposableStack Atomics BigInt BigInt64Array BigUint64Array Boolean CryptoKey CustomEvent DOMException DataView Date DisposableStack Error EvalError Event EventTarget FinalizationRegistry Float16Array Float32Array Float64Array FormData Function Headers Infinity Int16Array Int32Array Int8Array InternalError Intl Iterator JSON Map Math NaN Number Object Promise Proxy RangeError ReferenceError Reflect RegExp Request Response Set SharedArrayBuffer String SuppressedError Symbol SyntaxError TextDecoder TextEncoder TypeError URIError URL URLSearchParams Uint16Array Uint32Array Uint8Array Uint8ClampedArray WeakMap WeakRef WeakSet WebAssembly __body __ctx __env __fileReply __handler __input __makeUser __reply __user atob btoa clearInterval clearTimeout console crypto decodeURI decodeURIComponent encodeURI encodeURIComponent escape eval fetch global globalThis isFinite isNaN parseFloat parseInt performance process queueMicrotask self setInterval setTimeout structuredClone undefined unescape".split(' ').collect();
     globals.extend(HOST_FUNCTIONS);
     globals.sort();
     assert_eq!(v, json!(globals));
@@ -427,10 +427,17 @@ async fn the_global_object_is_as_documented() {
 
 /// The host functions site code can see (the text natives are deleted by the
 /// runtime). The runtime, the prelude and the node:crypto shim call them.
-const HOST_FUNCTIONS: [&str; 19] = [
+const HOST_FUNCTIONS: [&str; 26] = [
     "__host_clear_sleep",
     "__host_digest",
     "__host_fetch",
+    "__host_files_copy",
+    "__host_files_delete",
+    "__host_files_get",
+    "__host_files_head",
+    "__host_files_list",
+    "__host_files_put",
+    "__host_files_set_public",
     "__host_hmac",
     "__host_hmac_verify",
     "__host_key_import",

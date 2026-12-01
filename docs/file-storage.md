@@ -1,9 +1,114 @@
 # Plan: per-site file storage (`ctx.files` and `singlepage files`)
 
-Status: proposed, not built. Scope is the server (`crates/server`), the
+Status: built, not yet deployed (rollout steps 1 to 6). Not built: step 7,
+the proxy tuning, which waits for the deploy; and the 200 MiB `files put`
+against production in "Tests". Scope is the server (`crates/server`), the
 sandbox (`crates/sandbox`) and the `singlepage` CLI (`cli/singlepage`).
+"As built" lists where the code differs from the plan below.
 This plan replaces the "File uploads (`ctx.files`)" sketch in IDEAS.md;
 "What changes from IDEAS.md" below says which parts of it still hold.
+
+## As built
+
+Where the code differs from the plan below, or settles what it left open:
+
+- **Modules.** The objects API is `crates/server/src/objects_api.rs`, not
+  part of `api.rs` (which only routes to it: `ApiRoute::Objects`). The
+  write pipeline is `FileStore::put`, not `write`.
+- **Lifecycle lock.** It moved to `sites::lifecycle_lock()` and became a
+  `tokio::sync::RwLock`, so a commit can hold it across `.await`; the
+  synchronous callers in `api.rs` use `blocking_read` / `blocking_write`
+  inside `spawn_blocking`.
+- **The blob store trait.** `BlobReader` is `{ len, reader }` with an
+  `AsyncRead`, not a stream of `Bytes` (callers wrap it in `ReaderStream`).
+  The trait has one more method, `remove_stale(slot, older_than)`, for the
+  sweep's `tmp/` cleanup, which `list` (blobs only) doesn't cover.
+- **Orphan age** is the blob's inode change time (ctime), not its mtime: a
+  rename or a hard link refreshes ctime, so a copy or a preview link is
+  never mistaken for an hour-old orphan before its row commits.
+- **Admission** subtracts the size of the object being replaced, so
+  replacing a large object near the quota isn't refused. It also checks
+  the garbage allowance (the Quotas row), which the original plan didn't
+  have: `garbage` gained a `size` column and `usage` a `garbage_bytes`
+  column in version 1's schema (no file had shipped, so no upgrade step).
+  Expired garbage is swept every minute; the tmp/orphan scan stays hourly.
+- **Content type on overwrite.** A write without a type keeps the stored
+  object's type, as the public flag does; a new key gets a guess from its
+  extension (`ctx.files.put` of a string: `text/plain; charset=utf-8`, sent
+  to the host as `defaultType`). The API can tell "no `Content-Type`" from a
+  default: the CLI's reqwest `RequestBuilder::body` sets none (checked in
+  reqwest 0.13.5's source, and by an e2e test that a re-upload keeps a type).
+- **The disk floor** refuses a write when the free space is less than the
+  floor plus the declared length (a copy is exempt: it uses no new disk).
+  `SINGLEPAGE_MIN_FREE_DISK_BYTES=0` turns it off. Reads are never refused.
+- **`copy`** also takes `ifMatch` / `ifNoneMatch` (checked against the
+  destination), counts against the quota like any object, keeps the
+  source's content type unless one is given, and sets the public flag as a
+  put does (the destination's existing flag, else private).
+- **`ctx.files.response`.** The descriptor is
+  `{ key, status, headers, download }`, recognised by a private `WeakSet`
+  in the prelude (not a `__file` field), so a handler can't forge one by
+  returning a look-alike object. Its headers replace defaults such as
+  `Cache-Control`, but can't replace `Content-Type`, `Content-Length`,
+  `Content-Range`, `Content-Disposition`, `Content-Security-Policy`,
+  `X-Content-Type-Options`, `ETag`, `Last-Modified`, `Accept-Ranges` or
+  `Transfer-Encoding`. A status other than 200 sends the whole object
+  without range or conditional handling. A stored file served this way
+  (or from `/__files`) never gets the injected client tag.
+- **`Representation`** (`static_files.rs`) gained `precondition_failed`
+  (`If-Match`, else `If-Unmodified-Since`; only the object routes call it)
+  and `respond_with`, which streams from a callback instead of a path.
+- **The global body cap** is now checked after the URL is parsed, on the
+  normalised path, so the `PUT …/objects/object` exemption can't be reached
+  through dot segments. A request with an oversized `Content-Length` and a
+  bad `Host` now gets 400 for the `Host` rather than 413; the existing
+  conformance tests are unchanged and pass.
+- **Errors on a `PUT`** that leave the body unread close the connection
+  (`Connection: close`), as the global cap does, rather than drain it.
+  503 carries `Retry-After: 5`.
+- **No preview from the objects routes.** Every objects route answers 409
+  for `slot=preview` on a site without a preview, instead of the plan's
+  "created by the first `PUT`"; the CLI says to run `singlepage watch` (or
+  `preview reset --from-live`) or pass `--live`. `ctx.files` can't create
+  a slot either (it only runs in one, and the store never creates a slot's
+  directory).
+- **Preview reset** (and delete) hold the exclusive lifecycle lock only
+  for two short steps. Under it: rename the old preview aside and, for
+  `--from-live`, copy live's databases (`files.sqlite` without its
+  `garbage`) into a staging directory named like a deletion leftover
+  (`.deleting-…`, so a crash's leftover is purged at the next start).
+  Without it: hard-link the blobs the copy names into the staging
+  `data/objects/` (`BlobStore::seed`: all links first, then one fsync per
+  shard directory and one of `objects/`), and remove the old preview's
+  tree. Under it again: rename the staging directory into place (anything
+  created at the preview's path meanwhile is moved aside and removed).
+  The lock isn't needed for the links: the copy names only live objects,
+  and live unlinks a blob no sooner than 15 minutes after it stops naming
+  it. **Failure state:** if any step fails, the staging directory is
+  removed and there is no preview, as after `preview delete` (the old one
+  is already gone); a preview whose rows name missing blobs can't arise.
+  A blob live's row names but that is missing anyway (a store
+  inconsistency) has its row dropped from the copy, with a server log line.
+- **A row whose blob is missing** answers 404 `no such object` on the API
+  (`not found` on `/__files`, the same as an absent object), and is logged.
+- **Keys in `/__files`** that fail the key rules are a 404, not a 400.
+- **`ctx.files` errors**: an offset past the end, or a range over 16 MiB,
+  is a `RangeError`; so is a `put` or `copy` over the per-object cap, with
+  its own message (`ctx.files.put: the object is larger than the
+  per-object limit (<n> bytes)`); `setPublic` and `copy` of a missing key throw
+  `Error("no such object: <key>")`. A `ctx.files` call made by a server
+  built outside a Tokio runtime throws (only some unit tests do that).
+- **CLI.** `singlepage files` also gained `base64` (for `Content-Digest`;
+  it was already in `cli/Cargo.lock`) and tokio's `fs` and `io-util`
+  features. `put` waits out 503s as `sync` does. `usage` also shows the
+  bytes of old versions waiting to be removed. `rm -r` deletes one object at a time. `put` prints the slot
+  it wrote to; `get` writes to `.<name>.<pid>.part` beside the target and
+  renames. reqwest's `stream` feature (0.13.5: `impl From<tokio::fs::File>
+  for Body`) streams uploads; the CLI sets `Content-Length` itself.
+- **`MemoryHost`** (sandbox tests) keeps files in memory with a simplified
+  precondition check; with no type, an existing object's or the default
+  type is kept, else `application/octet-stream` (the server guesses from
+  the key).
 
 ## Problem
 
@@ -68,7 +173,7 @@ Not in v1: visitor uploads, an S3-compatible endpoint, resumable uploads
 | Route name | **`/api/sites/<name>/objects`**. The existing `/api/sites/<name>/files?path=` keeps uploading site code. | "files" is taken by code uploads, and mixing the two would invite an agent to put a photo in `public/` or a script in the store. "Objects" is also what the stored things are called everywhere below; the CLI command stays `singlepage files` because that is what people will type, and its help says it is the site's stored files, not its code. |
 | Key in the URL | **In the query**: `?key=<percent-encoded>`, as `files` takes `?path=`. | The path goes through `url::Url`, which removes dot segments (also `%2E%2E`) and would turn `a/../b` into `b`. The query is never normalised. `query_pairs` decodes `+` as a space, so clients encode a literal `+` as `%2B`; the CLI uses `form_urlencoded`. |
 | Upload size | **One streamed `PUT` per object, up to `SINGLEPAGE_MAX_FILE_OBJECT_BYTES` (256 MiB)**, exempt from the 25 MiB global body cap for this route only. No multipart, no resumable upload in v1. | 256 MiB uploads in a few minutes on a home connection, and the CLI retries a failed file from the start. Resumable upload is a protocol of its own (see "Later"). |
-| Quotas | Per slot: `SINGLEPAGE_MAX_SITE_FILES_BYTES` (1 GiB), `SINGLEPAGE_MAX_SITE_FILES_OBJECTS` (100 000); per object 256 MiB. Real object bytes, counted by triggers. Over a cap: **507**, as for KV; over the per-object cap: **413**. | Sized so one site can't fill a disk shared by every site, kamal-proxy and the image store. The preview has its own quota, as for KV. |
+| Quotas | Per slot: `SINGLEPAGE_MAX_SITE_FILES_BYTES` (1 GiB), `SINGLEPAGE_MAX_SITE_FILES_OBJECTS` (100 000); per object 256 MiB. Real object bytes, counted by triggers. Over a cap: **507**, as for KV; over the per-object cap: **413**. Replaced and deleted blobs waiting out the grace period (`garbage`) are counted too (`usage.garbage_bytes`), against an **allowance equal to the byte quota**: a write that would take them past it sweeps the slot's expired garbage, then is refused (507, "old versions … are still being cleaned up; retry in a few minutes"). Deletes are never refused. | Sized so one site can't fill a disk shared by every site, kamal-proxy and the image store. The preview has its own quota, as for KV. Without the allowance, overwriting one object in a loop would pile up garbage without bound for 15 minutes plus a sweep interval. An allowance of one quota means re-uploading everything a slot holds once never hits it, and a slot's disk stays within about three quotas (objects, allowance, and what deletes add). |
 | `ctx.files` | **Synchronous**, like `ctx.kv` and `ctx.sql`, at most 16 MiB per call; `ctx.files.response(key)` streams a whole object without it entering the heap. | Each context has its own worker thread (`pool.rs`), so blocking file IO blocks only the calling context. 16 MiB fits the 64 MB heap with the copies the boundary makes (below). |
 | Public reads | **Objects are private unless marked public.** Public objects are served on the site's own hosts at `GET /__files/<key>`, behind the preview and access gates, with the IDEAS.md serving rules (stored type, `nosniff`, CSP `sandbox`, `attachment` outside an allowlist). | A site has to be able to show what it stores. Owner uploads are trusted about as much as `public/`, but `ctx.files` may be storing bytes a visitor sent to a server function, and the store can't tell the two apart, so every object is served as if it might be hostile. Active content that is meant to run belongs in `public/`. |
 | Metadata | Content type and the public flag only. No user metadata, `Cache-Control` or `Content-Disposition` per object in v1. | Nothing in v1 needs them, and the schema holds only what v1 uses. Adding a nullable column later is an additive change. |
@@ -134,17 +239,20 @@ CREATE TABLE objects (
 ) STRICT;
 CREATE TABLE garbage (
     blob  TEXT PRIMARY KEY,
+    size  INTEGER NOT NULL,             -- bytes on disk until unlinked
     since INTEGER NOT NULL              -- ms; unlinked 15 minutes later
 ) STRICT, WITHOUT ROWID;
 CREATE TABLE usage (
-    bytes   INTEGER NOT NULL,
-    objects INTEGER NOT NULL
+    bytes         INTEGER NOT NULL,
+    objects       INTEGER NOT NULL,
+    garbage_bytes INTEGER NOT NULL
 ) STRICT;
-INSERT INTO usage VALUES (0, 0);
+INSERT INTO usage VALUES (0, 0, 0);
 -- objects_insert, objects_update (OF blob, size), objects_delete keep
 -- usage equal to the rows, as kv_db.rs does; objects_update and
--- objects_delete also insert OLD.blob into garbage, so no statement can
--- forget a replaced or deleted blob.
+-- objects_delete also insert OLD.blob (with OLD.size) into garbage, so no
+-- statement can forget a replaced or deleted blob; garbage_insert and
+-- garbage_delete keep usage.garbage_bytes equal to garbage's rows.
 ```
 
 `usage` has one row. When visitor uploads come (see "Later"), a pool
@@ -184,8 +292,8 @@ The same pipeline (`files/mod.rs`, `FileStore::write`) serves the API's
 A crash between rename and commit leaves a blob with no row; a crash
 before the rename leaves a file in `tmp/`. The sweep removes both.
 
-`lifecycle_lock` moves out of `api.rs` into a module both `api.rs` and
-`files/` use.
+`lifecycle_lock` moves out of `api.rs` into `sites.rs`, which both
+`api.rs` and `files/` use.
 
 ### Reads
 
@@ -197,10 +305,14 @@ minutes ago, so a read that found the row always finds the file.
 
 ### Sweep
 
-Every hour, and at startup, for each slot that has a `files.sqlite`
-(`files/sweep.rs`, started with cron at boot):
+Every minute, for each slot that has a `files.sqlite` (`files/sweep.rs`,
+started with cron at boot), and whenever a write finds the slot over its
+garbage allowance:
 
 - unlink blobs in `garbage` older than 15 minutes and delete their rows;
+
+and every hour, and at startup, that and:
+
 - remove `tmp/` files older than one hour;
 - remove blobs older than one hour that no row of `objects` or `garbage`
   names (a crash between rename and commit).
@@ -217,7 +329,7 @@ pub trait BlobStore: Send + Sync + 'static {
         -> BoxFuture<'_, io::Result<Box<dyn BlobWriter>>>;
     /// `len` bytes from `offset` (the whole blob for `None`).
     fn open(&self, slot: &str, blob: &BlobId, range: Option<(u64, u64)>)
-        -> BoxFuture<'_, io::Result<BlobReader>>;   // { len, stream of Bytes }
+        -> BoxFuture<'_, io::Result<BlobReader>>;   // { len, reader: AsyncRead }
     fn delete(&self, slot: &str, blob: &BlobId) -> BoxFuture<'_, io::Result<()>>;
     /// The same bytes under `to` in `to_slot` (a hard link on disk). `to`
     /// is the same name for a preview reset, a new one for a copy.
@@ -256,8 +368,8 @@ status, as elsewhere in `api.rs`. Keys travel in `?key=`.
 | Method & path | Purpose |
 | --- | --- |
 | `GET /api/sites/<name>/objects?prefix=&delimiter=&after=&limit=` | `{ objects: [{ key, size, sha256, contentType, public, modified }], prefixes: [string], next: string \| null }` in key order, at most `limit` (default and maximum 1000) entries counting both lists. With a `delimiter`, keys that continue past it after `prefix` are rolled up into `prefixes` (`photos/2026/`). `next` is the last key or prefix returned; pass it as `after`. |
-| `GET /api/sites/<name>/objects/usage` | `{ bytes, objects, maxBytes, maxObjects, maxObjectBytes }` for the slot. |
-| `PUT /api/sites/<name>/objects/object?key=&public=` | Store the body as the object. `Content-Length` required; `Content-Type` is stored (when absent, guessed from the key's extension with `mime_guess`, as for static files); `Content-Digest`, `If-Match` and `If-None-Match: *` are honoured. `public` is `true` or `false` (default: the existing object's flag, else `false`). Answers `200` with the object's info. |
+| `GET /api/sites/<name>/objects/usage` | `{ bytes, objects, garbageBytes, maxBytes, maxObjects, maxObjectBytes, maxGarbageBytes }` for the slot. |
+| `PUT /api/sites/<name>/objects/object?key=&public=` | Store the body as the object. `Content-Length` required; `Content-Type` is stored (when absent, an existing object keeps its type and a new one's is guessed from the key's extension with `mime_guess`, as for static files); `Content-Digest`, `If-Match` and `If-None-Match: *` are honoured. `public` is `true` or `false` (default: the existing object's flag, else `false`). Answers `200` with the object's info. |
 | `GET` / `HEAD /api/sites/<name>/objects/object?key=` | The bytes, with `Content-Type`, `Content-Length`, `ETag`, `Last-Modified` and `Singlepage-Public`; one `Range`, `If-Range`, `If-None-Match`, `If-Modified-Since`, `If-Match`, `If-Unmodified-Since`. Private and public objects alike. |
 | `PATCH /api/sites/<name>/objects/object?key=` `{ public?, contentType? }` | Change the flag or the type without re-uploading; answers the info. |
 | `DELETE /api/sites/<name>/objects/object?key=` | `{ ok, deleted }`; `deleted` is false when there was no such object. |
@@ -266,8 +378,10 @@ Errors: 400 for a bad key, slot or digest; 401 / 404 `unknown site` from
 `deploy_auth`; 404 `no such object`; 408 for a stalled body; 411 without
 `Content-Length`; 412 for a failed precondition; 413 over the per-object
 cap; 416 for an unsatisfiable range; 503 when no upload permit is free;
-507 over a quota. A preview slot that doesn't exist yet is created by the
-first `PUT`, as code uploads create it.
+507 over a quota. Every route answers 409 `the site has no preview yet:
+\`singlepage watch\` creates it` for `slot=preview` on a site without a
+preview: the objects routes never create one (a preview with no code would
+replace live's files on `promote`).
 
 **Getting past the global body cap.** `app.rs` refuses a declared length
 over `SINGLEPAGE_MAX_BODY_BYTES` before routing. That check moves after the
@@ -329,8 +443,8 @@ Info is `{ key, size, sha256, contentType, public, modified }`
 An info record is `{ key, size, sha256, contentType, public, modified }`.
 The prelude in `crates/sandbox/src/js.rs` builds the methods above on these.
 `ctx.files.response` and `url` are prelude-only: the descriptor is
-`{ __file: key, status, headers, download }`, which the driver passes to
-the server as a new `Reply::file`. `SandboxHost`
+`{ key, status, headers, download }`, recognised by a private `WeakSet`,
+which the driver passes to the server as a new `Reply::file`. `SandboxHost`
 (`crates/sandbox/src/host.rs`) gets one method per call, with `ObjectInfo`,
 `PutOptions` and `ListPage` types next to `SqlStatement`; `MemoryHost` gets
 an in-memory implementation for the sandbox's tests.
@@ -398,7 +512,7 @@ preview, with `--live` for live (as `watch`, `logs` and `eval`).
 | `singlepage files get <KEY> [LOCAL] [--live]` | Download one object to `LOCAL` (default: the key's last segment in the current directory; `-` for stdout), via a temp file and rename. |
 | `singlepage files rm <KEY>... [-r PREFIX] [-y] [--live]` | Delete objects; `-r PREFIX` deletes everything under a prefix after showing the count and asking. |
 | `singlepage files public <KEY> [--off] [--live]` | Set or clear the public flag. |
-| `singlepage files sync <DIR> [PREFIX] [--delete] [--dry-run] [-y] [--live]` | One-way, local to remote. Lists the remote prefix, hashes local files, uploads files that are new or whose size or SHA-256 differ, 8 at a time (`sync::MAX_CONCURRENT`, as `watch`). Remote objects with no local file are left alone unless `--delete`, which shows them and asks first (`-y` skips the question). Regular files only: symlinks and dotfiles are skipped and reported. A failed file is retried twice, then reported; the exit code is 1 if any file failed. |
+| `singlepage files sync <DIR> [PREFIX] [--public] [--delete] [--dry-run] [-y] [--live]` | One-way, local to remote. Lists the remote prefix, hashes local files, uploads files that are new or whose size or SHA-256 differ, 4 at a time (the server's per-slot upload limit, `SLOT_UPLOADS`; a test keeps them equal), waiting out a 503 for its `Retry-After` (at most 30 s) without counting it as a failure unless it happens more than 10 times. `--public` uploads public and also makes unchanged private files public; without it, flags are left alone. Remote objects with no local file are left alone unless `--delete`, which shows them and asks first (`-y` skips the question). Regular files only: symlinks and dotfiles are skipped and reported. A failed file is retried twice, then reported; the exit code is 1 if any file failed. |
 | `singlepage files usage [--live] [--json]` | Bytes and objects used against the slot's quota, and the per-object cap. |
 
 Size plus SHA-256 is the unchanged test because modification times don't
@@ -447,7 +561,8 @@ startup).
 
 ## Server changes
 
-1. **`config.rs`**: the three quota variables.
+1. **`config.rs`**: the three quota variables and
+   `SINGLEPAGE_MIN_FREE_DISK_BYTES`.
 2. **`storage/files_db.rs`** (new): the schema, statements and triggers;
    `SiteDbs` gains `files`, opened on first use; `close_site` closes it.
 3. **`files/`** (new): `FileStore` (write pipeline, reservations, permits,
@@ -463,7 +578,8 @@ startup).
 7. **`sandbox_host.rs`**, **`crates/sandbox/src/host.rs`**,
    **`engine/quickjs.rs`**, **`js.rs`**: the host calls, the prelude,
    `Reply::file`; `functions.rs` streams a file reply.
-8. **No new server dependency**: `sha2`, `base64`, `getrandom`,
+8. **One new server dependency**, `rustix` (its `fs` feature, for
+   `statvfs` behind the disk floor). `sha2`, `base64`, `getrandom`,
    `mime_guess`, `httpdate`, `tokio-util` and `http-body-util` are already
    there.
 
@@ -483,38 +599,43 @@ owner can take their own copy with `singlepage files ls -r --json` and
 is under "Later"). `docs/storage.md`'s table, pragmas, transactions,
 quotas and backups sections get the fourth file.
 
-## Questions to confirm
+## Questions settled
 
-1. **Serve public objects in v1?** Recommended: yes, `/__files/<key>` with
+Settled on 2026-11-30, each as recommended.
+
+1. **Serve public objects in v1?** Settled: yes, `/__files/<key>` with
    the strict rules above plus `ctx.files.response`. The alternative,
    reading only through a server function, puts every image a page shows
    through the sandbox and the function rate limit.
-2. **Quota defaults.** Recommended: 1 GiB and 100 000 objects per slot,
-   256 MiB per object. The droplet's disk (50 GB on the 2 GB plan, to be
-   confirmed with `df` on it) also holds the images, kamal-proxy's request
-   buffers and every other site.
-3. **A free-disk floor.** Recommended: yes. Refuse writes (507, "server
-   disk full") when the volume has less than
-   `SINGLEPAGE_MIN_FREE_DISK_BYTES` (2 GiB) free, read with `statvfs`
-   through `rustix` (a new, small dependency with a safe API). Quotas bound
-   each site, not their sum or the proxy's temp files.
-4. **kamal-proxy buffering.** Recommended: check what the live proxy runs
-   with (`kamal proxy details`), then set `proxy.buffering.responses:
-   false` in `config/deploy.yml` so object and static file downloads
-   stream instead of landing on the proxy's disk first; keep request
-   buffering, which absorbs slow uploads. This touches every static file,
-   so it is the owner's call.
-5. **`sync --delete` on live.** Recommended: always ask, even with `-y`,
-   when it would delete from live, as `promote` does for a change to
-   public. Deleting objects can't be undone; there are no releases for
-   data.
-6. **Default `public` for owner uploads.** Recommended: private, for the
-   API and `ctx.files` alike, with `--public` on `put`/`sync` and `files
+2. **Quota defaults.** Settled: 1 GiB and 100 000 objects per slot,
+   256 MiB per object. Still to check before the first deploy: the
+   droplet's disk (50 GB on the 2 GB plan, to be confirmed with `df` on
+   it), which also holds the images, kamal-proxy's request buffers and
+   every other site. The defaults are environment variables, so a smaller
+   disk changes configuration, not code.
+3. **A free-disk floor.** Settled: yes. Refuse writes (507, "server disk
+   full") when the volume has less than `SINGLEPAGE_MIN_FREE_DISK_BYTES`
+   (2 GiB) free, read with `statvfs` through `rustix` (a new, small
+   dependency with a safe API). Quotas bound each site, not their sum or
+   the proxy's temp files.
+4. **kamal-proxy buffering.** Settled: turn response buffering off
+   (`proxy.buffering.responses: false` in `config/deploy.yml`) so object
+   and static file downloads stream instead of landing on the proxy's
+   disk first, and keep request buffering, which absorbs slow uploads.
+   This touches every static file and takes effect on a deploy, so it is
+   a change of its own: check what the live proxy runs with first
+   (`kamal proxy details`), and make it with the owner at deploy time,
+   not as part of the build.
+5. **`sync --delete` on live.** Settled: always ask, even with `-y`, when
+   it would delete from live, as `promote` does for a change to public.
+   Deleting objects can't be undone; there are no releases for data.
+6. **Default `public` for owner uploads.** Settled: private, for the API
+   and `ctx.files` alike, with `--public` on `put`/`sync` and `files
    public` to change it. A sync of a folder of photos into a public site
    then needs one explicit flag.
-7. **`ls` default.** Recommended: one level with `/` as the delimiter
-   (like `ls`), `-r` for everything. The alternative, flat by default, is
-   what `aws s3 ls --recursive` prints and is easier to pipe.
+7. **`ls` default.** Settled: one level with `/` as the delimiter (like
+   `ls`), `-r` for everything. The alternative, flat by default, is what
+   `aws s3 ls --recursive` prints and is easier to pipe.
 
 ## Tests
 
@@ -572,7 +693,10 @@ changes follow the two-deploy rule.
    agent guide, the selftest checks, and IDEAS.md (the section becomes a
    pointer to this doc plus the "Later" items). Steps 2 to 4 update their
    own parts as they ship; this step is the pass over the whole.
-6. **Proxy tuning and the disk floor** (questions 3 and 4), if confirmed.
+6. **The disk floor** (question 3).
+7. **Proxy tuning** (question 4): a `config/deploy.yml` change made with
+   the owner at deploy time, after checking the live proxy's settings and
+   the droplet's disk (question 2).
 
 ## What changes from IDEAS.md
 

@@ -99,7 +99,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | `singlepage diff A [B]` | The files added, changed and removed between two releases (default B: the current one). |
 | `singlepage release [-m MSG]` | Record live as it is as a release (for `watch --live`). |
 | `singlepage preview url [--rotate]` | Print the preview's private link; `--rotate` issues a new one, so earlier links and cookies stop working. |
-| `singlepage preview reset [--from-live]` | Empty the preview (files, KV, logs); `--from-live` makes it a copy of live's code, KV and SQL database. |
+| `singlepage preview reset [--from-live]` | Empty the preview (files, KV, logs, stored files); `--from-live` makes it a copy of live's code, KV, SQL database and stored files. |
 | `singlepage preview delete` | Remove the preview. |
 | `singlepage access` | Whether live is public or private, its link when private, and whether the local `singlepage.json` asks for something else. |
 | `singlepage access link [--rotate]` | Print the private site's link; `--rotate` issues a new one, so earlier links and cookies stop working. |
@@ -108,6 +108,13 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 | `singlepage stats [--days N] [--hourly] [--json]` | Page loads per page and calls, errors (5xx) and average time per server function, summed over the last N UTC days (default 30, at most 90; deploy key). `--hourly` prints one line per hour instead (loads, calls, errors) in the local time zone, for the last N × 24 hours (default 24). `--json` prints the server's response as it is. See [Stats](#stats). |
 | `singlepage logs [--live] [-n N] [-f] [--json]` | What server and cron code logged (`console.*`) and the host's messages about the site, oldest first: the preview's, or with `--live` live's (deploy key). `-n` is how many of the newest lines (default 100, at most 1000, all the server keeps); `-f` keeps printing new lines until Ctrl-C; `--json` prints one `{ id, ts, source, level, message }` object per line. |
 | `singlepage eval [CODE] [--file PATH] [--live] [--timeout SECS] [--json]` | Run JavaScript on the server with the site's `ctx` and print the value it `return`s as JSON (deploy key). The code (an argument, a file, or stdin) is the body of an async function with `ctx` in scope; `ctx.user` is `null`. Runs against the preview's data, or with `--live` live's; writes are real. Console lines go to stderr, and the site's logs get one line recording the run. A throw or timeout exits non-zero with the message; `--timeout` is 1–60 s (default 30). |
+| `singlepage files ls [PREFIX] [-r] [--live] [--json]` | List stored files ([`ctx.files`](#stored-files-ctxfiles)) under `PREFIX`: one level (sub-prefixes shown as `dir/`), or everything with `-r`. The preview's, or with `--live` live's (as for all `files` commands; deploy key). |
+| `singlepage files put <LOCAL> <KEY> [--public] [--content-type T] [--live]` | Upload one file, streamed from disk with a `Content-Digest`. A `KEY` ending in `/` gets the file's name appended. Without `--content-type`, re-uploading keeps the stored type (a new key's is guessed). On a site with no preview, the `files` commands without `--live` stop with a hint: they never create the preview (`watch` does). Waits out the server's 503s. |
+| `singlepage files get <KEY> [LOCAL] [--live]` | Download one object (default: the key's last segment here; `-` for stdout), via a temp file and rename. |
+| `singlepage files rm <KEY>... [-r PREFIX] [-y] [--live]` | Delete objects; `-r PREFIX` deletes everything under a prefix after showing the count and asking. |
+| `singlepage files public <KEY> [--off] [--live]` | Make an object public (served from `/__files/<key>`), or private again. |
+| `singlepage files sync <DIR> [PREFIX] [--public] [--delete] [--dry-run] [-y] [--live]` | One-way, local to remote: upload files that are new or whose size or SHA-256 differ, 4 at a time (the server's per-slot upload limit), each retried twice; a 503 is waited out for its `Retry-After` without counting as a failure. `--public` makes the uploads public and also makes unchanged private files public; without it, existing flags are kept and new files are private. Symlinks and dotfiles are skipped. Remote objects with no local file stay unless `--delete`, which lists them and asks (`-y` skips the question on the preview; on live it always asks). Exits 1 if any file failed. |
+| `singlepage files usage [--live] [--json]` | Bytes and objects used against the slot's quota, and the per-object cap. |
 | `singlepage rotate-key` | Issue a new deploy key for the site and save it to the credentials file; the old one stops working. Also how a checkout without the credentials file gets a key. |
 | `singlepage regen-docs` | Re-render the agent guide (`SKILL.md` + `AGENTS.md`) from the current binary's template, using the existing project's config, and rewrite the type declarations (`singlepage.d.ts`, `client/inject.d.ts`; a `tsconfig.json` is created only if there is none). Run after upgrading the CLI so a project scaffolded by an older binary picks up the changes. |
 | `singlepage delete` | Delete this project's site on the server (admin token, confirmation prompt): deployed files, KV data, logs, cron schedules, and custom domains. Local files stay; the project is unlinked from the site (`site` and `url` are removed from `singlepage.json`, keeping `endpoint`, `cron` and the rest, and the deploy key from the credentials file), so `init` then creates a new site for it. A site that is already gone on the server is unlinked the same way. |
@@ -121,7 +128,7 @@ preview's code to the live site (e.g. `http://my-site.localhost:3000/`); see
 describes one. Admin commands take the admin token from the credentials file,
 else from `SINGLEPAGE_APP_TOKEN` in the environment, else ask for it (input
 hidden) when run in a terminal; `watch` takes the deploy
-key (as do `promote`, `rollback`, `releases`, `preview`, `access`, `migrations`, `migrate`, `stats`, `logs` and `eval`) from the
+key (as do `promote`, `rollback`, `releases`, `preview`, `access`, `migrations`, `migrate`, `stats`, `logs`, `eval` and `files`) from the
 credentials file, else `SINGLEPAGE_DEPLOY_KEY`. Only `init` saves
 the admin token; `rotate-key` and `delete` change nothing but the deploy key.
 The CLI never reads its tokens from `.env` (that file holds the site's own
@@ -152,6 +159,7 @@ in front of static files:
 | `/__fn/<name>` | Invoke `server/<name>.js` (`server/index.js` for `/__fn`). A [route](#routes) can put a function at any other path. |
 | `/__kv`, `/__kv/<key>` | Per-site key/value store (see below). |
 | `/__events` | WebSocket: live reload + KV change stream. |
+| `/__files/<key>` | `GET`/`HEAD` a public stored file ([`ctx.files`](#stored-files-ctxfiles)); a private one is a 404. |
 | `/__inject.js` | Shared client, auto-injected into every served HTML page. |
 
 A subdomain with no site behind it answers every path (reserved routes and
@@ -553,6 +561,61 @@ CREATE INDEX notes_at ON notes (at);
 `GET|POST /api/sites/<name>/migrations?slot=live|preview`.
 Design and guards: `docs/sql.md`.
 
+### Stored files (`ctx.files`)
+
+Each site (and its preview) has a file store for data that isn't code:
+uploads, generated reports, media. Objects have keys (any string of 1 to
+1024 bytes without control characters, `/` included), are private unless
+marked public, and live under `data/` next to the databases
+(`data/files.sqlite` for the index, `data/objects/` for the bytes).
+
+```js
+const info = ctx.files.put("avatars/u1.png", req.bytes, { contentType: "image/png" });
+ctx.files.get("avatars/u1.png");                 // { ...info, bytes } or null
+ctx.files.list({ prefix: "avatars/", delimiter: "/" }); // { objects, prefixes, next }
+ctx.files.setPublic("avatars/u1.png", true);     // now served at ctx.files.url(key)
+return ctx.files.response("reports/q3.pdf", { download: "q3.pdf" }); // streams it
+```
+
+| Call | Returns |
+| --- | --- |
+| `put(key, data, { contentType?, public?, ifMatch?, ifNoneMatch? })` | The info `{ key, size, sha256, contentType, public, modified }`. `data` is a `Uint8Array`, an `ArrayBuffer` or a string (UTF-8, `text/plain`); otherwise the type is guessed from the key. `ifNoneMatch: "*"` writes only a new key. Without `contentType`, an overwrite keeps the stored type. |
+| `get(key, { offset?, length? })` | `{ ...info, bytes }`, or `null`. |
+| `head(key)` / `delete(key)` | The info or `null` / whether it existed. |
+| `list({ prefix?, delimiter?, after?, limit? })` | Key order, at most `limit` (default and maximum 1000) entries; pass `next` as `after` for the next page. |
+| `copy(from, to, { contentType?, public? })` | The new object's info. A hard link: any size, no new disk. |
+| `setPublic(key, public)` | Nothing; throws if there is no such key. |
+| `url(key)` | `/__files/<key>`, each segment percent-encoded. |
+| `response(key, { status?, headers?, download? })` | Return it from a handler: the server streams the object (Range, ETag), private or not; 404 if missing. |
+
+- **Sizes:** `put` and `get` move at most 16 MiB per call (a `RangeError`
+  above it). Bigger objects arrive with `singlepage files put` and leave
+  through `response`, `copy` or a ranged `get`.
+- **Limits:** per slot `SINGLEPAGE_MAX_SITE_FILES_BYTES` (1 GiB) and
+  `SINGLEPAGE_MAX_SITE_FILES_OBJECTS` (100 000); per object
+  `SINGLEPAGE_MAX_FILE_OBJECT_BYTES` (256 MiB). Going over throws `site file
+  storage limit exceeded (<n> bytes)` (507 from the API). Replaced and
+  deleted versions stay on disk for 15 minutes (so reads in progress and
+  backups stay consistent); up to the byte quota's worth of them may wait,
+  and a write past that is refused (507, `old versions … are still being
+  cleaned up; retry in a few minutes`) until the sweep, which runs every
+  minute, has removed enough. Writes stop while
+  the disk has less than `SINGLEPAGE_MIN_FREE_DISK_BYTES` free (2 GiB).
+- **Serving:** `GET`/`HEAD /__files/<key>` serves public objects only (a
+  private one is a 404), after the preview and access gates. Every object
+  is served as if it might be hostile: the stored `Content-Type` with
+  `nosniff`, `Content-Security-Policy: sandbox; default-src 'none'`, and
+  `Content-Disposition: attachment` unless it is a raster image, audio,
+  video, PDF or plain text. HTML and SVG never render there; put pages in
+  `public/`. Keys with `.` or `..` segments can't be reached through
+  `/__files` (URLs are normalised); `response` serves them.
+- Stored files are data, like KV and SQL: releases, `promote` and
+  `rollback` don't touch them. The preview has its own store;
+  `preview reset --from-live` links live's objects into it (no extra disk).
+
+`singlepage files` manages them from the command line (below). Design:
+`docs/file-storage.md`.
+
 ### Secrets (`.env` → `ctx.env`)
 
 API keys and other secrets live in a `.env` file at the project root, created
@@ -753,7 +816,7 @@ Two secret types, strictly scoped:
 | --- | --- | --- |
 | `POST /api/sites` | admin token | Create a site `{ name, access? }` (`access`: `"public"` or `"link"`, written to live's `singlepage.json` before the site is reachable); returns `{ name, url, deployKey }` (key shown once; `url` is `<scheme>://<name>.<BASE_DOMAIN>[:port]/`, with the port the request came in on). |
 | `POST /api/sites/<name>/deploy-key` | admin token | Rotate (or first-issue) the site's deploy key. |
-| `DELETE /api/sites/<name>` | admin token | Delete the site: stops cron, closes live sockets, releases its custom domains, removes all files + KV + logs. Irreversible. |
+| `DELETE /api/sites/<name>` | admin token | Delete the site: stops cron, closes live sockets, releases its custom domains, removes all files + KV + logs + stored files. Irreversible. |
 | `GET /api/sites/<name>/domains` | admin token | List the site's custom domains. |
 | `POST /api/sites/<name>/domains` | admin token | Attach `{ domain, primary? }` and check its DNS once; returns `{ domain, check }`. 409 if another site has it. |
 | `POST /api/sites/<name>/domains/<domain>/verify` | admin token | Re-check DNS; activates the domain when it points here. |
@@ -762,7 +825,7 @@ Two secret types, strictly scoped:
 | `PUT /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Upload a file under `public/`, `server/`, `cron/`, `migrations/` (`<number>_<name>.sql`, UTF-8, one level; 409 if it changes a migration that has run), `singlepage.json`, or `.env` (live only). `slot=preview` writes to the preview, creating it. |
 | `DELETE /api/sites/<name>/files?path=<rel>[&slot=preview]` | deploy key | Delete a file. |
 | `POST /api/sites/<name>/preview/link` | deploy key | `{ rotate? }` → `{ url }`: the preview's private link. |
-| `POST /api/sites/<name>/preview/reset` | deploy key | `{ fromLive? }`: empty the preview, or make it a copy of live's code, KV and SQL database. |
+| `POST /api/sites/<name>/preview/reset` | deploy key | `{ fromLive? }`: empty the preview, or make it a copy of live's code, KV, SQL database and stored files. |
 | `DELETE /api/sites/<name>/preview` | deploy key | Remove the preview. |
 | `POST /api/sites/<name>/promote` | deploy key | `{ message?, git?: { commit, dirty }, dryRun? }` → `{ release, changes, access: { before, after }, migrations }` (`migrations`: the files run, or with `dryRun` to be run, on live first). 409 without a preview or while the preview has migrations that haven't run on it, 400 when a migration fails on live (nothing is promoted), 507 over the release storage cap. |
 | `GET /api/sites/<name>/migrations[?slot=live\|preview]` | deploy key | `{ migrations: [{ name, state, appliedAt? }] }`; `state` is `applied`, `pending`, `changed` or `missing`. Default slot: live. |
@@ -775,6 +838,12 @@ Two secret types, strictly scoped:
 | `GET /api/sites/<name>/releases/<id>` | deploy key | One release's manifest (`files`: path → `{ sha256, size }`). |
 | `GET /api/sites/<name>/logs[?slot=live\|preview&after=<id>&limit=100]` | deploy key | `{ logs: [{ id, ts, source, level, message }] }`, oldest first (`ts`: epoch ms). Without `after`, the newest `limit` lines (1–1000, default 100); with it, the first `limit` lines whose `id` is greater, for polling. An `after` past the newest line (the logs were emptied since, e.g. by a preview reset) counts as none. Default slot: live; 409 for `slot=preview` without a preview. |
 | `POST /api/sites/<name>/eval[?slot=live\|preview]` | deploy key | `{ code, timeoutMs? }` → `{ result, logs: [{ level, message }], ms }`, or `{ error, timeout, logs, ms }` when the code throws or runs out of time (still a 200). `code` (at most 1 MiB) is the body of an async function with `ctx` in scope (`ctx.user` is `null`); `result` is the JSON of what it returns. It runs in a sandbox context of its own, with a server function's limits, for `timeoutMs` (1–60000, default 30000). Console lines come back in `logs`, not the site's logs, which get one `eval` line per run. A deploy key can already deploy and call code, so this grants nothing new. Default slot: live; 409 for `slot=preview` without a preview. |
+| `GET /api/sites/<name>/objects[?slot=&prefix=&delimiter=&after=&limit=]` | deploy key | Stored files: `{ objects: [{ key, size, sha256, contentType, public, modified }], prefixes, next }` in key order, at most `limit` (1–1000, default 1000) entries counting both lists. With a `delimiter`, keys continuing past it after `prefix` roll up into `prefixes`; pass `next` as `after`. Default slot: live (as for all `objects` routes). |
+| `GET /api/sites/<name>/objects/usage[?slot=]` | deploy key | `{ bytes, objects, garbageBytes, maxBytes, maxObjects, maxObjectBytes, maxGarbageBytes }`; `garbageBytes` is replaced and deleted versions still on disk. |
+| `PUT /api/sites/<name>/objects/object?key=<key>[&public=true\|false&slot=]` | deploy key | Store the body (not subject to `SINGLEPAGE_MAX_BODY_BYTES`; the per-object cap applies). `Content-Length` required (411); `Content-Type` stored (without one, an overwrite keeps the stored type and a new key's is guessed from the key); `Content-Digest: sha-256=:<base64>:`, `If-Match` and `If-None-Match: *` honoured. Answers the info. 412 for a failed precondition, 413 over the per-object cap, 507 over a quota or the disk floor, 503 (with `Retry-After`) when too many uploads are running, 408 for a stalled body. Every objects route answers 409 for `slot=preview` on a site without a preview: they never create one. |
+| `GET\|HEAD /api/sites/<name>/objects/object?key=` | deploy key | The bytes, private or public, with `ETag`, `Last-Modified`, `Singlepage-Public` and the `/__files` serving headers; one `Range`, and conditional requests. 404 `no such object`. |
+| `PATCH /api/sites/<name>/objects/object?key=` | deploy key | `{ public?, contentType? }` → the info. |
+| `DELETE /api/sites/<name>/objects/object?key=` | deploy key | `{ ok, deleted }`. |
 | `GET /api/sites/<name>/stats[?days=30&by=day]` | deploy key | Page loads and function calls ([Stats](#stats)) for the last `days` UTC days, today included (1–90, default 30): `{ from, to, rows }`, `from`/`to` being the window's first and last day. Each row is `{ day, kind, name, calls, errors, total_ms }` (`kind` is `page` or `fn`; pages have `errors` and `total_ms` 0), summed per UTC day; with `by=hour`, one row per hour as stored, with `hour` (`2026-11-26T14:00Z`) in place of `day`. Average time is `total_ms / calls`. |
 
 All auth is `Authorization: Bearer <token>` (the scheme is case-insensitive).
@@ -823,6 +892,10 @@ Sizes are UTF-8 bytes of keys plus values.
 | `SINGLEPAGE_MAX_USER_KV_KEYS` | `100` | Max keys per anonymous user (`user:<id>:*`). |
 | `SINGLEPAGE_MAX_USER_KV_BYTES` | `1048576` (1 MB) | Max bytes per anonymous user. |
 | `SINGLEPAGE_MAX_SITE_SQL_BYTES` | `104857600` (100 MB) | Max size of a site's `ctx.sql` database file (`data/app.sqlite`), indexes and free pages included. |
+| `SINGLEPAGE_MAX_SITE_FILES_BYTES` | `1073741824` (1 GiB) | Max bytes of stored files (`ctx.files`) per slot (live and preview each). |
+| `SINGLEPAGE_MAX_SITE_FILES_OBJECTS` | `100000` | Max stored files per slot. |
+| `SINGLEPAGE_MAX_FILE_OBJECT_BYTES` | `268435456` (256 MiB) | Max size of one stored file. Object uploads are exempt from `SINGLEPAGE_MAX_BODY_BYTES`; this caps them instead. |
+| `SINGLEPAGE_MIN_FREE_DISK_BYTES` | `2147483648` (2 GiB) | Stored-file writes are refused (507 `server disk full`) when the sites volume would have less than this free. `0` turns the check off. |
 
 **Per-client rate limits** (token bucket on the expensive/writable routes)
 

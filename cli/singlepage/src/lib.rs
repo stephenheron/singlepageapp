@@ -7,6 +7,7 @@ pub mod commands;
 pub mod docs;
 pub mod domain;
 pub mod eval;
+pub mod files;
 pub mod http;
 pub mod logs;
 pub mod migrations;
@@ -150,7 +151,7 @@ pub enum Command {
     /// returns.
     ///
     /// The code is the body of an async function with `ctx` in scope (kv,
-    /// sql, env, fetch, console; ctx.user is null): `return` a value to see
+    /// sql, files, env, fetch, console; ctx.user is null): `return` a value to see
     /// it. It runs on the preview unless --live, with a server function's
     /// limits. Writes are real. Console lines are printed to stderr; the
     /// site's logs get one line recording the run.
@@ -173,6 +174,14 @@ pub enum Command {
         #[arg(long)]
         json: bool,
     },
+    /// The site's stored files (ctx.files): list, upload, download, delete,
+    /// publish and sync them.
+    ///
+    /// Stored files are the site's data, not its code: they aren't part of
+    /// releases and promote doesn't move them. Every command works on the
+    /// preview unless --live.
+    #[command(subcommand)]
+    Files(FilesCommand),
     /// Where the site's SQL migrations (migrations/*.sql) stand.
     ///
     /// `watch` runs new migrations on the preview as you save them, and
@@ -293,6 +302,117 @@ pub enum DomainCommand {
     },
 }
 
+#[derive(Debug, Subcommand)]
+pub enum FilesCommand {
+    /// List stored files: one level under PREFIX (sub-prefixes shown as
+    /// dir/), or everything with -r.
+    Ls {
+        /// Only keys starting with this, e.g. photos/.
+        prefix: Option<String>,
+        /// Everything under PREFIX, not one level.
+        #[arg(short, long)]
+        recursive: bool,
+        /// Live's files instead of the preview's.
+        #[arg(long)]
+        live: bool,
+        /// { objects: [{ key, size, sha256, contentType, public, modified }], prefixes }.
+        #[arg(long)]
+        json: bool,
+    },
+    /// Upload one file, streamed from disk.
+    Put {
+        /// The file to upload.
+        local: String,
+        /// Its key; one ending in / gets the file's name appended.
+        key: String,
+        /// Serve it from /__files/<key> (stored files are private unless
+        /// marked public).
+        #[arg(long)]
+        public: bool,
+        /// The type to store (default: guessed from the key).
+        #[arg(long, value_name = "TYPE")]
+        content_type: Option<String>,
+        /// Upload to live instead of the preview.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Download one stored file.
+    Get {
+        key: String,
+        /// Where to write it (default: the key's last segment here; - for
+        /// stdout).
+        local: Option<String>,
+        /// Live's file instead of the preview's.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Delete stored files.
+    Rm {
+        /// The keys to delete.
+        #[arg(required_unless_present = "prefix")]
+        keys: Vec<String>,
+        /// Delete everything under PREFIX, after showing the count and
+        /// asking.
+        #[arg(short = 'r', long = "recursive", value_name = "PREFIX")]
+        prefix: Option<String>,
+        /// Don't ask.
+        #[arg(short, long)]
+        yes: bool,
+        /// Delete from live instead of the preview.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Make a stored file public (served from /__files/<key>), or private
+    /// again with --off.
+    Public {
+        key: String,
+        /// Make it private.
+        #[arg(long)]
+        off: bool,
+        /// Live's file instead of the preview's.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Upload a directory's new and changed files (one-way, local to
+    /// remote).
+    ///
+    /// Size plus SHA-256 decides what changed. Symlinks and dotfiles are
+    /// skipped. Remote files with no local file stay unless --delete.
+    Sync {
+        /// The local directory.
+        dir: String,
+        /// The key prefix to sync under (default: the top).
+        prefix: Option<String>,
+        /// Make the synced files public (served from /__files/<key>):
+        /// uploads, and unchanged files that are private. Without it,
+        /// existing flags are kept and new files are private.
+        #[arg(long)]
+        public: bool,
+        /// Also delete remote files that aren't in DIR (asks first; on live
+        /// it always asks).
+        #[arg(long)]
+        delete: bool,
+        /// Show what would change and change nothing.
+        #[arg(long)]
+        dry_run: bool,
+        /// Don't ask before deleting from the preview.
+        #[arg(short, long)]
+        yes: bool,
+        /// Sync to live instead of the preview.
+        #[arg(long)]
+        live: bool,
+    },
+    /// Bytes and objects used against the quota, and the per-object cap.
+    Usage {
+        /// Live's usage instead of the preview's.
+        #[arg(long)]
+        live: bool,
+        /// Print the server's JSON response as it is.
+        #[arg(long)]
+        json: bool,
+    },
+}
+
 /// Run one command in the current directory.
 pub async fn run(cli: Cli) -> anyhow::Result<()> {
     match cli.command {
@@ -321,6 +441,7 @@ pub async fn run(cli: Cli) -> anyhow::Result<()> {
             timeout,
             json,
         } => eval::eval(code, file, live, timeout, json).await,
+        Command::Files(cmd) => files::run(cmd).await,
         Command::Migrations { live } => migrations::status(live).await,
         Command::Migrate { live } => migrations::migrate(live).await,
         Command::RotateKey => commands::rotate_key().await,
